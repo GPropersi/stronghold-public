@@ -525,6 +525,7 @@ class Reconciler:
         # (inside locked_rewrite) buffers prints and never calls gh; "quiet" is silent.
         self.phase = "live"
         self._buffer: list[tuple[str, bool]] = []
+        self._stamped: list[tuple[Path, int, str]] = []  # (master, step number, ts) of `**Done:**` stamps inserted under the lock
         self.lock_failed = False
 
     def rel(self, path: Path) -> str:
@@ -544,16 +545,19 @@ class Reconciler:
     def locked(self, path: Path, fn) -> bool:
         """locked_rewrite with buffered prints; a lock failure or vanished file is a stderr note and a skip."""
         self._buffer = []
+        self._stamped = []
         dirty_before = set(self._sub_dirty)
         try:
             wrote = plan_mark.locked_rewrite(path, fn)
         except plan_mark.LockError as exc:
             self.lock_failed = True
             self._sub_dirty = dirty_before
+            self._stamped = []
             print(f"note     {self.rel(path)}: locked or unwritable, skipped ({exc}); rerun to converge", file=sys.stderr)
             return False
         except FileNotFoundError:
             self._sub_dirty = dirty_before
+            self._stamped = []
             print(f"note     {self.rel(path)}: vanished before the locked re-read; skipped", file=sys.stderr)
             return False
         finally:
@@ -561,7 +565,21 @@ class Reconciler:
         buffered, self._buffer = self._buffer, []
         for message, err in buffered:
             print(message, file=sys.stderr if err else sys.stdout)
+        stamped, self._stamped = self._stamped, []
+        if wrote and stamped:
+            self.log_done(stamped)
         return wrote
+
+    def log_done(self, stamped: list[tuple[Path, int, str]]) -> None:
+        """Append the `**Done:**` events for stamps just written; a failure is a stderr line, never a lock failure."""
+
+        def build() -> list[dict]:
+            records: list[dict] = []
+            for master, number, ts in stamped:
+                records.extend(plan_mark.activity_records(master, number, "done", ts))
+            return records
+
+        plan_mark.log_activity("plan-lifecycle", self.store.plans, build)
 
     def tick(self, lines: list[str], path: Path, box: plan_parse.Box) -> bool:
         if not UNTICKED_RE.match(lines[box.line - 1]):
@@ -663,13 +681,16 @@ class Reconciler:
 
     def stamp_done(self, master: Path, step: plan_parse.Step, lines: list[str]) -> None:
         """Add `**Done:**` to the step when absent (a malformed existing stamp is a note, never an abort)."""
+        ts = plan_mark.now_stamp()
         try:
-            stamped = plan_mark.stamp_step("\n".join(lines), step.n, "done", plan_mark.now_stamp())
+            stamped = plan_mark.stamp_step("\n".join(lines), step.n, "done", ts)
         except (plan_mark.MalformedStamp, plan_mark.PlanNotFound) as exc:
             self.say(f"note     {self.rel(master)}: step {step.n} **Done:** stamp skipped: {exc}", err=True)
             return
         if stamped is not None:
             lines[:] = stamped.split("\n")
+            if self.phase == "lock":  # raw fact only; the record is built after the write, outside the lock
+                self._stamped.append((master, step.n, ts))
 
     def reconcile_step(self, master: Path, step: plan_parse.Step, lines: list[str]) -> bool:
         sub = self.find_sub(master, step)

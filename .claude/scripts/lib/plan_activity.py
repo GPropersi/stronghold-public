@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
 """Time-ordered plan activity feed: git history of the plans folder merged with step `**Started:**`/`**Done:**` stamps.
 
+Source of truth is the append-only log `<plans-dir>/activity.jsonl` once its `.ready` sidecar exists (written by a full
+`--reconcile`); until then, or if the log is missing/empty, the feed is rebuilt from the scan (plan stamps plus `git log`).
+`git log` therefore runs only on that fallback and in the reconciler, never per request on a ready log. Git-derived events
+(and `completed`/`reopened`) enter the log at the next `stronghold-sync.sh`, which runs the reconciler.
+
 Usage: plan_activity.py [--repo R] [--limit N] [--json] [--plans-dir D]
+       plan_activity.py --reconcile [--log PATH] [--dry-run] [--plans-dir D]
+
+`--reconcile` appends every event the scan derives that the append-only log (`<plans-dir>/activity.jsonl`, or
+$PLAN_ACTIVITY_LOG / --log) does not hold yet, prints `reconcile: +N events (M already logged)`, and after a full run
+writes the `<log>.ready` sidecar. No git history: logs nothing (exit 0). Log lock/write failure: exit 6.
 
 One line per event, newest first: `YYYY-MM-DD HH:MM  <kind>  <repo>/<topic>[/<name>]  [step N: title]  (<state>)`
 (local time). Env: PLANS_DIR (default <stronghold>/plans). With git history unavailable (not a repo, git missing,
 failure, timeout) the stamp events are still printed and the reason goes to stderr.
 Exit: 0 ok | 2 usage | 4 unknown repo bucket.
 
-Library: `build_feed(plans_dir)` -> {"events": [...], "history": "ok" | "unavailable", "generated_at": iso}. Git output
+Library: `build_feed(plans_dir, log_path=None, stats=None)` ->{"events": [...], "history": "ok" | "unavailable", "generated_at": iso}. Git output
 is cached per (resolved root, plans dir name) at the HEAD it was read at; a failed read is negative-cached.
 Events never carry commit subjects, full paths or frontmatter other than `short_title`. The last event field,
 `step_state`, is the CURRENT state of the event's step ("done" iff it has a parseable `**Done:**`, else "open") for
@@ -22,6 +32,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -31,8 +42,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import plan_activity_log  # noqa: E402
 import plan_mark  # noqa: E402
 import plan_naming  # noqa: E402
+from plan_activity_log import Event  # noqa: E402,F401  (re-exported as plan_activity.Event)
 import plan_parse  # noqa: E402
 
 SENTINEL = "#PA#"
@@ -59,25 +72,6 @@ TRACKING_PREFIXES = ("**Started:**", "**Done:**")
 _LOCK = threading.Lock()
 _POSITIVE: dict[tuple[str, str], tuple[str, str, str]] = {}
 _NEGATIVE: dict[tuple[str, str, str | None], float] = {}
-
-
-@dataclass(frozen=True)
-class Event:
-    ts: str
-    epoch: int
-    kind: str
-    repo: str
-    topic: str
-    name: str | None
-    title: str
-    plan_kind: str | None
-    state: str
-    step: int | None
-    step_title: str | None
-    detail: str | None
-    sha: str | None
-    source: str
-    step_state: str | None = None
 
 
 @dataclass(frozen=True)
@@ -405,10 +399,11 @@ def _info_fields(index: dict, repo: str, topic: str, name: str | None) -> tuple[
     return info.short_title or info.title or name, info.plan_kind, False
 
 
-def git_events(name_status_text: str, patch_text: str, plans_index: dict) -> list[Event]:
-    """Events from git history. `plans_index` is `{(repo, topic): {name: PlanInfo}}` over the current tree."""
+def git_events(name_status_text: str, patch_text: str, plans_index: dict) -> list[tuple[Event, str]]:
+    """(Event, path-derived stem) pairs from git history, newest commit first. The stem is '-' for topic-level and
+    artifact events and is what the log id is built from. `plans_index` is `{(repo, topic): {name: PlanInfo}}`."""
     patches = _parse_patch(patch_text)
-    events: list[Event] = []
+    events: list[tuple[Event, str]] = []
     for commit in _parse_name_status(name_status_text):
         moves = _moves(commit.entries)
         moved_new = {(m.repo, m.topic, m.new, m.rest) for m in moves}
@@ -418,17 +413,22 @@ def git_events(name_status_text: str, patch_text: str, plans_index: dict) -> lis
             if parts and len(parts) == 5 and parts[4].endswith(".md"):
                 stems.setdefault((parts[1], parts[3]), set()).add(parts[4][:-3])
 
-        def emit(kind, repo, topic, name, state, detail=None, _commit=commit) -> None:
+        def emit(kind, repo, topic, name, state, detail=None, stem="-", _commit=commit) -> None:
             title, plan_kind, skip = _info_fields(plans_index, repo, topic, name)
             if not skip:
                 events.append(
-                    Event(_commit.ts, _commit.epoch, kind, repo, topic, name, title, plan_kind, state, None, None,
-                          detail, _commit.sha, "git")
+                    (
+                        Event(_commit.ts, _commit.epoch, kind, repo, topic, name, title, plan_kind, state, None, None,
+                              detail, _commit.sha, "git"),
+                        stem,
+                    )
                 )
 
         plan_moves = [m for m in moves if len(m.rest) == 1 and m.rest[0].endswith(".md")]
         for move in plan_moves:
-            emit("completed" if move.new == "completed" else "reopened", move.repo, move.topic, move.rest[0][:-3], move.new)
+            stem = move.rest[0][:-3]
+            emit("completed" if move.new == "completed" else "reopened", move.repo, move.topic, stem, move.new,
+                 stem=stem)
         topic_moves = {(m.repo, m.topic, m.new) for m in moves} - {(m.repo, m.topic, m.new) for m in plan_moves}
         for repo, topic, new in sorted(topic_moves):
             emit("completed" if new == "completed" else "reopened", repo, topic, None, new)
@@ -454,21 +454,21 @@ def git_events(name_status_text: str, patch_text: str, plans_index: dict) -> lis
             if len(rest) == 1 and suffix == ".md":
                 name = rest[0][:-3]
                 if status == "A":
-                    emit("created", repo, topic, name, state)
+                    emit("created", repo, topic, name, state, stem=name)
                 elif status == "R":
-                    emit("edited", repo, topic, name, state)
+                    emit("edited", repo, topic, name, state, stem=name)
                 else:
                     kind, ticks = _classify_modify(*patches.get(((commit.sha), path), ([], [])))
                     if kind == "progress":
-                        emit("progress", repo, topic, name, state, f"{ticks} boxes ticked")
+                        emit("progress", repo, topic, name, state, f"{ticks} boxes ticked", stem=name)
                     elif kind == "edited":
-                        emit("edited", repo, topic, name, state)
+                        emit("edited", repo, topic, name, state, stem=name)
             elif rest[0] == "reviews" and suffix == ".md" and status in ("A", "M"):
                 review = Path(rest[-1]).stem
                 known = set(stems.get((repo, topic), set())) | set(plans_index.get((repo, topic), {}))
                 target = _review_target(review, known)
                 detail = "push review" if review.startswith("push-review-") else "plan review"
-                emit("review", repo, topic, target, state, detail)
+                emit("review", repo, topic, target, state, detail, stem=review)
             elif rest[0] in ARTIFACT_DIRS and status == "A":
                 marker = (repo, topic, state, rest[0])
                 if marker not in artifacts:
@@ -622,21 +622,174 @@ def merge(events: list[Event]) -> list[Event]:
     )
 
 
-def build_feed(plans_dir: Path) -> dict:
+def _log_events(records: list[dict], index: dict) -> list[Event | None]:
+    """Log records as Events (None = dropped), refreshed from the current tree, in file order.
+
+    See the plan's "Feed read path" contract."""
+    done_logged = {
+        (r["repo"], r["topic"], r["name"], r["step"])
+        for r in records
+        if r["kind"] in ("step-done", "subplan-done")
+    }
+    keys = plan_activity_log.EVENT_KEYS
+    out: list[Event | None] = []
+    for rec in records:
+        fields = {key: rec[key] for key in keys}
+        info = index.get((rec["repo"], rec["topic"]), {}).get(rec["name"]) if rec["name"] else None
+        if info is not None:
+            if info.plan_kind is None:
+                out.append(None)
+                continue
+            fields["title"] = info.short_title or info.title or info.name
+            fields["plan_kind"] = info.plan_kind
+        step_event = rec["step"] is not None
+        step = None
+        if info is not None and step_event:
+            step = next((s for s in info.doc.steps if s.n == rec["step"]), None)
+            if step is not None:
+                fields["step_title"] = step.title
+        stamp_kind = rec["kind"] in plan_activity_log.STAMP_VERBS
+        if stamp_kind and step_event:
+            if step is not None:
+                fields["step_state"] = "done" if plan_parse.parse_stamp(step.done_at) is not None else "open"
+            else:
+                key = (rec["repo"], rec["topic"], rec["name"], rec["step"])
+                fields["step_state"] = "done" if key in done_logged else "open"
+        else:
+            fields["step_state"] = None
+        out.append(Event(**fields))
+    return out
+
+
+def _log_feed_events(records: list[dict], index: dict) -> list[Event]:
+    """Events in descending log-index order (newest appended first) so the stable `merge` sort breaks ties by it."""
+    return [e for e in reversed(_log_events(records, index)) if e is not None]
+
+
+def build_feed(plans_dir: Path, log_path: Path | None = None, stats: dict | None = None) -> dict:
     plans_dir = Path(plans_dir)
     infos = scan_plans(plans_dir)
     index = plans_index(infos)
+    log_path = Path(log_path) if log_path is not None else plan_activity_log.default_log_path(plans_dir)
+    if ready_path(log_path).is_file():
+        records = plan_activity_log.read_log(log_path, stats)
+        if records:
+            events = _log_feed_events(records, index)
+            return {
+                "events": [asdict(event) for event in merge(events)],
+                "history": "ok",
+                "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            }
     history = _cached_history(plans_dir.parent, plans_dir.name)
     if history is None:
         events = stamp_events(plans_dir, {}, infos)
     else:
         transitions = state_transitions(history[0])
-        events = git_events(history[0], history[1], index) + stamp_events(plans_dir, transitions, infos)
+        git = [event for event, _stem in git_events(history[0], history[1], index)]
+        events = git + stamp_events(plans_dir, transitions, infos)
     return {
         "events": [asdict(event) for event in merge(events)],
         "history": "ok" if history is not None else "unavailable",
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
+
+
+# --- reconciler ------------------------------------------------------------------------------------------------------
+
+READY_CONTENT = '{"ready": 1}\n'
+
+
+def ready_path(log_path: Path) -> Path:
+    return Path(str(log_path) + ".ready")
+
+
+def _write_ready(log_path: Path) -> None:
+    """Atomically write the `<log>.ready` sidecar, only when absent or different. Raises LogError on failure."""
+    target = ready_path(log_path)
+    try:
+        if target.read_text() == READY_CONTENT:
+            return
+    except OSError:
+        pass
+    tmp_name = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=target.name + ".")
+        with os.fdopen(fd, "w") as handle:
+            handle.write(READY_CONTENT)
+        os.replace(tmp_name, target)
+        tmp_name = None
+    except OSError as err:
+        raise plan_activity_log.LogError(f"cannot write {target}: {err}") from err
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
+def _commit_groups(pairs: list[tuple[Event, str]]) -> list[list[tuple[Event, str]]]:
+    """Consecutive runs of one commit's events (git_events yields newest commit first)."""
+    groups: list[list[tuple[Event, str]]] = []
+    for pair in pairs:
+        if groups and groups[-1][0][0].sha == pair[0].sha and groups[-1][0][0].epoch == pair[0].epoch:
+            groups[-1].append(pair)
+        else:
+            groups.append([pair])
+    return groups
+
+
+def _derived_records(plans_dir: Path, history: tuple[str, str]) -> list[dict]:
+    """Log records for every event the scan derives, in append order (see the plan's "Reconciler" contract)."""
+    infos = scan_plans(plans_dir)
+    index = plans_index(infos)
+    transitions = state_transitions(history[0])
+    seen: Counter = Counter()
+    git_records: list[dict] = []
+    for group in reversed(_commit_groups(git_events(history[0], history[1], index))):  # oldest commit first
+        records = []
+        for event, stem in group:
+            prefix = plan_activity_log.event_id(event, 0, stem)
+            n = seen[prefix]
+            seen[prefix] += 1
+            records.append(plan_activity_log.record(event, plan_activity_log.event_id(event, n, stem)))
+        git_records.extend(reversed(records))
+    stamp_records = [
+        plan_activity_log.record(event, plan_activity_log.event_id(event, 0))
+        for event in stamp_events(plans_dir, transitions, infos)
+    ]
+    rank = {kind: i for i, kind in enumerate(KIND_ORDER)}
+    ordered = git_records + stamp_records[::-1]
+    return sorted(ordered, key=lambda rec: (rec["epoch"], rank.get(rec["kind"], len(rank))))
+
+
+def _reconcile(plans_dir: Path, log_path: Path, dry_run: bool) -> tuple[int, int, bool]:
+    """(appended, already logged, history ok). Raises plan_activity_log.LogError on a lock/write failure."""
+    plans_dir, log_path = Path(plans_dir), Path(log_path)
+    stats: dict = {}
+    existing = plan_activity_log.read_log(log_path, stats)
+    if stats.get("bad"):
+        _log(f"skipped {stats['bad']} bad log line(s)")
+    history = read_git_history(plans_dir.parent, plans_dir.name)
+    if history is None:
+        return 0, 0, False
+    candidates: dict[str, dict] = {}
+    for rec in _derived_records(plans_dir, history):
+        candidates.setdefault(rec["id"], rec)
+    if dry_run:
+        known = {rec["id"] for rec in existing or []}
+        absent = [rec for rec_id, rec in candidates.items() if rec_id not in known]
+        return len(absent), len(candidates) - len(absent), True
+    appended = plan_activity_log.append(log_path, list(candidates.values()))
+    _write_ready(log_path)
+    return appended, len(candidates) - appended, True
+
+
+def reconcile(plans_dir: Path, log_path: Path, dry_run: bool = False) -> tuple[int, int]:
+    """Append every derivable event the log lacks; (appended, already logged). Never rewrites an existing line."""
+    appended, already, _ok = _reconcile(plans_dir, log_path, dry_run)
+    return appended, already
 
 
 # --- CLI -------------------------------------------------------------------------------------------------------------
@@ -655,6 +808,9 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--limit", type=int, help="newest N events")
     parser.add_argument("--json", action="store_true", help="print the feed as JSON")
     parser.add_argument("--plans-dir", type=Path, help="plans dir (default: $PLANS_DIR or <stronghold>/plans)")
+    parser.add_argument("--reconcile", action="store_true", help="append events missing from the activity log")
+    parser.add_argument("--log", type=Path, help="activity log (default: $PLAN_ACTIVITY_LOG or <plans-dir>/activity.jsonl)")
+    parser.add_argument("--dry-run", action="store_true", help="with --reconcile: count, write nothing")
     try:
         args = parser.parse_args(argv[1:])
     except SystemExit as err:
@@ -662,11 +818,32 @@ def main(argv: list[str]) -> int:
     if args.limit is not None and args.limit < 0:
         print("plan-activity: --limit must be >= 0", file=sys.stderr)
         return 2
+    if args.reconcile and (args.json or args.limit is not None or args.repo):
+        print("plan-activity: --reconcile cannot be combined with --json, --limit or --repo", file=sys.stderr)
+        return 2
+    if args.dry_run and not args.reconcile:
+        print("plan-activity: --dry-run needs --reconcile", file=sys.stderr)
+        return 2
     plans_dir = args.plans_dir or plan_mark.default_plans_dir()
+    if args.reconcile:
+        log_path = args.log or plan_activity_log.default_log_path(plans_dir)
+        try:
+            appended, already, ok = _reconcile(plans_dir, log_path, args.dry_run)
+        except plan_activity_log.LogError as err:
+            print(f"reconcile: activity log: {err}", file=sys.stderr)
+            return 6
+        if not ok:
+            print("reconcile: git history unavailable; stamps only", file=sys.stderr)
+            return 0
+        print(f"reconcile: +{appended} events ({already} already logged)")
+        return 0
     if args.repo and not (plan_naming.valid_segment(args.repo) and (plans_dir / args.repo).is_dir()):
         print(f"plan-activity: unknown repo bucket: {args.repo}", file=sys.stderr)
         return 4
-    feed = build_feed(plans_dir)
+    stats: dict = {}
+    feed = build_feed(plans_dir, args.log, stats)
+    if stats.get("bad"):
+        _log(f"skipped {stats['bad']} bad log line(s)")
     events = [e for e in feed["events"] if not args.repo or e["repo"] == args.repo]
     if args.limit is not None:
         events = events[: args.limit]

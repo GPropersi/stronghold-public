@@ -309,7 +309,13 @@ unrelated-changes part flagged as needing **its own issue**, and — explicitly,
 that there is **one staging deploy per *merged* part** (verified): `dev-build-and-deploy.yml` gates on
 `merged == true` — a plain close only fires a `skipped` run — so N parts produce N deploys, and a
 backend-only part sits live-but-unreachable on staging until its frontend lands. A deliberate trade
-the user must see **here**, not discover after the first merge. Options: **accept** / **adjust the
+the user must see **here**, not discover after the first merge. Last in the list, show the plan's
+**operator checklist** as a final non-PR entry, **R — manual rollout**: every unticked box whose text
+starts `(manual` (any qualifier) or `(post-merge)`, from
+`grep -n -E '^[[:space:]]*- \[ \] \((manual|post-merge)' <plan-file>` (one line per item; say `none`
+when it prints nothing). R has no branch and no PR; Step 6d walks it after the last part merges.
+*Why:* the birthdays split merged all five PRs while Step 13's secrets and host-install items sat
+unread in the plan, and both surfaced later as production failures. Options: **accept** / **adjust the
 boundaries** (re-run 2b with the correction) / **abort**. **Never cut a branch before acceptance.**
 
 **2e. Write the accepted split to `<plan-dir>/split/split-manifest.md`** with the Write tool — a
@@ -325,6 +331,9 @@ fresh, context-free prompt. One row per part, in merge order, with exactly this 
   already ran. Skill Steps 4, 5 and 6 are the only writers of its later values.
 - `plan-steps` holds the step-membership list verbatim (comma-separated step numbers, or the literal
   `none`); Skill Step 5 emits it unchanged in each PR's `Plan-Steps:` header.
+- Below the table, add a `## Manual rollout` section listing R's items as `step N (plan line L): <first
+  line of the item>`, or `none`. It is an index, not a second checklist: ticks go in the plan only.
+  R never gets a table row, so the `status` resume logic is unchanged.
 - Write each part's `<part>.paths` pathspec file into the **durable** `<plan-dir>/split/` folder —
   **not** `tmp/`, and not `/tmp/claude/` — so a resumed run can re-locate it after a fresh context
   starts. `pathspec-file-path` records that path.
@@ -511,13 +520,26 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   so without it the reconcile finds no merged PR and leaves the master at "done — awaiting merge".
   Then close out the manifest and finish the plan's own bookkeeping, **when every plan step is verifiably
   done** (never assume): tick a "split the PR" to-do the plan carries (this split fulfils it), set
-  `finished: true`, and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
+  `finished: true` (only after 6d leaves no unticked, undeferred manual item), and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
   **update the master plan** if the plan is a phase of one: run `make plan-reconcile REPO=<repo> MERGED=1`
   (it ticks the step's boxes and writes `merged — PRs #A–#B (date, sha)`; a plan not yet `finished: true`
   is skipped; exit 6 = a plan file was locked and skipped: non-fatal, rerun is safe). Fall back to disposition §3's manual `**Status:**` edit only if it cannot (also fix a stale
   `**Status:**` on an earlier phase this one `Depends on` only if its merge is verifiable). Finally
   **sync** via 1g's five-call sequence. §3-§4.
-- **6d. Warn about the one-PR assumptions** when handing back: parts go strictly **one at a time** (one
+- **6d. Walk the manual rollout (R) before reporting the split done.** Rerun 2d's `grep` on the plan
+  (it is the source of truth; the manifest's `## Manual rollout` section is only the index). Take the
+  items in plan order:
+  - **Run it yourself** when it is a read-only check, or a non-destructive host command the repo's
+    standing rules let you run.
+  - **Ask via `AskUserQuestion`** for anything only the user can do or must approve: secrets and
+    tokens (always ask before any is set), admin-UI approvals, phone or visual checks, destructive
+    commands.
+  - **Tick the plan box only with evidence** (command output, a run URL, the user's confirmation),
+    citing it on the item. This is the one plan-checkbox edit §3 allows. An item the user postpones
+    becomes `- [~]` only with their agreement.
+  - Sync, then hand back with every item still open listed as `waiting on you: step N: <item>`.
+    The plan is not `finished: true` while any R item is unticked and not deferred.
+- **6e. Warn about the one-PR assumptions** when handing back: parts go strictly **one at a time** (one
   fixed-name topic `tmp/`, shared and wiped); `/pr-review` usually lands on a picker where **"Skip plan
   conformance"** is right, and flags every step missed if a plan *is* resolved; `/git-push`'s
   plan-`branch:` prompt gets **"push anyway and update `branch:`"**. Fix: a tracked companion. §5-§6.

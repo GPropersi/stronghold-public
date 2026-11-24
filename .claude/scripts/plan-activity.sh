@@ -4,9 +4,11 @@
 #
 # Usage:
 #   plan-activity.sh [--repo R] [--limit N] [--json] [--plans-dir D]
+#   plan-activity.sh --reconcile [--log PATH] [--dry-run] [--plans-dir D]
 #
-# Newest first, no limit by default. Env: PLANS_DIR (default <stronghold>/plans).
-# Exit: 0 ok | 2 usage | 4 unknown repo bucket. Full semantics: lib/plan_activity.py.
+# Newest first, no limit by default. Env: PLANS_DIR (default <stronghold>/plans), PLAN_ACTIVITY_LOG, PLAN_ACTIVITY_LOCK.
+# --reconcile appends events the append-only log lacks (backfill + heal); it cannot combine with --json/--limit/--repo.
+# Exit: 0 ok | 2 usage | 4 unknown repo bucket | 6 activity log lock/write failure. Full semantics: lib/plan_activity.py.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

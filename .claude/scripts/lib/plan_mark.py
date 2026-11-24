@@ -15,24 +15,27 @@ Exit: 0 ok | 2 usage | 3 malformed existing stamp | 4 plan or step not found | 5
 
 from __future__ import annotations
 
-import fcntl
 import os
 import re
 import sys
-import tempfile
-import time
-from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import plan_activity_log  # noqa: E402
+import plan_naming  # noqa: E402
 import plan_parse  # noqa: E402
-
-LOCK_ENV = "PLAN_MARK_LOCK"
-DEFAULT_LOCK = "/tmp/claude/plan-mark.lock"
-LOCK_TIMEOUT_S = 10.0
-LOCK_POLL_S = 0.1
+from plan_lock import (  # noqa: E402,F401  (re-exported: plan_mark.locked_rewrite, .LockError, ... stay valid)
+    DEFAULT_LOCK,
+    LOCK_ENV,
+    LOCK_POLL_S,
+    LOCK_TIMEOUT_S,
+    LockError,
+    LockTimeout,
+    WriteError,
+    locked_rewrite,
+)
 VERBS = ("start", "done")
 LABELS = {"start": "Started", "done": "Done"}
 SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -56,18 +59,6 @@ class MalformedStamp(ValueError):
     """An existing stamp line has an empty, spaced or non-ISO value."""
 
 
-class LockError(Exception):
-    """Base of LockTimeout and WriteError (exit 6)."""
-
-
-class LockTimeout(LockError):
-    pass
-
-
-class WriteError(LockError):
-    pass
-
-
 def default_plans_dir() -> Path:
     env = os.environ.get("PLANS_DIR")
     return Path(env) if env else Path(__file__).resolve().parents[3] / "plans"
@@ -85,47 +76,6 @@ def resolve_plan(plans_dir: Path, spec: str) -> Path:
         if matches:
             return matches[0]
     raise PlanNotFound(f"plan not found: {spec} (looked under {plans_dir}/{repo}/{{open,completed}}/<topic>/)")
-
-
-def locked_rewrite(path: Path, fn: Callable[[str], str | None]) -> bool:
-    """Re-read `path` under the exclusive plan-mark lock, apply fn, atomically write when fn returns text."""
-    lock_path = Path(os.environ.get(LOCK_ENV) or DEFAULT_LOCK)
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o666)
-    except OSError as err:
-        raise WriteError(f"cannot open lock {lock_path}: {err}") from err
-    try:
-        deadline = time.monotonic() + LOCK_TIMEOUT_S
-        while True:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as err:
-                if time.monotonic() >= deadline:
-                    raise LockTimeout(f"timed out after {LOCK_TIMEOUT_S:g}s waiting for lock {lock_path}") from err
-                time.sleep(LOCK_POLL_S)
-        new_text = fn(path.read_text())  # FileNotFoundError propagates unchanged
-        if new_text is None:
-            return False
-        tmp = None
-        try:
-            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".plan-mark-")
-        except OSError as err:
-            raise WriteError(f"cannot create temp file in {path.parent}: {err}") from err
-        try:
-            with os.fdopen(fd, "w") as handle:
-                handle.write(new_text)
-            os.chmod(tmp, path.stat().st_mode & 0o777)
-            os.replace(tmp, path)
-        except OSError as err:
-            raise WriteError(f"cannot write {path}: {err}") from err
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
-        return True
-    finally:
-        os.close(lock_fd)  # closing releases the flock
 
 
 def _find_step(lines: list[str], n: int) -> tuple[int, int]:
@@ -253,6 +203,87 @@ def match_master_step(
     return None
 
 
+def _sub_stem(path: Path, doc: plan_parse.PlanDoc, step: plan_parse.Step) -> str | None:
+    """Stem of the sibling sub-plan `match_master_step` ties to this master step, or None.
+
+    Keep in step with `plan_activity._subplan_stem` / `stamp_events` (plan_mark must not import plan_activity), so a
+    script-written event gets the same kind and detail the reconciler computes.
+    """
+    link = step.sub_plan_link
+    candidates: list[Path] = []
+    if link and link != "none":
+        found = plan_parse.resolve_link(path, link)
+        if found.kind != "dangling" and found.path is not None and found.path.suffix == ".md":
+            candidates = [found.path]
+    else:
+        candidates = [
+            p for p in sorted(path.parent.glob("*.md")) if p != path and p.is_file() and plan_naming.valid_segment(p.stem)
+        ]
+    for candidate in candidates:
+        try:
+            branch = plan_parse.parse_plan(candidate).frontmatter.get("branch")
+        except OSError:
+            continue
+        if match_master_step(doc, path, candidate, branch) is step:
+            return candidate.stem
+    return None
+
+
+def activity_records(
+    path: Path, n: int, verb: str, ts: str | None = None, with_impl: bool = False, sub_stem: str | None = None
+) -> list[dict]:
+    """Activity-log records for the stamp just written on step N of the plan at `path` (verb `start` or `done`).
+
+    Reads the plan file as it stands now. Returns [] for a plan whose kind is None, a missing step or an unparseable
+    stamp. `ts` overrides the file's stamp value; `with_impl` adds `implementation-started` when this is the plan's
+    only parseable Started stamp; `sub_stem` is the sub-plan stem a roll-up already resolved (used for a roll-up master).
+    Never writes. May raise (unreadable file); callers wrap it.
+    """
+    lines = path.read_text(encoding="utf-8").splitlines()
+    doc = plan_parse.parse_plan(path)
+    plan_kind = plan_naming.kind(path, doc, lines)
+    if plan_kind is None:
+        return []
+    step = next((s for s in doc.steps if s.n == n), None)
+    if step is None:
+        return []
+    value = ts or (step.started if verb == "start" else step.done_at)
+    parsed = plan_parse.parse_stamp(value)
+    if parsed is None:
+        return []
+    value = (value or "").strip()
+    epoch = int(parsed.timestamp())
+    is_rollup = plan_kind == "master" and plan_parse.reconcile_skip_reason(doc, path) is None
+    sub = (sub_stem or _sub_stem(path, doc, step)) if is_rollup else None
+    word = "started" if verb == "start" else "done"
+    kind = f"subplan-{word}" if sub else f"step-{word}"
+    repo, topic, state = path.parents[2].name, path.parent.name, path.parents[1].name
+    title = plan_naming.short_title(doc) or plan_naming.title(lines, path.stem) or path.stem
+    step_state = "done" if plan_parse.parse_stamp(step.done_at) is not None else "open"
+    events = [
+        plan_activity_log.Event(value, epoch, kind, repo, topic, path.stem, title, plan_kind, state, step.n, step.title,
+                                sub, None, "stamp", step_state)
+    ]
+    if with_impl and verb == "start":
+        others = [s for s in doc.steps if s.n != n and plan_parse.parse_stamp(s.started) is not None]
+        if not others:
+            events.append(
+                plan_activity_log.Event(value, epoch, plan_activity_log.IMPLEMENTATION_STARTED, repo, topic, path.stem,
+                                        title, plan_kind, state, step.n, step.title, None, None, "stamp", None)
+            )
+    return [plan_activity_log.record(event, plan_activity_log.event_id(event, 0)) for event in events]
+
+
+def log_activity(label: str, plans_dir: Path, records_fn) -> None:
+    """Append `records_fn()` to the activity log of `plans_dir`; any failure is a `<label>: activity log:` stderr line."""
+    try:
+        records = records_fn()
+        if records:
+            plan_activity_log.append(plan_activity_log.default_log_path(plans_dir), records)
+    except Exception as err:  # noqa: BLE001 - the log never fails a stamp; the reconciler heals the gap
+        print(f"{label}: activity log: {err}", file=sys.stderr)
+
+
 def _set_status(text: str, n: int, value: str) -> str:
     """Set (or insert after Branch/Sub-plan, else after the heading) step N's `**Status:**` line."""
     lines = text.split("\n")
@@ -286,6 +317,12 @@ def roll_up(sub_path: Path) -> str | None:
     Returns `<master-repo>/<master> step M` when the master write happened, else None (warnings and notes go to
     stderr, never an error). Raises LockError when the master write fails (the sub-plan stamp already stands).
     """
+    result = _roll_up(sub_path)
+    return result[0] if result else None
+
+
+def _roll_up(sub_path: Path) -> tuple[str, Path, int] | None:
+    """`roll_up` with its identity: (the `<repo>/<master> step M` line, the link-resolved master path, step M)."""
     sub_doc = plan_parse.parse_plan(sub_path)
     if sub_doc.master_plan_link is None:
         return None
@@ -336,7 +373,7 @@ def roll_up(sub_path: Path) -> str | None:
         return None
     if not wrote:
         return None
-    return f"{master.parents[2].name}/{master.stem} step {outcome['step']}"
+    return f"{master.parents[2].name}/{master.stem} step {outcome['step']}", master, int(str(outcome["step"]))
 
 
 def main(argv: list[str]) -> int:
@@ -373,15 +410,22 @@ def main(argv: list[str]) -> int:
         print(f"plan-mark: {err}", file=sys.stderr)
         return 6
     line = f"{'marked' if changed else 'already marked'} {verb} step {n}"
+    plans_dir = default_plans_dir()
+    if changed:  # only after the plan file write succeeded; never fails the command
+        log_activity("plan-mark", plans_dir, lambda: activity_records(path, n, verb, ts, with_impl=True))
     if verb == "start":
         try:
-            rolled = roll_up(path)
+            rolled = _roll_up(path)
         except LockError as err:
             print(line)
             print(f"plan-mark: master roll-up failed, retry `start {n}` to heal: {err}", file=sys.stderr)
             return 6
         if rolled:
-            line += f"; rolled up to {rolled}"
+            line += f"; rolled up to {rolled[0]}"
+            # The master was written: log its Started (a heal when the sub-plan stamp was an `already marked` repeat).
+            # No parseable master Started (a Status-only write) logs nothing and says nothing.
+            master, step_n = rolled[1], rolled[2]
+            log_activity("plan-mark", plans_dir, lambda: activity_records(master, step_n, "start", sub_stem=path.stem))
     print(line)
     return 0
 

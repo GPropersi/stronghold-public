@@ -10,8 +10,10 @@ are held and reported separately). Fail closed: every path that is read must res
 plans_dir; names the detail URL could not address are skipped; internal frontmatter keys
 (github_issue_node_id, worktree) are never emitted.
 
-GET /api/activity serves plan_activity.build_feed (newest-first timeline; no query string accepted; the only
-git use is plan_activity's fixed-argv read-only `git log`, single-flight, 20 s deadline, failures negative-cached).
+GET /api/activity serves plan_activity.build_feed (newest-first timeline; no query string accepted). The
+feed is read from the append-only plans/activity.jsonl once its .ready sidecar exists; plan_activity's fixed-argv
+read-only `git log` (single-flight, 20 s deadline, failures negative-cached) remains only on the not-ready/missing-log
+fallback and in the reconciler, never per request once the log is ready.
 
 The second half is the read-only HTTP layer (make_server / main): GET and HEAD only, Host allowlist
 (DNS-rebinding defence), loopback bind by default, JSON error bodies, no-store headers.
@@ -34,6 +36,7 @@ from typing import NamedTuple
 from urllib.parse import parse_qs, unquote
 
 import plan_activity
+import plan_activity_log
 import plan_lifecycle
 import plan_naming
 import plan_parse
@@ -467,7 +470,18 @@ def _detail_response(plans_dir: Path, rest: str) -> Response:
     return _json_response(detail)
 
 
-def handle_get(plans_dir: Path, page_path: Path, target: str) -> Response:
+_WARNED_BAD_LINES: set = set()
+
+
+def _warn_bad_lines(log_path: Path, bad: int) -> None:
+    """Warn once per process per (log path, count) so a permanent torn line does not log on every request."""
+    key = (str(log_path), bad)
+    if bad and key not in _WARNED_BAD_LINES:
+        _WARNED_BAD_LINES.add(key)
+        print(f"plan_activity: skipped {bad} bad log line(s)", file=sys.stderr)
+
+
+def handle_get(plans_dir: Path, page_path: Path, target: str, log_path: Path | None = None) -> Response:
     """Route a GET/HEAD request target (Host and method checks already passed)."""
     path, _, query = target.partition("?")
     try:
@@ -484,7 +498,12 @@ def handle_get(plans_dir: Path, page_path: Path, target: str) -> Response:
         if path == "/api/activity":
             if query:
                 return error_response(400, "bad query")
-            return _json_response(plan_activity.build_feed(plans_dir))
+            if log_path is None:
+                log_path = plan_activity_log.default_log_path(plans_dir)
+            stats: dict = {}
+            feed = plan_activity.build_feed(plans_dir, log_path, stats)
+            _warn_bad_lines(log_path, stats.get("bad", 0))
+            return _json_response(feed)
         if path.startswith(DETAIL_PREFIX):
             return _detail_response(plans_dir, path[len(DETAIL_PREFIX) :])
     except Exception:  # noqa: BLE001 - never leak a traceback to the client
@@ -533,7 +552,7 @@ class PlansHandler(BaseHTTPRequestHandler):
         elif self.command not in ALLOWED_METHODS:
             self._send(error_response(405, "method not allowed", {"Allow": ", ".join(ALLOWED_METHODS)}))
         else:
-            self._send(handle_get(self.server.plans_dir, self.server.page_path, self.path))
+            self._send(handle_get(self.server.plans_dir, self.server.page_path, self.path, self.server.log_path))
 
     do_GET = _serve
     do_HEAD = _serve
@@ -571,6 +590,7 @@ def make_server(
     allow_nonloopback: bool = False,
     verbose: bool = False,
     page_path: Path = PAGE_PATH,
+    log_path: Path | None = None,
 ) -> ThreadingHTTPServer:
     if not allow_nonloopback and not is_loopback(host):
         raise ValueError(f"refusing to bind non-loopback address {host!r} (pass --allow-nonloopback)")
@@ -578,6 +598,7 @@ def make_server(
     actual = server.server_address[1]
     server.plans_dir = Path(plans_dir)
     server.page_path = Path(page_path)
+    server.log_path = Path(log_path) if log_path is not None else plan_activity_log.default_log_path(plans_dir)
     server.verbose = verbose
     server.allowed_hosts = frozenset(
         [f"127.0.0.1:{actual}", f"localhost:{actual}"] + [h.strip().lower() for h in allow_hosts if h.strip()]

@@ -25,7 +25,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-import plan_mark
+import plan_lock
 import plan_parse
 import wf_lint_base as base
 
@@ -468,7 +468,7 @@ class Backfill:
         """Write through the plan-mark lock on the re-read text, re-running only the first pass's rules on a fresh Doc.
 
         Returns the rules that changed the file, or None when nothing changed (the file moved on under us). Raises
-        plan_mark.LockError (lock or write failure) or FileNotFoundError (file gone before the locked re-read).
+        plan_lock.LockError (lock or write failure) or FileNotFoundError (file gone before the locked re-read).
         """
         applied: set[str] = set()
 
@@ -484,7 +484,7 @@ class Backfill:
             applied.update(fresh.hit)
             return fresh.text()
 
-        plan_mark.locked_rewrite(doc.path, rewrite)
+        plan_lock.locked_rewrite(doc.path, rewrite)
         return applied or None
 
     def run(self) -> int:
@@ -512,7 +512,7 @@ class Backfill:
             if not self.dry_run:
                 try:
                     hit = self.write(doc) or set()
-                except plan_mark.LockError as exc:
+                except plan_lock.LockError as exc:
                     print(f"skipped (locked) {doc.rel}")
                     print(f"backfill: {doc.rel}: {exc}", file=sys.stderr)
                     skipped += 1
