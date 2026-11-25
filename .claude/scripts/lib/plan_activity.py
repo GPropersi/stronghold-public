@@ -45,8 +45,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan_activity_log  # noqa: E402
 import plan_mark  # noqa: E402
 import plan_naming  # noqa: E402
-from plan_activity_log import Event  # noqa: E402,F401  (re-exported as plan_activity.Event)
 import plan_parse  # noqa: E402
+from plan_activity_log import Event  # noqa: E402,F401  (re-exported as plan_activity.Event)
 
 SENTINEL = "#PA#"
 GIT_TIMEOUT_S = 20.0

@@ -11,10 +11,14 @@
 # and "Stronghold Auto-Sync").
 #
 # Behavior:
+#   * Records new plan activity first: runs `plan-activity.sh --reconcile`
+#     (appends events to the append-only plans/activity.jsonl), bounded by
+#     $PLAN_ACTIVITY_SYNC_TIMEOUT seconds (default 60). A failure or timeout
+#     only warns; the sync continues.
 #   * Path-scoped staging ONLY — plans/ changelog/ .claude/ CLAUDE.md
-#     .gitignore repos.txt misc/ Makefile and root-level *.md — never a blanket
-#     `git add -A`, so a stray scratch/sub-repo edit never rides along.
-#     (Sub-repos are gitignored anyway.) The always-commit files
+#     .gitignore .gitattributes repos.txt misc/ Makefile and root-level *.md —
+#     never a blanket `git add -A`, so a stray scratch/sub-repo edit never rides
+#     along. (Sub-repos are gitignored anyway.) The always-commit files
 #     (.claude/**, CLAUDE.md, .gitignore) are included by construction.
 #   * Skips cleanly (exit 0, no commit) when nothing under those paths changed —
 #     safe to call unconditionally at the end of a skill even if it wrote nothing.
@@ -64,10 +68,18 @@ if [ -z "$msg" ]; then
   msg="chore(stronghold): auto-sync plan/review/changelog ($ts)"
 fi
 
+# --- activity log: record new plan events before staging ---------------------
+# The reconciler appends git/tree-derived events the log lacks (plans/activity.jsonl).
+# It must never block the sync: a failure or timeout only warns (its stderr, incl.
+# "git history unavailable; stamps only", stays visible).
+if ! timeout "${PLAN_ACTIVITY_SYNC_TIMEOUT:-60}" "$SCRIPT_DIR/plan-activity.sh" --reconcile >&2; then
+  echo "stronghold-sync: warning: plan-activity reconcile failed or timed out — continuing without it." >&2
+fi
+
 # --- path-scoped staging (never a blanket add) -------------------------------
 # Stage new/modified/deleted within the workflow surface only. Absent paths are
 # ignored; the `|| true` keeps a missing optional path (e.g. misc/) non-fatal.
-for p in plans changelog .claude CLAUDE.md .gitignore repos.txt misc Makefile; do
+for p in plans changelog .claude CLAUDE.md .gitignore .gitattributes repos.txt misc Makefile; do
   [ -e "$p" ] && git add -- "$p" 2>/dev/null || true
 done
 # Root-level markdown (README etc.) without recursing into subdirs.
