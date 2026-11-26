@@ -8,10 +8,10 @@ import re
 import subprocess
 from pathlib import Path
 
+import plan_lifecycle
 import plan_parse
 import wf_frontmatter
 import wf_lint_base as base
-import plan_lifecycle
 
 STATES = ("open", "completed")
 BUCKET_ENTRIES = {"open", "completed", "research", "external-reviews"}

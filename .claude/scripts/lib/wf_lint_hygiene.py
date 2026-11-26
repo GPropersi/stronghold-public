@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import fnmatch
 import re
-from pathlib import Path
 
 import wf_lint_base as base
 

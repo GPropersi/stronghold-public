@@ -16,7 +16,7 @@
 #     $PLAN_ACTIVITY_SYNC_TIMEOUT seconds (default 60). A failure or timeout
 #     only warns; the sync continues.
 #   * Path-scoped staging ONLY — plans/ changelog/ .claude/ CLAUDE.md
-#     .gitignore .gitattributes repos.txt misc/ Makefile and root-level *.md —
+#     .gitignore .gitattributes repos.txt ruff.toml misc/ Makefile and root-level *.md —
 #     never a blanket `git add -A`, so a stray scratch/sub-repo edit never rides
 #     along. (Sub-repos are gitignored anyway.) The always-commit files
 #     (.claude/**, CLAUDE.md, .gitignore) are included by construction.
@@ -79,7 +79,7 @@ fi
 # --- path-scoped staging (never a blanket add) -------------------------------
 # Stage new/modified/deleted within the workflow surface only. Absent paths are
 # ignored; the `|| true` keeps a missing optional path (e.g. misc/) non-fatal.
-for p in plans changelog .claude CLAUDE.md .gitignore .gitattributes repos.txt misc Makefile; do
+for p in plans changelog .claude CLAUDE.md .gitignore .gitattributes repos.txt ruff.toml misc Makefile; do
   [ -e "$p" ] && git add -- "$p" 2>/dev/null || true
 done
 # Root-level markdown (README etc.) without recursing into subdirs.
@@ -96,6 +96,14 @@ fi
 # --- hygiene lint on the staged diff (secrets, mock PNGs, ...) ---------------
 if ! "$SCRIPT_DIR/workflow-lint.sh" --group hygiene --staged >&2; then
   echo "stronghold-sync: workflow-lint hygiene errors in staged changes, refusing to commit." >&2
+  exit 1
+fi
+
+# --- plans lint (frontmatter, master-step fields, links); catches what hygiene misses ---
+plans_lint_log=/tmp/claude/stronghold-sync-plans-lint.txt
+if ! "$SCRIPT_DIR/workflow-lint.sh" --group plans >"$plans_lint_log" 2>&1; then
+  grep -P "^error\t" "$plans_lint_log" >&2
+  echo "stronghold-sync: workflow-lint plans errors (full output: $plans_lint_log), refusing to commit." >&2
   exit 1
 fi
 
