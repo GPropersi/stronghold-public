@@ -8,7 +8,7 @@
 #
 #   <dir>           a checkout under the stronghold root (e.g. ~/code/app-main or one of its
 #                   .claude/worktrees/<slug>); must contain a Makefile
-#   <make-target>   test-*, lint*, format-check, typecheck, vite-build*, audit* (anything else is refused)
+#   <make-target>   test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check (anything else is refused)
 #   VAR=value       make variables only (m=unit, n=4, f=tests/x.py, args=...); flags are refused
 #   --expect-branch exit 3 BEFORE running when `git -C <dir>` is not on that branch (worktree discipline)
 #   --keep          keep the full output file even when the run passes (default: kept only on failure)
@@ -73,8 +73,8 @@ target="$2"
 shift 2
 
 # Fail closed: only these verification targets may run through this unsandboxed wrapper.
-if ! printf '%s' "$target" | grep -Eq '^(test-[A-Za-z0-9_-]+|lint[A-Za-z0-9_-]*|format-check|typecheck|vite-build[A-Za-z0-9_-]*|audit[A-Za-z0-9_-]*)$'; then
-  die "refusing make target '$target' (allowed: test-*, lint*, format-check, typecheck, vite-build*, audit*)"
+if ! printf '%s' "$target" | grep -Eq '^(test-[A-Za-z0-9_-]+|lint[A-Za-z0-9_-]*|format-check|typecheck|vite-build[A-Za-z0-9_-]*|audit[A-Za-z0-9_-]*|scripts-test|scripts-check)$'; then
+  die "refusing make target '$target' (allowed: test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check)"
 fi
 for arg in "$@"; do
   printf '%s' "$arg" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' || die "refusing argument '$arg' (only VAR=value make variables are allowed)"
