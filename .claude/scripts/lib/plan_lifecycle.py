@@ -246,6 +246,23 @@ class Store:
             src.rename(dst)
 
 
+def master_phases_merged(plan: Path, no_pr: bool) -> bool:
+    """True for a real master whose every phase step (numbered or lettered) carries a merged `**Status:**`.
+
+    A master has no branch, and its umbrella issue is closed by no PR of its own (a split final phase closes only its
+    own sub-issue), so `close_for_plans` accepts this as the merge evidence the branch/closing-reference check lacks.
+    """
+    doc = plan_parse.parse_plan(plan)
+    if plan_parse.reconcile_skip_reason(doc, plan) is not None:
+        return False
+    try:
+        lines = plan.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    phases = [s for s in (*doc.steps, *lettered_steps(lines)) if s.sub_plan_link is not None or s.branch is not None]
+    return bool(phases) and all(step_settled(s, no_pr) for s in phases)
+
+
 def close_for_plans(
     store: Store, bucket: str, plans: list[tuple[Path, int]], dry_run: bool, ignore_topic: str | None = None
 ) -> tuple[int, int]:
@@ -270,7 +287,12 @@ def close_for_plans(
             print(f"issue    #{number} left open: a plan still in open/ names it")
         elif number in held_by_pr:
             print(f"issue    #{number} left open: PR #{held_by_pr[number]} will close it on merge")
-        elif merged is not None and number not in merged[1] and wf_frontmatter.parse(plan).get("branch", "") not in merged[0]:
+        elif (
+            merged is not None
+            and number not in merged[1]
+            and wf_frontmatter.parse(plan).get("branch", "") not in merged[0]
+            and not master_phases_merged(plan, False)
+        ):
             print(f"issue    #{number} left open: no merged PR found for its branch or issue")
         elif dry_run:
             print(f"issue    #{number} would be closed ({plan.parent.parent.name}/{plan.parent.name}/{plan.stem})")

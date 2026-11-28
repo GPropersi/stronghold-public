@@ -468,7 +468,15 @@ does not persist in a subagent.
 - **5e. Issue wiring:** only the **last** part in merge order carries `Closes #<issue>`; every earlier
   part carries `Part of #<issue>`; the unrelated-changes part gets its **own** issue, since it is not
   part of the original work. The trap: `/git-push` appends `Closes` automatically, so reused naively all
-  parts close the same issue and the *first* merge closes it prematurely. §5.
+  parts close the same issue and the *first* merge closes it prematurely. §5. **The umbrella follows the
+  same rule:** when the plan is a phase of a master, resolve `<master-issue-number>` and `<is-final-phase>`
+  exactly as `/git-push` Step 2c items 3-4 do (the master via the `**Master plan:**` link, final phase =
+  every other phase `finished: true`). If it is the final phase, the **last** part also carries
+  `Closes #<master-issue-number>`, and every earlier part says "Part of #<umbrella>" in prose, never a
+  closing keyword; then include `<master-issue-number>` in that last part's `pr-closing-check.sh --expect`.
+  *Why:* a 7-part split's last PR closed only its own sub-issue, so umbrella #828 stayed open after every
+  phase had merged. `plan-lifecycle.sh close-issues` now also closes a master's umbrella once all its phases
+  are merged, as a backstop.
 - **5f. Write `pushed` into the manifest's `status` column** the moment the branch is pushed and the PR
   is open — the write 1b's resume reads to skip 5a-5e and re-enter at 5g. §5-§6.
 - **5g. Wait for CI** with `GH_TOKEN=$(<token-generator>) gh pr checks <PR#>`, polled by the **Monitor
