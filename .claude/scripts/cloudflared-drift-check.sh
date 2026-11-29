@@ -35,7 +35,10 @@ export TZ=UTC
 log() { printf '%s drift-check %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >&2; }
 die() { local rc=$1; shift; log "phase=fatal rc=$rc $*"; exit "$rc"; }
 
-is_uint() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; esac; return 0; }
+SCRIPT_DIR=$(dirname "$SCRIPT_PATH")
+# shellcheck source=lib/drift-alerts.sh
+. "$SCRIPT_DIR/lib/drift-alerts.sh"
+
 uint_env() { # <target var> <env name> <default>
   local raw=${!2:-$3}
   is_uint "$raw" || die 2 "invalid $2=$raw"
@@ -59,6 +62,7 @@ load_config() {
   if [ "${CFD_TEST:-}" = 1 ] && [ -n "${CFD_NOW:-}" ]; then NOW=$CFD_NOW; fi
   [[ $NOW =~ ^[0-9]+(\.[0-9]+)?$ ]] || die 2 "invalid CFD_NOW=$NOW"
   NOW_INT=${NOW%.*}
+  # shellcheck disable=SC2034 # read by lib/drift-alerts.sh
   ALERT_DIR=$STATE_DIR/alerts
 }
 
@@ -98,104 +102,18 @@ fetch_release() { # <tag|latest>: sets REL_TAG and REL_PUB (epoch) and REL_EPOCH
 
 # ---- alerts ------------------------------------------------------------------------------------
 API_OK=1
-declare -A ALERT_MSG=()
 declare -A DOWN=()
-want_alert() { ALERT_MSG[$1]=$2; } # <key> <message>
 
-post_webhook() { # <message>: the URL travels on curl's stdin config, never argv or a temp file
-  local url text err rc t0
-  url=$(head -n1 "$WEBHOOK_FILE" 2>/dev/null | tr -d '\r\n')
-  if [ -z "$url" ]; then log "phase=webhook rc=1 reason=no-url"; return 1; fi
-  if [ $((8#$(stat -c %a "$WEBHOOK_FILE") & 8#077)) -ne 0 ]; then
-    log "phase=webhook rc=1 reason=webhook-file-accessible-to-group-or-others (need 0600)"
-    return 1
-  fi
-  if [[ ! $url =~ ^https://[A-Za-z0-9._~:/?#@!\&\'\(\)*+,\;=%-]+$ ]]; then
-    log "phase=webhook rc=1 reason=webhook-url-not-a-plain-https-url"
-    return 1
-  fi
-  # newlines survive the filter and become the two characters \n inside the JSON string (curl's config reader
-  # turns \\n into \n); Discord's content limit is 2000 characters, so cap well below it
-  text=$(printf '%s' "[drift-check] $1" | tr -cd 'A-Za-z0-9 .,:;_/=()[]+\n-')
-  text=${text:0:1990}
-  text=${text//$'\n'/\\\\n}
-  t0=$SECONDS
-  err=$(printf 'url = "%s"\nheader = "Content-Type: application/json"\ndata = "{\\"content\\":\\"%s\\"}"\n' "$url" "$text" \
-    | timeout "$TIMEOUT_S" curl -sS --fail --proto '=https' --max-time "$TIMEOUT_S" -o /dev/null -K - 2>&1)
-  rc=$?
-  err=${err//"$url"/***}
-  log "phase=webhook rc=$rc dur=$((SECONDS - t0))s err=${err:-none}"
-  return "$rc"
-}
-
-webhook_enabled() { [ -r "$WEBHOOK_FILE" ] && [ -s "$WEBHOOK_FILE" ]; }
-
-DIGEST_LIMIT=1880 # body characters; post_webhook adds a short prefix and Discord allows 2000
-DIGEST=""
-build_digest() { # <due keys...>: one line per alert into DIGEST, cut with a "...and N more" tail when over the limit
-  local total=$# i=0 included=0 key line tail="" reserve=24
-  DIGEST=""
-  for key in "$@"; do
-    line="- ${ALERT_MSG[$key]}"
-    if [ "$included" -eq "$i" ]; then # still filling; stop at the first line that does not fit
-      local need=$((${#DIGEST} + ${#line} + 1))
-      if [ "$i" -lt $((total - 1)) ]; then need=$((need + reserve)); fi
-      if [ "$need" -le "$DIGEST_LIMIT" ]; then
-        DIGEST+="$line"$'\n'
-        included=$((included + 1))
-      elif [ "$included" -eq 0 ]; then # a single oversized line is cut rather than dropped
-        DIGEST+="${line:0:$((DIGEST_LIMIT - reserve))}"$'\n'
-        included=1
-      fi
-    fi
-    i=$((i + 1))
+drift_keep_record() { # <key>: rc 0 keeps the dedupe record of a rule that could not be evaluated this run
+  local k=$1 h
+  # a down host or unknown release left the rule unevaluated
+  case "$k" in behind-* | old-* | agex-*) if [ -z "$LATEST" ]; then return 0; fi ;; esac
+  # a failed tunnel listing evaluated no per-host rule, so every per-host record is kept
+  case "$k" in down-* | ready-* | behind-* | old-* | agex-*) if [ "$API_OK" = 0 ]; then return 0; fi ;; esac
+  for h in "${!DOWN[@]}"; do
+    case "$k" in down-"$h" | ready-"$h" | behind-"$h" | old-"$h" | agex-"$h") return 0 ;; esac
   done
-  if [ "$included" -lt "$total" ]; then tail="...and $((total - included)) more"; fi
-  DIGEST=${DIGEST%$'\n'}
-  if [ -n "$tail" ]; then DIGEST+=$'\n'"$tail"; fi
-}
-
-send_alerts() { # keyed dedupe with a reminder; cleared conditions are forgotten so a recurrence alerts at once
-  local key last k h due=()
-  if ! mkdir -p "$ALERT_DIR"; then log "phase=alert decision=skipped reason=cannot-create-$ALERT_DIR"; return 0; fi
-  while IFS= read -r key; do
-    [ -n "$key" ] || continue
-    last=$(cat "$ALERT_DIR/$key" 2>/dev/null)
-    is_uint "$last" || last=""
-    if [ -n "$last" ] && [ "$((NOW_INT - last))" -lt "$REMINDER_S" ]; then
-      log "phase=alert key=$key decision=suppressed"
-      continue
-    fi
-    if ! webhook_enabled; then
-      log "phase=alert key=$key decision=log-only alerts=disabled msg=${ALERT_MSG[$key]}"
-      continue
-    fi
-    log "phase=alert key=$key decision=send msg=${ALERT_MSG[$key]}"
-    due+=("$key")
-  done < <(printf '%s\n' "${!ALERT_MSG[@]}" | sort)
-  if [ "${#due[@]}" -gt 0 ]; then
-    build_digest "${due[@]}"
-    # one POST for the run; a failure marks nothing as sent, so every due alert fires again next run (fail closed)
-    if post_webhook "$DIGEST"; then
-      for key in "${due[@]}"; do
-        printf '%s' "$NOW_INT" >"$ALERT_DIR/$key" || log "phase=alert key=$key decision=record-failed (it will re-alert next run)"
-      done
-    else
-      log "phase=alert decision=failed keys=${#due[@]} (none marked sent)"
-    fi
-  fi
-  for key in "$ALERT_DIR"/*; do
-    [ -e "$key" ] || continue
-    k=$(basename "$key")
-    # keep the dedupe record of a rule that could not be evaluated this run (down host, unknown release)
-    case "$k" in behind-* | old-* | agex-*) if [ -z "$LATEST" ]; then continue; fi ;; esac
-    # a failed tunnel listing evaluated no per-host rule, so every per-host record is kept
-    case "$k" in down-* | ready-* | behind-* | old-* | agex-*) if [ "$API_OK" = 0 ]; then continue; fi ;; esac
-    for h in "${!DOWN[@]}"; do
-      case "$k" in down-"$h" | ready-"$h" | behind-"$h" | old-"$h" | agex-"$h") continue 2 ;; esac
-    done
-    if [ -z "${ALERT_MSG[$k]:-}" ]; then rm -f "$key"; fi
-  done
+  return 1
 }
 
 # ---- Cloudflare API ----------------------------------------------------------------------------
