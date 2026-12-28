@@ -109,6 +109,7 @@ Run with `run-suite.sh`:
 #### Tick the Step's Body Boxes:
 - Tick every `- [ ]` under the completed step's `### N.` heading to `- [x]` (the body boxes are the only progress record; do not create or update a `## Progress Tracking` section).
 - Leave boxes marked `(post-merge)` / `(manual, post-merge)` or `[~]` as they are; they are completed by reconcile, a human, or deferral.
+- **A check only the PR's CI can make never keeps a step or the plan open.** When a `Must be true:` item or a plain box can only be proven by the PR's own CI run ("confirmed on the PR's first CI run") and everything provable locally is proven, write it under the step as `- [ ] (post-merge) [ci: <exact CI step name>] <the item>`, replacing the plain box or list item, and leave it unticked. Then set the Finished Flag as usual: the open box records honestly what is not yet confirmed. Only for a check that needs GitHub; anything you could run here is run here.
 
 #### Update the Finished Flag:
 - If all steps are complete, first run `~/code/.claude/scripts/plan-status.sh <repo>/<plan-name> --verify`; on exit 5 STOP and report the unticked boxes it prints. Otherwise set `finished: true` under the plan's `## Status` heading (never in frontmatter).

@@ -309,21 +309,24 @@ make -C <wt> up d=1                             # generates the compose env file
 
 (`affected-markers` is listed after the merge only for layout; run it first — see §3.)
 
+Test targets run through `~/code/.claude/scripts/run-suite.sh <wt> <target> [VAR=value]` (written `run-suite.sh`
+below): it queues them host-wide in hostq, and the `block-uncapped-heavy.sh` hook denies a bare `make … test*`.
+
 **Backend-shaped part** (example: a members limiter + a new `MEMBER_ADDED` metrics dimension)
 
 ```
 make -C <wt> typecheck
-make -C <wt> test-js
-make -C <wt> test-marker-parallel m=members          # the part's own domain marker
-make -C <wt> test-marker-parallel m=mobile_api       # the /api/v1 bearer-token surface
-make -C <wt> test-marker-parallel m=unit
-make -C <wt> test-marker-parallel m=cli              # ← tests/integration/system/ lives here (§6d-2)
+run-suite.sh <wt> test-js
+run-suite.sh <wt> test-marker-parallel m=members     # the part's own domain marker
+run-suite.sh <wt> test-marker-parallel m=mobile_api  # the /api/v1 bearer-token surface
+run-suite.sh <wt> test-marker-parallel m=unit
+run-suite.sh <wt> test-marker-parallel m=cli         # ← tests/integration/system/ lives here (§6d-2)
 make -C <wt> audit                                   # metrics event coverage
 make -C <wt> audit-endpoints                         # only if the part changes routes
 make -C <wt> generate-types
 git -C <wt> diff --exit-code frontend/types/         # must print nothing and exit 0
 # once, at the very end, before pushing — never inside an iteration loop:
-make -C <wt> test-marker-parallel-built m=members_ui
+run-suite.sh <wt> test-marker-parallel-built m=members_ui
 ```
 
 **Frontend-shaped part** — remember it is gated on the **prefix** (§0), so the backend part it consumes
@@ -331,9 +334,9 @@ is already merged into `<wt>`; alone at `BASE` its `typecheck` fails by construc
 
 ```
 make -C <wt> typecheck                               # the gate the dependency arrow actually trips
-make -C <wt> test-js                                 # green here proves almost nothing (§6d-1)
+run-suite.sh <wt> test-js                            # green here proves almost nothing (§6d-1)
 make -C <wt> vite-build
-make -C <wt> test-marker-parallel-built m=<marker>_ui   # non-negotiable; run EVERY _ui marker the
+run-suite.sh <wt> test-marker-parallel-built m=<marker>_ui   # non-negotiable; run EVERY _ui marker the
                                                      # part's files resolve to, not just the first
 ```
 
@@ -341,10 +344,10 @@ make -C <wt> test-marker-parallel-built m=<marker>_ui   # non-negotiable; run EV
 
 ```
 make -C <wt> typecheck                               # the prefix carries the earlier parts' TS
-make -C <wt> test-js
+run-suite.sh <wt> test-js
 make -C <wt> vite-build
-make -C <wt> test-marker-parallel-built m=urls_ui    # the marker that owns the drive-by's UI test
-make -C <wt> test-backup-pipeline                    # ONLY if the part touches docker/ or an infra
+run-suite.sh <wt> test-marker-parallel-built m=urls_ui  # the marker that owns the drive-by's UI test
+run-suite.sh <wt> test-backup-pipeline               # ONLY if the part touches docker/ or an infra
                                                      # script; otherwise say "not applicable", never
                                                      # run it for show and never drop it silently
 ```
@@ -360,8 +363,8 @@ does not merely fail one check — **the entire test matrix never runs.**
 | Code Quality                   | `format.yml` → `Format`                                                              | `mise-config-check`, `format-check`                      | `make format-check` (inherited green — §1)            |
 | Code Quality                   | `lint.yml` → `Lint`                                                                  | `make lint`, then **`make typecheck`**                   | `make typecheck` ← blocks all of the below            |
 | Test                           | `test.yml` → `JS-Unit-Tests`                                                         | vitest                                                   | `make test-js`                                        |
-| Test                           | `test.yml` → `Tests-Integration` (10 legs)                                           | pytest per marker (`unit`, `members`, …)                 | `make test-marker-parallel m=<marker>`                |
-| Test                           | `test.yml` → `Tests-UI` (13 legs)                                                    | pytest per `*_ui` marker, **built assets**               | `make test-marker-parallel-built m=<marker>_ui`       |
+| Test                           | `test.yml` → `Tests-Integration` (13 legs)                                           | pytest per marker (`unit`, `members`, …)                 | `make test-marker-parallel m=<marker>`                |
+| Test                           | `test.yml` → `Tests-UI` (20 legs, plus `UI Tests Gate`)                              | pytest per `*_ui` marker (heavy ones sharded), **built assets** | `make test-marker-parallel-built m=<marker>_ui` |
 | Generated Types Freshness      | `types-staleness.yml`                                                                | regenerate `openapi.json` + `api.d.ts`, diff             | `make generate-types` + `git diff --exit-code`        |
 | Event Coverage Audit           | `event-coverage-staleness.yml`                                                       | `flask metrics audit`, regen `metrics-flows`             | `make audit` + the same `frontend/types/` diff        |
 | Endpoint Registry Audit        | `registry-staleness.yml`                                                             | `flask endpoints audit --strict`                         | `make audit-endpoints`                                |
@@ -374,7 +377,7 @@ from `docker/Dockerfile.Local`. The difference is the image's build shape, which
 Postgres-sidecar **timing** fix in the harness script itself — so the local run is a faithful gate for
 that class of change, and not for a change to the production Dockerfile.
 
-**`tsc --noEmit` is NOT part of the 13 `Tests-UI` legs.** It is the last step of `lint.yml`'s
+**`tsc --noEmit` is NOT part of the 20 `Tests-UI` legs.** It is the last step of `lint.yml`'s
 `Code Quality` job. `make typecheck` is therefore an **earlier and harder** gate than a UI leg — it
 gates the UI legs' existence.
 

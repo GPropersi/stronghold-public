@@ -51,7 +51,7 @@ VERBS = {
     "g": ("add repo/issue to", "added repo/issue to"),
 }
 FINISHED_RE = re.compile(r"^finished:\s*(true|false)\s*$", re.IGNORECASE)
-VOCAB_RE = re.compile(r"^(todo|in-progress|done|merged|moved)\b")
+VOCAB_RE = re.compile(r"^(todo|in-progress|done|merged|deployed|live-checked|moved)\b")
 LEAD_RE = re.compile(r"^[^A-Za-z0-9]+")
 STATUS_MAP = (
     ("not started", "todo"),

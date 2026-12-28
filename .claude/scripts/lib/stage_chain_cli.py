@@ -1,0 +1,2465 @@
+#!/usr/bin/env python3
+"""Command line of stage-chain.sh: start, list, pause, resume and cancel a stage chain (stdlib only).
+
+    stage_chain_cli.py start <repo>/<plan> [--from STAGE] [--check | --practice]
+    stage_chain_cli.py ls [--json] | show REF | cancel REF | resume REF      (REF: chain id or <repo>/<plan>)
+    stage_chain_cli.py off [--stop] | on | mode | live [--confirm] | observe
+    stage_chain_cli.py policy <repo>/<plan> [--session ID]
+    stage_chain_cli.py tick
+    stage_chain_cli.py test-alert
+
+`tick` (one pass over every active chain, run by the watcher each minute) and `resume` are the only commands that
+start or resume sessions, and `off --stop` the only one that stops them, always through the session adapter. A launch
+saves its intent to disk before the adapter runs and re-reads the kill switch and the mode right before the `claude`
+call. See stage-chain.sh --help for exit codes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import io
+import json
+import os
+import re
+import signal
+import sys
+import time
+from pathlib import Path
+
+LIB_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(LIB_DIR))
+
+import plan_parse  # noqa: E402
+import push_gate  # noqa: E402
+import stage_chain  # noqa: E402
+import stage_chain_alerts as alerts  # noqa: E402
+import stage_chain_master as masters  # noqa: E402
+import stage_chain_pr  # noqa: E402
+import stage_chain_sessions  # noqa: E402
+import stage_chain_steps  # noqa: E402
+import stage_chain_store as store  # noqa: E402
+import stage_chain_world as world  # noqa: E402
+import stage_result  # noqa: E402
+
+OK, DENIED, USAGE = 0, 1, 2
+NO_PLAN, ACTIVE_CHAIN, OFF_PRESENT, NO_ALERTS, OBSERVE_MODE, STARTED, CHAIN_CALLER, NO_RECORD = 3, 10, 11, 12, 13, 14, 15, 16
+LOCK_BUSY, BAD_STATE, NO_CHAIN, REFUSED, NOTHING, NEEDS_CONFIRM, ALERT_FAILED = 17, 18, 19, 20, 21, 22, 23
+SESSION_ENV = "CLAUDE_CODE_SESSION_ID"
+CHAIN_ID = re.compile(r"^c-\d+-[0-9a-f]{8}$")
+NOT_STARTED_VALUES = ("", "-", "n/a", "none", "null")
+# A fixer session is granted its policy only while its own round is the chain's current one.
+FIXER_POLICY_STATES = ("running", "waiting-user", "usage-limited")
+SAFE_ARG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+TICK_BUDGET = 90  # seconds for the whole tick, alerts included; each adapter call has its own cap (60 s launch, 20 s others)
+TICK_TIMEOUT = 24  # exit of a tick ended by its own watchdog
+LAUNCH_ROOM_SHARE = 7 / 9  # a launch or resume starts only with this share of the budget left (70 s of 90)
+ALERT_RESERVE_SHARE = 1 / 3  # no new chain pass starts in the last third of the budget: the alert round needs it
+GAP_REPORT_AFTER = 600  # a heartbeat older than this at the next tick is a gap worth reporting
+CRON_LOG_MAX = 2 * 1024 * 1024
+DEADMAN_STALE = 600  # a heartbeat older than this with a chain to watch is a stopped watcher
+LISTING_ALERT_AFTER = 5  # ticks in a row without a session listing before the user is told
+DEADMAN_RECHECK = 75  # a stale heartbeat is looked at again after this many seconds (the unit allows 120) before alerting
+DEADMAN_UPTIME = 600 # the deadman does nothing until the host has been up this long
+DEADMAN_REPEAT = 6 * 3600  # a stopped watcher that stays stopped is alerted again after this long
+APPLY_MIN_LEFT = 3.0  # the second pass steps its chains unless the tick has less than this left
+APPLY_LOCK_WAIT = 5.0 # the second pass of a tick waits this long for the state lock, then leaves its answers for next time
+PR_CURSOR = "pr-cursor"  # which chain's PR was read first last time (a slow one is not always first)
+TICK_LOCK_WAIT = 1.0 # a tick that finds the lock held exits: the earlier one ran into this minute
+CI_STEPS_MAX, CI_STEP_NAME_MAX = 5, 100  # how many `[ci: ...]` steps of a plan are looked up on its PR
+RESOLVE_TRIES, RESOLVE_PAUSE = 3, 1.0  # looks for a launched session in the list before leaving it to the next tick
+CRASH_EXIT = 99
+# The named steps of a launch, in order. STAGE_CHAIN_CRASH_AFTER=<step> (test seam) exits the process right after one.
+CRASH_STEPS = ("intent-saved", "off-read", "launched", "id-saved", "listed", "confirmed")
+PARK_CRASH_STEPS = ("park-checked", "park-stopped")  # the same seam, inside a park: before the stop and right after it
+
+
+def crash_point(step: str) -> None:
+    if stage_result.seam_env("STAGE_CHAIN_CRASH_AFTER") == step:
+        os._exit(CRASH_EXIT)
+
+
+class Refusal(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def say(text: str = "") -> None:
+    print(text)
+
+
+def fail(code: int, message: str) -> int:
+    print(f"stage-chain: {message}", file=sys.stderr)
+    return code
+
+
+# ----------------------------------------------------------------------------- observation helpers
+
+def check_record(plan_arg: str, stage: str) -> dict:
+    """`stage-result.sh check <plan> --stage S --json`, in process. Anything odd reads as `malformed`."""
+    args = argparse.Namespace(plan=plan_arg, stage=stage, session=None, after=None, json=True)
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            stage_result.cmd_check(args)
+        data = json.loads(buffer.getvalue())
+    except Exception as exc:  # noqa: BLE001 - never let a crash read as a verdict
+        return {"status": "malformed", "exit": 5, "reasons": [f"check failed: {type(exc).__name__}"], "record": None}
+    return data if isinstance(data, dict) else {"status": "malformed", "exit": 5, "reasons": ["bad check output"],
+                                                "record": None}
+
+
+def open_plan(plan_arg: str) -> tuple[Path, object] | str:
+    """(plan path, parsed plan) for an open plan that parses, or why not."""
+    try:
+        bucket, name = stage_result.split_plan_arg(plan_arg)
+        path = stage_result.find_plan(bucket, name)
+    except (stage_result.Usage, stage_result.Ambiguous) as exc:
+        return str(exc)
+    if path is None:
+        return f"plan not found: {plan_arg}"
+    if path.parent.parent.name != "open":
+        return f"{plan_arg} is not an open plan"
+    try:
+        doc = plan_parse.parse_plan(path)
+    except Exception as exc:  # noqa: BLE001
+        return f"plan does not parse: {type(exc).__name__}"
+    if not doc.steps:
+        return f"{plan_arg} has no steps"
+    return path, doc
+
+
+def read_capacity(chain: dict | None = None, listing: list[dict] | None = None) -> bool | None:
+    """Can one more chained session start? `wt-capacity.sh <repo-dir> --json` with `suites_ceiling` above 0 where the
+    repo has one, at least 3 GB MemAvailable, and fewer than 15 live Claude sessions. None (unmeasured) reads as "not
+    enough" in the state machine, so a launch is queued, never started on a guess.
+
+    Under the test seams the answer is `STAGE_CHAIN_CAPACITY` (`ok` or `full`), and unmeasured when it is not set."""
+    if stage_result.test_mode():
+        return {"ok": True, "full": False}.get(stage_result.seam_env("STAGE_CHAIN_CAPACITY") or "")
+    repo_dir = None
+    if chain is not None and chain["repo"] != "stronghold":
+        found = stage_result.find_repo_dir(chain["repo"])
+        if found is None:
+            return None
+        repo_dir = found[1]
+    return world.measure_capacity(listing, repo_dir)
+
+
+def safe_capacity(chain: dict, listing: list[dict] | None) -> bool | None:
+    """`read_capacity` that cannot abort a tick: an exception reads as unmeasured (so a launch is queued, never started
+    on a guess) and is logged on change, then at most hourly."""
+    try:
+        return read_capacity(chain, listing)
+    except Exception as exc:  # noqa: BLE001 - the answer is "unknown", which every caller treats as "not enough"
+        text = f"capacity could not be read: {type(exc).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc).split())))[:120]}"
+        stamp = store.now()
+        if store.should_log(f"capacity:{chain['repo']}", text, stamp):
+            print(f"stage-chain: {text}", file=sys.stderr)
+            store.append_events_quietly([{"ts": stamp, "event": "capacity-error", "repo": chain["repo"], "error": text}])
+        return None
+
+
+def safe_list(adapter: stage_chain_sessions.Sessions) -> list[dict] | None:
+    """The session list, or None when it cannot be read (the adapter logged why). Never a guess."""
+    try:
+        data = adapter.list()
+    except Exception:  # noqa: BLE001 - an unreadable list is "unknown", which every caller treats as "wait"
+        return None
+    return data if isinstance(data, list) else None
+
+
+_UNSET = object()
+
+
+def build_observations(chain: dict, chains: list[dict], stamp: int, listing: list[dict] | None = None,
+                       capacity: object = _UNSET, step_gate: stage_chain_steps.StepGate | None = None,
+                       resuming: bool = False) -> dict:
+    """What a caller can see now. The tick adds the session observation; a CLI command leaves it unknown.
+
+    `step_ok` (the step check of a master step's chain) is added only for a plan-creator launch decision (see
+    `stage_chain_steps.wanted`); every other chain's observations lack the key and build no resolver."""
+    obs = _observations(chain, chains, stamp, listing, capacity)
+    if stage_chain_steps.wanted(chain, resuming):
+        obs["step_ok"] = stage_chain_steps.check_chain(step_gate, chain)
+    return obs
+
+
+def _observations(chain: dict, chains: list[dict], stamp: int, listing: list[dict] | None, capacity: object) -> dict:
+    plan_arg = f"{chain['repo']}/{chain['plan']}"
+    stages = {chain["link"], chain.get("waiting_link"), stage_chain.PREREQ.get(chain["link"]), "git-push", "split-pr",
+              "plan-reviewer"}
+    if chain.get("from_stage") == stage_chain.FIRST_STAGE:
+        stages.add(stage_chain.FIRST_STAGE)  # the plan may not exist yet: its record reads `missing`
+    launches, others = store.global_counts(chains, chain["chain_id"], stamp)
+    return {
+        "off": store.read_off(), "mode": store.read_mode(), "last_tick_at": store.read_heartbeat(),
+        "records": {stage: check_record(plan_arg, stage) for stage in sorted(s for s in stages if s)},
+        "plan_ok": not isinstance(open_plan(plan_arg), str),
+        "capacity": safe_capacity(chain, listing) if capacity is _UNSET else capacity, "other_active": others,
+        "launches_24h": launches, "session": None, "pr": None, "usage_hold_until": usage_hold_until(chains),
+    }
+
+
+HOLD_FOREVER = 2 ** 62
+
+
+def usage_hold_until(chains: list[dict]) -> int | None:
+    """No launch or resume happens before this time: the latest reset (plus the hold) of any usage-limited chain. A
+    usage-limited chain whose reset time cannot be read holds everything until the user looks (the machine hands it to
+    the user at once, which ends the hold)."""
+    until: int | None = None
+    for chain in chains:
+        if chain.get("state") != "usage-limited":
+            continue
+        reset = chain.get("usage_reset_at")
+        value = reset + stage_chain.USAGE_HOLD if stage_chain.is_int(reset) else HOLD_FOREVER
+        until = value if until is None else max(until, value)
+    return until
+
+
+# ----------------------------------------------------------------------------- chain lookup
+
+def caller_is_chain(adapter: stage_chain_sessions.Sessions | None = None) -> bool:
+    """True when this process runs inside a chained session. Recognised by session id only: the exact saved id, a
+    saved 8-character launch id (a prefix of the full id), or an intent's short id. There is no environment marker:
+    a supervisor passes its own environment to every later session, the user's included, so a marker would label
+    the user's sessions as the chain's (probe B, 2026-12-27).
+
+    One window remains: a launch decided but with no id saved yet (the launcher holds the state lock until the
+    printed id is saved, so this only outlives a crashed launcher). Inside it an unknown background session, or one
+    that cannot be checked, counts as a chain; a terminal session never does. Unreadable state counts as yes."""
+    session = os.environ.get(SESSION_ENV, "").strip()
+    if not session:
+        return False
+    try:
+        if store.chain_owns_session(session):
+            return True
+        if not store.launch_in_flight(stage_result.now(), stage_chain.INTENT_GRACE):
+            return False
+    except store.StoreError:
+        return True
+    listing = safe_list(adapter if adapter is not None else stage_chain_sessions.RealSessions())
+    if listing is None:
+        return True
+    entry = next((s for s in listing if s.get("sessionId") == session), None)
+    return entry is None or entry.get("kind") != "interactive"
+
+
+def require_user(adapter: stage_chain_sessions.Sessions | None = None) -> None:
+    if caller_is_chain(adapter):
+        raise Refusal(CHAIN_CALLER, "a chained session cannot change chain authority (or the caller could not be checked)")
+
+
+def pick_chain(ref: str, chains: list[dict]) -> dict:
+    if CHAIN_ID.match(ref):
+        for chain in chains:
+            if chain["chain_id"] == ref:
+                return chain
+        raise Refusal(NO_CHAIN, f"no chain {ref}")
+    try:
+        bucket, name = stage_result.split_plan_arg(ref)
+    except stage_result.Usage as exc:
+        raise Refusal(USAGE, str(exc)) from exc
+    matching = [c for c in chains if (c["repo"], c["plan"]) == (bucket, name)]
+    if not matching:
+        raise Refusal(NO_CHAIN, f"no chain for {ref}")
+    active = [c for c in matching if store.is_active(c)]
+    return max(active or matching, key=lambda c: (c["created_at"], c["chain_id"]))
+
+
+def load_all(lenient: bool = False) -> list[dict]:
+    """Every chain, or a refusal when any chain file is unreadable. `lenient` (list, show, cancel: actions that cannot
+    launch anything) uses the good chains and reports the bad files on stderr."""
+    try:
+        chains, bad = store.load_chains()
+    except store.StoreError as exc:
+        raise Refusal(BAD_STATE, str(exc)) from exc
+    if bad and lenient:
+        print("stage-chain: unreadable chain file(s): " + ", ".join(f"{n} ({why})" for n, why in bad[:5]),
+              file=sys.stderr)
+    elif bad:
+        raise Refusal(BAD_STATE, "unreadable chain file(s): " + ", ".join(f"{n} ({why})" for n, why in bad[:5]))
+    return chains
+
+
+# ----------------------------------------------------------------------------- start
+
+def describe_authorizations(auth: dict) -> list[str]:
+    return [
+        "Starting this chain authorizes, for this plan only:",
+        "  - pushing a non-UI branch (starting the chain is the explicit push request; push-gate must still pass)",
+        "  - accepting a split over the size ceiling, whatever the number of parts, including the HP part",
+        "  - pushing CI fixes to a PR the chain follows, and resolving its merge conflicts",
+        "Not included: " + ", ".join(auth["never"]) + ".",
+        "Existing hooks, permission rules and push-gate apply unchanged; no permission-bypass flag is ever passed.",
+    ]
+
+
+def plan_started(doc: object) -> bool:
+    for step in doc.steps:  # type: ignore[attr-defined]
+        if (step.started or "").strip().lower() not in NOT_STARTED_VALUES:
+            return True
+        if any(box.state == "done" for box in step.boxes):
+            return True
+    return False
+
+
+def needed_record(plan_arg: str, from_stage: str) -> str | None:
+    """None when the record that `from_stage` needs is current, else why not."""
+    wanted = {"run-plan": [("plan-reviewer", "ready")], "git-push": [("run-plan", "ready")],
+              "split-pr": [("git-push", "split-handoff"), ("split-pr", "waiting-merge")]}.get(from_stage)
+    if wanted is None:
+        return None
+    for stage, result in wanted:
+        verdict = check_record(plan_arg, stage)
+        record = verdict.get("record")
+        if verdict.get("status") == "current" and verdict.get("exit") == 0 and isinstance(record, dict) \
+                and record.get("result") == result:
+            return None
+    names = " or ".join(f"a current {result} {stage} record" for stage, result in wanted)
+    return f"{from_stage} needs {names}"
+
+
+def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_pass: bool = False,
+                 parent: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None) -> None:
+    """Raise Refusal with the plan's exit code for the first failing precondition (not the observe-mode one).
+
+    `masters_pass` is the one caller that is not the user: the masters pass creating a step's chain. It skips only
+    `require_user` and, for a plan-creator chain (whose plan does not exist yet), `open_plan`, which the step check
+    (`stage_chain_steps`, on the chain's `parent`) replaces. Every other precondition is evaluated as for a typed start."""
+    first = from_stage == stage_chain.FIRST_STAGE
+    if first and not masters_pass:
+        raise Refusal(USAGE, "a chain starts at plan-creator only from a master run (make chain-start PLAN=<repo>/<master>)")
+    doc = None
+    if first:
+        bucket, name = stage_result.split_plan_arg(plan_arg)
+        answer = stage_chain_steps.check_chain(step_gate, {"repo": bucket, "plan": name, "parent": parent})
+        if not stage_chain.step_startable(answer):
+            raise Refusal(NO_PLAN, stage_chain.step_notice({"repo": bucket, "plan": name}, answer)[0])
+    else:
+        found = open_plan(plan_arg)
+        if isinstance(found, str):
+            raise Refusal(NO_PLAN, found)
+        _path, doc = found
+    if not masters_pass:
+        require_user()
+    if store.read_off() is not False:
+        raise Refusal(OFF_PRESENT, "the kill switch OFF exists or cannot be checked (make chain-on clears it)")
+    bucket, name = stage_result.split_plan_arg(plan_arg)
+    for chain in chains:
+        if (chain["repo"], chain["plan"]) == (bucket, name) and store.is_active(chain):
+            raise Refusal(ACTIVE_CHAIN, f"chain {chain['chain_id']} is active for {plan_arg} ({chain['state']})")
+    if not store.alerts_proven(store.now()):
+        raise Refusal(NO_ALERTS, "no test alert was delivered in the last 30 days (make chain-ping)")
+    if doc is not None and from_stage in ("plan-reviewer", "run-plan") and plan_started(doc):
+        raise Refusal(STARTED, f"{plan_arg} already has a started step; start at git-push or later")
+    problem = needed_record(plan_arg, from_stage)
+    if problem:
+        raise Refusal(NO_RECORD, problem)
+
+
+def cmd_start(args: argparse.Namespace) -> int:
+    if args.from_stage == stage_chain.FIRST_STAGE:
+        return fail(USAGE, "--from plan-creator is not accepted: a master's steps start there by themselves; "
+                           "start the master with make chain-start PLAN=<repo>/<master>")
+    if args.from_stage not in stage_chain.START_STAGES:
+        return fail(USAGE, f"--from must be one of {', '.join(stage_chain.START_STAGES)}")
+    try:
+        stage_result.split_plan_arg(args.plan)
+    except stage_result.Usage as exc:
+        return fail(USAGE, str(exc))
+    try:
+        if args.check:
+            start_checks(args.plan, args.from_stage, load_all())
+            if store.read_mode() != "live":
+                raise Refusal(OBSERVE_MODE, "mode is observe: a start would proceed but nothing would launch")
+            say(f"would start {args.plan} from {args.from_stage}")
+            return OK
+        with store.locked():
+            start_checks(args.plan, args.from_stage, load_all())
+            bucket, name = stage_result.split_plan_arg(args.plan)
+            stamp = store.now()
+            shadow = store.read_mode() != "live"
+            if args.practice and not shadow:  # read once, under the lock: going live can never make this a real chain
+                raise Refusal(USAGE, "mode is live: --practice starts shadow chains only; nothing started")
+            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, args.from_stage, shadow, stamp)
+            store.save_chain(chain)
+            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": args.plan,
+                                  "from": args.from_stage, "shadow": shadow}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    say(f"chain {chain['chain_id']} started for {args.plan} from {args.from_stage}")
+    if shadow:
+        say("mode is observe: this is a shadow chain. Nothing will launch; run the stages by hand and the chain "
+            "logs what it would have launched.")
+    for line in describe_authorizations(chain["authorizations"]):
+        say(line)
+    return OK
+
+
+# ----------------------------------------------------------------------------- list, show, cancel
+
+def age(seconds: int) -> str:
+    seconds = max(0, seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def unconfirmed_launch(chain: dict) -> bool:
+    """A launch was decided and never confirmed: a session may be running that the chain cannot name or adopt."""
+    intent = chain.get("intent")
+    return isinstance(intent, dict) and intent.get("phase") in ("launching", "launched") \
+        and chain.get("state") not in stage_chain.TERMINAL
+
+
+def intent_advice(chain: dict) -> str:
+    """What to do about an unconfirmed launch: `chain-resume` is refused (it could start a second session for the
+    stage), so the way on is to cancel this chain and start again."""
+    intent = chain["intent"]
+    session = intent.get("short_id") or f"the one named {intent.get('name')}"
+    return (f"chain {chain['chain_id']} has a launch that was decided but never confirmed: a session may be running "
+            "that the chain cannot name, so make chain-resume is refused. To go on: (1) run `claude agents` and, if "
+            f"{session} is running, stop it with `claude stop <id>`; (2) cancel this chain: "
+            f"make chain-cancel PLAN={chain['chain_id']}; (3) start again: make chain-start PLAN={chain['repo']}/{chain['plan']}")
+
+
+def next_action(chain: dict) -> str:
+    state, link = chain["state"], chain["link"]
+    if unconfirmed_launch(chain):
+        return "launch never confirmed: check claude agents, cancel, then start again (make chain-resume is refused)"
+    table = {
+        "starting": f"launch {chain['from_stage']} on the next tick",
+        "running": f"wait for the {link} record",
+        "waiting-user": "answer the waiting question",
+        "usage-limited": "wait for the usage limit to reset",
+        "waiting-ui-push": "run /git-push yourself",
+        "waiting-merge": f"merge PR {chain.get('pr')}",
+        "waiting-capacity": "launch when memory frees",
+        "needs-user": f"decide, then {stage_chain.resume_command(chain)}",
+        "blocked": f"fix the cause, then {stage_chain.resume_command(chain)}",
+        "parked": f"{stage_chain.resume_command(chain)} when ready",
+    }
+    text = table.get(state, "-")
+    if chain["link"] in ("plan-reviewer", "run-plan") and chain.get("reason") in (
+            f"{chain['link']} reported blocked", f"{chain['link']} needs a decision"):
+        text = f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"
+    return text + (" (shadow: would launch only)" if chain["shadow"] and text != "-" else "")
+
+
+def last_session_name(chain: dict) -> str:
+    return next((s.get("name") for s in reversed(chain["sessions"]) if s.get("name")), "-") or "-"
+
+
+def cmd_ls(args: argparse.Namespace) -> int:
+    try:
+        chains = load_all(lenient=True)
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    stamp = store.now()
+    if args.json:
+        say(json.dumps(chains, sort_keys=True))
+        return OK
+    if not chains:
+        say("no chains")
+        return OK
+    rows = [("ID", "PLAN", "STATE", "AGE", "WAITING", "SESSION", "NEXT")]
+    for chain in sorted(chains, key=lambda c: (c["created_at"], c["chain_id"])):
+        rows.append((chain["chain_id"], f"{chain['repo']}/{chain['plan']}", chain["state"],
+                     age(stamp - chain["state_since"]), (chain["reason"] or "-")[:60], last_session_name(chain),
+                     next_action(chain)))
+    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        say("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
+    return OK
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    try:
+        chain = pick_chain(args.ref, load_all(lenient=True))
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    say(stage_chain.dumps(chain).rstrip())
+    if unconfirmed_launch(chain):
+        say("NOTE: " + intent_advice(chain))
+    lines: list[str] = []
+    with contextlib.suppress(OSError):
+        for line in (store.state_dir() / "events.jsonl").read_text().splitlines():
+            if f'"chain": "{chain["chain_id"]}"' in line:
+                lines.append(line)
+    say("recent events:" if lines else "no events logged")
+    for line in lines[-10:]:
+        say("  " + line)
+    return OK
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    try:
+        with store.locked():
+            chain = pick_chain(args.ref, load_all(lenient=True))
+            if chain["state"] in stage_chain.TERMINAL:
+                return fail(NOTHING, f"chain {chain['chain_id']} is already {chain['state']}")
+            stamp = store.now()
+            was = chain["state"]
+            chain.update(state="cancelled", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
+                         reason="cancelled by the user", held_state=None)
+            store.save_chain(chain)
+            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "cancel", "from": was}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    say(f"chain {chain['chain_id']} cancelled")
+    live = [s.get("short_id") or s.get("session_id") for s in chain["sessions"] if s.get("short_id") or s.get("session_id")]
+    intent = chain.get("intent")
+    if isinstance(intent, dict) and intent.get("phase") in ("launching", "launched"):
+        live.append(intent.get("short_id") or f"unconfirmed launch of {intent.get('name')}")
+        say("a launch was decided but never confirmed: a session may be running. Cancelling never launches, adopts or "
+            "stops it, and a session that turns up later stays untouched. To go on: check `claude agents`, stop any "
+            f"session of that launch, then start again: make chain-start PLAN={chain['repo']}/{chain['plan']}")
+    if live:
+        say("sessions this chain started are not stopped; stop any still running with: claude stop <id>  ("
+            + ", ".join(str(item) for item in live) + ")")
+    return OK
+
+
+# ----------------------------------------------------------------------------- resume
+
+def launch_prompt(chain: dict, stage: str, records: dict | None, record_id: str | None = None) -> str:
+    """The prompt of a launch: exactly the stage's slash command. Raises LaunchRefused (nothing was started) when it
+    cannot be built from the very record that authorized the launch, so a placeholder is never sent."""
+    plan = f"{chain['repo']}/{chain['plan']}"
+    if stage == stage_chain.FIRST_STAGE:
+        return plan_creator_prompt(chain)
+    if stage in ("plan-reviewer", "run-plan"):
+        return f"/{stage} {plan}"
+    if stage == "git-push":
+        verdict = (records or {}).get("run-plan")
+        rec = verdict.get("record") if isinstance(verdict, dict) else None
+        rec = rec if isinstance(rec, dict) else {}
+        repo_dir, branch = rec.get("repo_dir"), rec.get("branch")
+        if rec.get("record_id") != record_id or record_id is None:
+            raise stage_chain_sessions.LaunchRefused("the run-plan record is not the one that authorized this launch")
+        if isinstance(repo_dir, str) and isinstance(branch, str) and SAFE_ARG.match(repo_dir) and SAFE_ARG.match(branch):
+            return f"/git-push {repo_dir}:{branch}"
+        raise stage_chain_sessions.LaunchRefused("no plain repo directory and branch in the run-plan record")
+    if stage == "pr-review-fixer":
+        repo_dir, branch = chain.get("pr_repo_dir"), chain.get("pr_branch")
+        if isinstance(repo_dir, str) and isinstance(branch, str) and SAFE_ARG.match(repo_dir) and SAFE_ARG.match(branch) \
+                and stage_chain.is_int(chain.get("pr")):
+            return f"/pr-review-fixer --ci {repo_dir}:{branch} --plan {plan}"
+        raise stage_chain_sessions.LaunchRefused("no plain repo directory and branch for the PR this chain follows")
+    if stage == "split-pr":
+        return split_prompt(chain, records, record_id)
+    raise stage_chain_sessions.LaunchRefused(f"no launch prompt exists for {stage} yet")
+
+
+def plan_creator_prompt(chain: dict) -> str:
+    """`/plan-creator step <N> of <master> (repo <dir>) <plan>.md`: what `make plan-next` prints for the step, then the
+    name of the plan file to write, all on one line. Every part must be a plain argument, else nothing starts."""
+    parent = chain.get("parent")
+    if stage_chain.parent_problems(parent, False):
+        raise stage_chain_sessions.LaunchRefused("the chain has no usable step to plan")
+    if chain["repo"] == "stronghold":
+        repo_dir: str | None = "stronghold"
+    else:
+        found = stage_result.find_repo_dir(chain["repo"])
+        repo_dir = found[0] if found else None
+    parts = (parent["step"], parent["master"], repo_dir, f"{chain['plan']}.md")
+    if not all(isinstance(part, str) and SAFE_ARG.match(part) for part in parts):
+        raise stage_chain_sessions.LaunchRefused("the step, master, repo or plan name is not a plain argument")
+    return f"/plan-creator step {parts[0]} of {parts[1]} (repo {parts[2]}) {parts[3]}"
+
+
+SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+\.md$")
+
+
+def split_prompt(chain: dict, records: dict | None, record_id: str | None) -> str:
+    """`/split-pr --pre-pr --handoff <file>` (the file the git-push record named; with the manifest beside it the skill
+    resumes at the next unmerged part), else `/split-pr <branch>`. The first launch must come from the very git-push
+    record that authorized it; a launch after a merge (`merge:pr<N>`) from what the chain saved at that first launch."""
+    if not (isinstance(record_id, str) and record_id.startswith("merge:")):
+        verdict = (records or {}).get("git-push")
+        rec = verdict.get("record") if isinstance(verdict, dict) else None
+        if not isinstance(rec, dict) or record_id is None or rec.get("record_id") != record_id:
+            raise stage_chain_sessions.LaunchRefused("the git-push record is not the one that authorized this launch")
+    handoff, branch = chain.get("split_handoff"), chain.get("split_branch")
+    if not handoff and not branch:  # a chain started from a running split: the handoff may sit beside the manifest
+        try:
+            plan_file = stage_result.find_plan(chain["repo"], chain["plan"])
+            beside = plan_file.parent / "split" / "split-handoff.md" if plan_file else None
+            handoff = str(beside) if beside is not None and beside.is_file() else None
+        except Exception:  # noqa: BLE001 - nothing found means the launch is refused below
+            handoff = None
+    if isinstance(handoff, str) and SAFE_PATH.match(handoff) and ".." not in handoff:
+        if not Path(handoff).is_relative_to(stage_result.plans_dir()):
+            raise stage_chain_sessions.LaunchRefused("the handoff file is not under the plans folder")
+        return f"/split-pr --pre-pr --handoff {handoff}"
+    if isinstance(branch, str) and SAFE_ARG.match(branch):
+        return f"/split-pr {branch}"
+    raise stage_chain_sessions.LaunchRefused("no handoff file or plain branch saved for the split")
+
+
+def checkout_busy(chain: dict, listing: list[dict] | None) -> bool | None:
+    """Is a session that is not this chain's working in the checkout of the PR's branch (the user's own push or fix)?
+    A worktree of the branch is `<repo-dir>/.claude/worktrees/<branch with / as ->`; a live session whose directory is
+    that one (slug as `wt_slug_dns`) or inside it counts. Only a session whose listed directory is the worktree is seen;
+    the fixer's own dirty-tree and divergence checks are the backstop for a push typed elsewhere. None when the session list could not be read (unknown, which callers treat as busy)."""
+    if listing is None:
+        return None
+    repo_dir, branch = chain.get("pr_repo_dir"), chain.get("pr_branch")
+    if not (isinstance(repo_dir, str) and isinstance(branch, str) and repo_dir and branch):
+        return None
+    slug = re.sub(r"[^a-z0-9-]", "-", branch.lower()).lstrip("-")[:40].rstrip("-")  # wt_slug_dns in lib/wt-lib.sh
+    if not slug:
+        return None
+    wanted = f"/{repo_dir}/.claude/worktrees/{slug}"
+    # an earlier fixer round of this chain still alive in the checkout counts too: never two fixers on one branch
+    mine = {s.get("session_id") for s in chain["sessions"] if s.get("session_id") and s.get("stage") != "pr-review-fixer"}
+    for entry in listing:
+        cwd = entry.get("cwd")
+        if not is_live(entry) or entry.get("sessionId") in mine or not isinstance(cwd, str):
+            continue
+        if cwd.rstrip("/").endswith(wanted) or f"{wanted}/" in f"{cwd.rstrip('/')}/":
+            return True
+    return False
+
+
+GATE_STALE = 4 * 3600  # a `running` gate result with no hostq job that has not been touched this long is dead
+
+
+GIT_TIMEOUT = 8  # seconds per git read of the in-flight check (five at most: well inside the tick budget)
+
+
+def _git(cwd: Path, *args: str) -> tuple[int, str]:
+    return stage_result.git(cwd, *args, timeout=GIT_TIMEOUT)
+
+
+def _worktree_of(repo: Path, branch: str) -> tuple[Path | None, str | None]:
+    """(worktree path of the branch, None) | (None, None) when it is checked out nowhere | (None, why) unreadable."""
+    rc, out = _git(repo, "worktree", "list", "--porcelain")
+    if rc != 0:
+        return None, "the worktree list could not be read"
+    path = None
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            path = line[len("worktree "):]
+        elif line == f"branch refs/heads/{branch}" and path:
+            return Path(path), None
+    return None, None
+
+
+def branch_in_flight(chain: dict, now: float | None = None) -> str | None:
+    """Evidence that does not depend on a session's directory that the user (or another session) is working on the PR's
+    branch: a push gate still running for it, uncommitted tracked changes in its worktree, local commits that are not
+    on the PR head (an unpushed fix or a push in its review phase). Read-only git, each call bounded by a timeout.
+    None when none of them shows; otherwise a reason. A read that fails or times out is a reason too (never a launch
+    on a guess). The window this cannot see: the user's session thinking in a clean, fully pushed checkout, where
+    there is nothing in flight to collide with; if it then edits and pushes, git refuses the non-fast-forward push
+    (the chain never force-pushes), so the worst case is a refused second push, not lost work."""
+    repo_dir, branch, head = chain.get("pr_repo_dir"), chain.get("pr_branch"), chain.get("pr_head")
+    if not (isinstance(repo_dir, str) and repo_dir and isinstance(branch, str) and branch
+            and isinstance(head, str) and head):
+        return "the PR's repository, branch or head is unknown"
+    repo = stage_result.stronghold_root() / repo_dir
+    rc, tip = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
+    if rc == 1 and not tip:
+        return None  # not a local branch here: no checkout, no gate, no unpushed commit
+    if rc != 0 or not tip:
+        return "the local branch could not be read"
+    rc, common = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if rc != 0 or not common:
+        return "the repository's git directory could not be read"
+    clock = time.time() if now is None else now
+    for path in sorted((Path(common) / "push-gate").glob("*.json")):  # a gate result is per sha: look at all of the branch
+        try:
+            data = json.loads(path.read_text())
+            age = clock - path.stat().st_mtime
+        except (OSError, ValueError):
+            continue  # unreadable files are not evidence (the gate itself ignores them too)
+        if not isinstance(data, dict) or data.get("branch") != branch or data.get("status") != "running":
+            continue
+        if push_gate.interrupted(data) or (not isinstance(data.get("hostq_job"), str) and age > GATE_STALE):
+            continue  # its job is gone (or never had one and has not moved for hours): it will never finish
+        return f"a push gate is running for this branch (result {path.name[:7]})"
+    worktree, why = _worktree_of(repo, branch)
+    if why:
+        return why
+    if worktree is not None:
+        rc, dirty = _git(worktree, "status", "--porcelain", "--untracked-files=no")
+        if rc != 0:
+            return "the branch's worktree could not be read"
+        if dirty:
+            return "the branch's worktree has uncommitted changes"
+    rc, _ = _git(repo, "merge-base", "--is-ancestor", tip, head)
+    if rc == 128:  # git cannot name an object: usually the PR head was made on GitHub or pushed from another machine
+        known, _out = _git(repo, "cat-file", "-e", f"{head}^{{commit}}")
+        if known != 0:
+            return _tip_on_remote(repo, branch, tip)
+    if rc == 1:
+        return "the local branch has commits that are not on the PR"
+    if rc != 0:
+        return "the local branch and the PR head could not be compared"
+    return None
+
+
+def _tip_on_remote(repo: Path, branch: str, tip: str) -> str | None:
+    """The PR head is not in this clone, so it cannot be compared. The local branch is still free of unpushed work when
+    its tip is provably on the remote branch: equal to the remote-tracking ref or one of its ancestors (a push from here
+    moves that ref). Anything else, or a ref that cannot be read, is a reason: uncertain always holds. The fixer then
+    fetches the branch itself and fast-forwards (ci-mode.md step 5)."""
+    rc, remote = _git(repo, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{branch}")
+    if rc != 0 or not remote:
+        return "the PR head is not in this clone and origin/" + branch + " is unknown, so unpushed work cannot be ruled out"
+    if remote == tip:
+        return None
+    rc, _ = _git(repo, "merge-base", "--is-ancestor", tip, remote)
+    if rc == 0:
+        return None
+    return "the PR head is not in this clone and the local branch has commits that origin/" + branch + " does not contain"
+
+
+def fixer_hold(chain: dict, listing: list[dict] | None) -> str | None:
+    """Why a fixer must not start now (None: free). A session in the branch's checkout, or the evidence above."""
+    busy = checkout_busy(chain, listing)
+    if busy is None:
+        return "the sessions in the PR's checkout could not be told apart"
+    if busy:
+        return "another session is working in the branch's checkout"
+    return branch_in_flight(chain)
+
+
+SPLIT_QUIET = 600  # an idle session with no sign of life this long has finished its turn
+
+
+def _activity(entry: dict, sid: str, chain: dict, adapter: stage_chain_sessions.Sessions, stamp: int) -> str:
+    """`gone` (finished, failed or stopped), `busy` (working, or waiting for an answer), `recent` (idle but active in the
+    last SPLIT_QUIET seconds), `quiet` (idle and silent) or `unknown` (activity could not be read: treated as `recent`)."""
+    state, status = entry.get("state"), entry.get("status")
+    if state in ("done", "failed", "stopped"):
+        return "gone"
+    if state == "working" or (state is None and status in ("busy", "waiting")):
+        return "busy"
+    if state not in (None, "blocked"):
+        return "unknown"
+    try:
+        seen = adapter.progress_at(sid, hostq_outputs(chain))
+    except Exception:  # noqa: BLE001 - unreadable activity is never "idle"
+        return "unknown"
+    if not isinstance(seen, (int, float)) or isinstance(seen, bool):
+        return "unknown"
+    return "recent" if stamp - seen < SPLIT_QUIET else "quiet"
+
+
+def manifest_rows(chain: dict) -> list[dict] | None:
+    """Rows of the plan's split manifest, None when there is no readable one."""
+    try:
+        plan_path = stage_result.find_plan(chain["repo"], chain["plan"])
+        return stage_result.read_manifest(plan_path) if plan_path else None
+    except Exception:  # noqa: BLE001 - an unreadable manifest is "no manifest"
+        return None
+
+
+def split_tokens(chain: dict) -> list[str]:
+    """The exact strings that tie a session to this split: the plan name, the original branch, every part branch of the
+    manifest and the handoff path. Read fresh each time (the manifest changes as parts are pushed)."""
+    tokens = [chain["plan"]]
+    for value in (chain.get("split_branch"), chain.get("split_handoff")):
+        if isinstance(value, str) and value:
+            tokens.append(value)
+    for row in manifest_rows(chain) or []:
+        branch = row.get("branch")
+        # a placeholder cell ("n/a", "tbd", "main") is not a branch: it would match ordinary prose of any session
+        if isinstance(branch, str) and len(branch) >= 6 and ("/" in branch or "-" in branch) \
+                and branch.lower() not in ("n/a", "tbd", "none", "-", "--"):
+            tokens.append(branch)
+    return list(dict.fromkeys(tokens))
+
+
+def _token_pattern(tokens: list[str]) -> re.Pattern:
+    """Whole-token match: `feat/x` never matches inside `feat/x-2` or `myfeat/x`; a plan name also matches as `<plan>.md`."""
+    alternatives = "|".join(re.escape(token) for token in sorted(tokens, key=len, reverse=True))
+    return re.compile(rf"(?<![A-Za-z0-9._-])(?:{alternatives})"
+                      r"(?:(?=\.md(?![A-Za-z0-9._-]))|(?![A-Za-z0-9_-])(?!\.[A-Za-z0-9]))")
+
+
+def _relation(entry: dict, pattern: re.Pattern, adapter: stage_chain_sessions.Sessions) -> str:
+    """`yes` (the session's name, or a user prompt from the start or the end of its conversation, holds a token of this
+    split), `no` (readable, none does) or `unknown` (the conversation could not be read in time)."""
+    if pattern.search(str(entry.get("name") or "")):
+        return "yes"
+    try:
+        prompts = adapter.user_prompts(entry["sessionId"])
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    if prompts is None:
+        return "unknown"
+    if any(pattern.search(text) for text in prompts):
+        return "yes"
+    return "unknown" if getattr(prompts, "partial", False) else "no"  # a part of the conversation was not read
+
+
+def _in_repo(chain: dict, entry: dict) -> bool:
+    """Could the session be working in this chain's repo? An unknown directory counts (fail closed)."""
+    cwd, found = entry.get("cwd"), stage_result.find_repo_dir(chain["repo"])
+    if not isinstance(cwd, str) or found is None:
+        return True
+    repo, here = str(found[1]).rstrip("/"), cwd.rstrip("/")
+    if chain["repo"] == "stronghold":  # the stronghold folder holds every other repo: only its own folder and worktrees
+        return here == repo or here.startswith(repo + "/.claude/worktrees/")
+    return here == repo or here.startswith(repo + "/")
+
+
+def split_gate(chain: dict, adapter: stage_chain_sessions.Sessions, listing: list[dict] | None, stamp: int,
+               caller: str | None = None) -> dict:
+    """May the next part of a split start now? {"kind", "why", "busy", ["session_id"]}:
+      free       nothing of the split is working: launch;
+      stop       this chain's earlier /split-pr background session is idle and quiet: stop it, then launch;
+      continued  that session is working again (the user carried on by hand): launch nothing, wait for its record;
+      other      another live session (not this chain's) is working on the same split: wait for its record;
+      hold       an idle terminal session that cannot be stopped, or an unreadable listing: wait, then ask.
+    `busy` is true when the blocking session is working right now: not even `chain-resume --confirm` overrides that.
+    A session is tied to the split by an exact token (plan name, original branch, any part branch, handoff path) in its
+    name or in a user prompt from the start or the end of its conversation. A session whose conversation cannot be read
+    blocks only while it is live, in this chain's repo folder and active in the last SPLIT_QUIET seconds: an unrelated
+    session in another repo never holds the chain, and one in this repo lets go ten minutes after it goes quiet (the
+    one-hour wait ends in a message, and `chain-resume --confirm` can start the part anyway).
+    Fails closed: every doubt is `continued`, `other` or `hold`, never `free`."""
+    if listing is None:
+        return {"kind": "hold", "why": "the sessions could not be listed", "busy": False}
+    owned = {s["session_id"] for s in chain["sessions"] if s.get("session_id")}
+    if caller:  # the session that typed `chain-resume` is working by definition: it never blocks its own command
+        owned.add(caller)
+    old = next((s["session_id"] for s in reversed(chain["sessions"]) if s.get("stage") == "split-pr" and s.get("session_id")), None)
+    verdict: dict = {"kind": "free", "why": "", "busy": False}
+    entry = next((e for e in listing if e.get("sessionId") == old), None) if old else None
+    if entry is not None:
+        activity = _activity(entry, old, chain, adapter, stamp)
+        short = str(old)[:8]
+        if activity == "busy":
+            return {"kind": "continued", "why": f"the earlier split session {short} is working again", "busy": True}
+        if activity in ("recent", "unknown"):  # idle but active a moment ago, or unreadable: wait, never launch or give up
+            return {"kind": "hold", "why": f"the earlier split session {short} was active a moment ago", "busy": False}
+        if activity == "quiet":
+            if entry.get("kind") == "background":
+                verdict = {"kind": "stop", "session_id": old, "busy": False,
+                           "why": f"the idle split session {short} is stopped first"}
+            else:
+                return {"kind": "hold", "busy": False,
+                        "why": f"the split session {short} is an open terminal session that cannot be "
+                               "stopped by the chain; continue the split there, or close it"}
+    pattern = _token_pattern(split_tokens(chain))
+    for other in listing:
+        sid = other.get("sessionId")
+        if sid in owned or not isinstance(sid, str):
+            continue
+        activity = _activity(other, sid, chain, adapter, stamp)
+        if activity == "gone":
+            continue
+        relation = _relation(other, pattern, adapter)
+        if relation == "no" or (relation == "unknown" and (activity == "quiet" or not _in_repo(chain, other))):
+            continue
+        if activity in ("busy", "recent", "unknown"):
+            what = "is working on this split" if relation == "yes" \
+                else "is active in this repo and its conversation could not be read"
+            return {"kind": "other", "why": f"another session ({sid[:8]}) {what}",
+                    "busy": activity == "busy" and relation == "yes"}
+    return verdict
+
+
+def launch_allowed() -> str | None:
+    """None when a launch may go ahead, else why not. Read right before the `claude` call (OFF is lockless)."""
+    if store.read_off() is not False:
+        return "the kill switch is set (or cannot be checked)"
+    if store.read_mode() != "live":
+        return "the mode is not live"
+    return None
+
+
+def is_live(entry: dict) -> bool:
+    """Possibly running. The pid is deliberately NOT required: a session reads `pid: null` for its first moments (the
+    2026-12-27 smoke check saw it), and wrongly calling a starting session dead would allow a second launch."""
+    return entry.get("state") in ("working", "blocked")
+
+
+def live_duplicate(chain: dict, action: dict, listing: list[dict]) -> str | None:
+    """Why a launch would start a second session for the same stage, or None. Only a precaution: the saved intent and
+    the used-record marks are the real guard, and a name can be changed by Claude, so this never IDENTIFIES a session."""
+    owned = {s["session_id"] for s in chain["sessions"] if s.get("stage") == action["stage"] and s.get("session_id")}
+    for entry in listing:
+        if not is_live(entry):
+            continue
+        if entry.get("sessionId") in owned:
+            return f"this chain's {action['stage']} session {str(entry['sessionId'])[:8]} is still running"
+        if entry.get("name") == action["name"]:
+            return f"a live session named {action['name']} already exists ({str(entry.get('sessionId'))[:8]})"
+    return None
+
+
+def resolve_session(adapter: stage_chain_sessions.Sessions, short: str, deadline: float | None) -> str | None:
+    """The full sessionId of the session that printed `short`, matched on sessionId only (never the name), or None
+    when it is not listed yet (the next tick adopts it) or the id is ambiguous."""
+    for attempt in range(RESOLVE_TRIES):
+        listing = safe_list(adapter)
+        if listing is not None:
+            found = [e["sessionId"] for e in listing if isinstance(e.get("sessionId"), str) and e["sessionId"].startswith(short)]
+            if len(found) == 1:
+                return found[0]
+            if len(found) > 1:
+                return None
+        if attempt + 1 < RESOLVE_TRIES and (deadline is None or time.monotonic() + RESOLVE_PAUSE < deadline):
+            time.sleep(RESOLVE_PAUSE)
+        else:
+            break
+    return None
+
+
+def _called_off(chain: dict, why: str, stamp: int) -> dict:
+    store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "launch-aborted", "why": why}])
+    return stage_chain.abort_intent(chain, why, stamp)
+
+
+def pushed_other_part(chain: dict) -> str | None:
+    """Read the split manifest again: when a part other than the one just merged is already `pushed`, another session
+    opened the next part and the chain must not start one beside it. Returns the message, None when none is pushed. An
+    unreadable manifest passes (the session gate still applies and the first launch has no manifest yet)."""
+    return _pushed_message(chain)
+
+
+def pushed_rows(chain: dict) -> list[dict]:
+    """Manifest rows (other than the merged part, and not acknowledged by the user) whose status begins with `pushed`."""
+    rows = manifest_rows(chain)
+    if not rows:
+        return []
+    merged = stage_result.row_for_pr(rows, chain.get("pr") if stage_chain.is_int(chain.get("pr")) else None)
+    acked = chain.get("split_ack") if isinstance(chain.get("split_ack"), list) else []
+    found = []
+    for row in rows:
+        words = str(row.get("status", "")).strip().lower().split()
+        if row is merged or not words or words[0] != "pushed":
+            continue
+        if str(row.get("pr#") or "?") in acked:
+            continue
+        found.append(row)
+    return found
+
+
+def _pushed_message(chain: dict) -> str | None:
+    rows = pushed_rows(chain)
+    if not rows:
+        return None
+    row = rows[0]
+    return (f"part {row.get('part', '?')} of the split is already pushed (PR {row.get('pr#') or '?'}) by another "
+            "session, so the chain started nothing. Follow that PR yourself. When it is merged or closed, or you "
+            f"have seen it and want the chain to go on anyway, run {stage_chain.resume_command(chain, confirm=True)} "
+            "(confirming skips this check for the parts already pushed)")
+
+
+def _split_called_off(chain: dict, why: str, stamp: int) -> dict:
+    """A merge launch called off at the last moment: the chain goes back to watching the PR and reads it again at once,
+    so the machine decides afresh (it may now be `continued` by the user's session) instead of launching late."""
+    chain = _called_off(chain, why, stamp)
+    chain["pr_polled_at"] = None
+    return chain
+
+
+def late_user_push(chain: dict, records: dict | None, action: dict) -> str | None:
+    """Why a chain-launched `/git-push` must not start after all: a `git-push` record for the same branch, written at or
+    after the run-plan record that authorized it, exists now (read again under the state lock, right before `claude`).
+    None when the launch may go ahead. What is left is the seconds between this read and the new session writing its own
+    record; `/git-push` itself stops at a branch whose PR already exists (Step 11)."""
+    verdict = (records or {}).get("run-plan")
+    rec = verdict.get("record") if isinstance(verdict, dict) else None
+    if not isinstance(rec, dict) or rec.get("record_id") != action.get("record_id") \
+            or not stage_chain.is_int(rec.get("written_at")):
+        return None  # launch_prompt refuses a push that this record did not authorize
+    fresh = {"git-push": check_record(f"{chain['repo']}/{chain['plan']}", "git-push")}
+    if fresh["git-push"].get("status") == "malformed" and not fresh["git-push"].get("record") \
+            and not fresh["git-push"].get("path"):
+        return "the git-push records could not be checked right before the launch"  # fail closed
+    if stage_chain.push_recorded(fresh, rec):
+        return "a /git-push for this branch was recorded just before the launch; the push is the user's"
+    return None
+
+
+def execute(decision: stage_chain.Decision, adapter: stage_chain_sessions.Sessions, stamp: int,
+            records: dict | None = None, deadline: float | None = None,
+            step_gate: stage_chain_steps.StepGate | None = None) -> dict:
+    """Perform the launch or resume of one decision whose intent is ALREADY on disk. Returns the chain to save.
+
+    Order: re-read OFF and mode, list sessions (precondition), re-read OFF and mode again right before the call, call
+    `claude`, save the printed 8-character id at once, resolve the full sessionId from the list, confirm. Outcomes:
+      called off before `claude` ran (OFF, mode, sessions unlistable) -> chain put back, launches fresh later;
+      LaunchRefused (certain nothing started) -> `needs-user`, record freed;
+      any other exception (may have started) -> `needs-user`, intent kept, record stays used;
+      launched but not yet listed -> intent stays `launched`; a later tick adopts it by its saved id."""
+    chain = decision.chain
+    assert chain is not None
+    for action in decision.launches:
+        chain = _execute_action(chain, action, adapter, stamp, records, deadline, step_gate)
+    return chain
+
+
+def _step_called_off(chain: dict, step_gate: stage_chain_steps.StepGate | None, stamp: int) -> dict | None:
+    """The step check, read again right before a plan-creator `claude` call: the chain put back and handed to the user
+    (with the notice for the cause) when the step is no longer startable; None when it still is."""
+    answer = stage_chain_steps.check_chain(step_gate, chain)
+    if stage_chain.step_startable(answer):
+        return None
+    stopped = stage_chain.stop_step(chain, answer, stamp)
+    assert stopped.chain is not None
+    enqueue_alerts([a for a in stopped.actions if a["type"] == "alert"], stopped.chain, stamp)
+    store.append_events_quietly(stopped.events)
+    return stopped.chain
+
+
+def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Sessions, stamp: int,
+                    records: dict | None, deadline: float | None,
+                    step_gate: stage_chain_steps.StepGate | None = None) -> dict:
+    crash_point("intent-saved")
+    why = launch_allowed()
+    if why:
+        return _called_off(chain, why, stamp)
+    if deadline is not None and deadline - time.monotonic() < launch_room():
+        return _called_off(chain, "too little of this tick is left to start a session safely; the next tick tries again", stamp)
+    try:
+        listing = adapter.list()
+    except stage_chain_sessions.LaunchRefused as exc:
+        return stage_chain.fail_launch(chain, f"{type(exc).__name__}: {exc}", stamp)
+    except Exception as exc:  # noqa: BLE001 - nothing was started yet
+        return _called_off(chain, f"sessions could not be listed ({type(exc).__name__})", stamp)
+    if action["type"] == "launch" and action["stage"] == "split-pr" \
+            and action.get("observation") in ("pr-merged-split", "user-resume"):
+        # the sessions and the manifest are read again right before the call: the user may have carried on by hand, or
+        # another session may have opened the next part, since the decision
+        merge = action.get("observation") == "pr-merged-split"
+        pushed = pushed_other_part(chain)
+        if pushed:
+            return stage_chain.stop_split(chain, pushed, stamp)
+        gate = split_gate(chain, adapter, listing, stamp, action.get("caller"))
+        if gate["kind"] == "stop":
+            try:
+                adapter.stop(gate["session_id"])
+                listing = adapter.list()
+            except Exception as exc:  # noqa: BLE001 - a session that may still run means no second one
+                return _split_called_off(chain, f"the idle split session could not be stopped ({type(exc).__name__})", stamp)
+            gate = split_gate(chain, adapter, listing, stamp, action.get("caller"))
+        if gate["kind"] != "free":
+            if merge:
+                return _split_called_off(chain, f"{gate['why']}: the next part is not started beside it", stamp)
+            if action.get("confirmed") is True and gate.get("busy") is not True:
+                pass  # an explicit chain-resume --confirm over a session that is not working right now
+            else:
+                how = "" if gate.get("busy") is True else (
+                    f"; if you are sure, run {stage_chain.resume_command(chain, confirm=True)} "
+                    "(confirming starts the part although another session may be on the split)")
+                return _called_off(chain, f"{gate['why']}, so no part was started{how}", stamp)
+    duplicate = live_duplicate(chain, action, listing) if action["type"] == "launch" else None
+    if duplicate:
+        return stage_chain.fail_launch(chain, duplicate, stamp)
+    try:
+        if action["type"] == "launch":
+            prompt = launch_prompt(chain, action["stage"], records, action.get("record_id"))
+            model = stage_chain_sessions.stage_model(action["stage"])
+        else:
+            prompt = stage_chain.resume_prompt(action.get("ask_again"))
+    except stage_chain_sessions.LaunchRefused as exc:
+        return stage_chain.fail_launch(chain, f"{type(exc).__name__}: {exc}", stamp)
+    why = launch_allowed()  # the last read before the call; a seconds-wide window after it remains (chain-off STOP=1)
+    if why:
+        return _called_off(chain, why, stamp)
+    if action["type"] == "launch" and action["stage"] == stage_chain.FIRST_STAGE:
+        stopped = _step_called_off(chain, step_gate, stamp)  # the user may have planned the step since the decision
+        if stopped is not None:
+            return stopped
+    if action["type"] == "launch" and action["stage"] == "git-push":
+        late = late_user_push(chain, records, action)  # the user may have typed /git-push since the decision was made
+        if late:
+            return _called_off(chain, late, stamp)
+    if action["type"] == "launch" and action["stage"] == "pr-review-fixer":
+        held = fixer_hold(chain, listing)
+        if held:
+            return _called_off(chain, f"{held}: no fixer is started beside it", stamp)
+    crash_point("off-read")
+    short = None
+    try:
+        if action["type"] == "launch":
+            short = adapter.launch(action["name"], str(stage_result.stronghold_root()), prompt, model)
+        else:  # a resumed session keeps its own model
+            adapter.resume(action["session_id"], prompt)
+    except stage_chain_sessions.LaunchRefused as exc:  # a definite refusal: nothing was started
+        return stage_chain.fail_launch(chain, f"{type(exc).__name__}: {exc}", stamp)
+    except Exception as exc:  # noqa: BLE001 - it may have started: keep the intent so nothing relaunches blindly
+        return stage_chain.unknown_launch(chain, f"{type(exc).__name__}: {exc}", stamp,
+                                          getattr(exc, "short_id", None))
+    crash_point("launched")
+    if action["type"] == "resume":
+        return stage_chain.confirm_launch(chain, None, stamp)
+    if not isinstance(short, str) or not stage_chain_sessions.SHORT_ID.match(short):
+        return stage_chain.unknown_launch(chain, f"the adapter returned an unusable id {short!r}", stamp)
+    chain = json.loads(json.dumps(chain))
+    chain["intent"]["phase"], chain["intent"]["short_id"] = "launched", short
+    store.save_chain(chain)  # the printed id is on disk before anything else is asked of the session
+    crash_point("id-saved")
+    full = resolve_session(adapter, short, deadline)
+    if full is None:
+        chain["reason"] = f"launched {short}; waiting for it to be listed"
+        return chain
+    crash_point("listed")
+    return stage_chain.confirm_launch(chain, short, stamp, session_id=full)
+
+
+def launch_and_save(decision: stage_chain.Decision, adapter: stage_chain_sessions.Sessions, stamp: int,
+                    records: dict | None = None, deadline: float | None = None,
+                    step_gate: stage_chain_steps.StepGate | None = None) -> dict:
+    new = execute(decision, adapter, stamp, records, deadline, step_gate)
+    store.save_chain(new)
+    crash_point("confirmed")
+    store.append_events([{"ts": stamp, "chain": new["chain_id"], "event": "launch-result", "state": new["state"],
+                          "intent": (new["intent"] or {}).get("phase"), "sessions": len(new["sessions"])}])
+    return new
+
+
+def busy_in_own_session(chain: dict, listing: list[dict] | None) -> str | None:
+    """Short id of the session of the chain's current stage when it is working right now, unless it is the caller."""
+    last = next((s for s in reversed(chain["sessions"]) if s.get("stage") == chain["link"] and s.get("session_id")), None)
+    if last is None or last["session_id"] == os.environ.get(SESSION_ENV, "").strip():
+        return None
+    entry = next((e for e in listing or [] if e.get("sessionId") == last["session_id"]), None)
+    busy = entry is not None and is_live(entry) and entry.get("status") == "busy" and world.pid_alive(entry.get("pid"))
+    return last["session_id"][:8] if busy else None
+
+
+def cmd_resume(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None,
+               step_gate: stage_chain_steps.StepGate | None = None) -> int:
+    adapter = adapter or stage_chain_sessions.RealSessions()
+    try:
+        with store.locked():
+            require_user(adapter)  # inside the lock: a launcher holds it until the new session's id is saved
+            chains = load_all()
+            chain = pick_chain(args.ref, chains)
+            if unconfirmed_launch(chain):
+                return fail(NOTHING, intent_advice(chain))
+            stamp = store.now()
+            listing = safe_list(adapter)
+            obs = build_observations(chain, chains, stamp, listing=listing, step_gate=step_gate, resuming=True)
+            if chain["state"] == "parked":
+                obs["conversation"] = conversation_observation(chain, adapter)
+                obs["confirmed"] = bool(getattr(args, "confirm", False))
+            decision = stage_chain.user_resume(chain, obs, stamp, store.load_config())
+            if decision.chain is None or decision.held:
+                return fail(NOTHING, decision.message or decision.held or "nothing to resume")
+            working = busy_in_own_session(chain, listing) if decision.launches else None
+            if working:  # a second session of the same stage would work on the same branch beside it
+                return fail(NOTHING, f"the {chain['link']} session {working} is still working; nothing resumed. "
+                                     "Let it finish, or stop it first")
+            if getattr(args, "confirm", False):  # the user has seen the other pushed part(s): the chain goes on beside them
+                decision.chain["split_ack"] = sorted({str(r.get("pr#") or "?") for r in pushed_rows(decision.chain)}
+                                                     | set(decision.chain.get("split_ack") or []))
+            store.save_chain(decision.chain)  # the intent is on disk before anything is launched
+            store.append_events(decision.events + [{"ts": stamp, "chain": chain["chain_id"], "event": "user-resume",
+                                                    "from": chain["state"], "to": decision.chain["state"],
+                                                    "actions": [a["type"] for a in decision.actions]}])
+            new = decision.chain
+            if decision.launches:
+                for action in decision.launches:  # only the split gate reads these
+                    action["confirmed"] = bool(getattr(args, "confirm", False))
+                    action["caller"] = os.environ.get(SESSION_ENV, "").strip() or None
+                new = launch_and_save(decision, adapter, stamp, obs["records"], time.monotonic() + TICK_BUDGET, step_gate)
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    if decision.launches and new["state"] == "needs-user":
+        return fail(REFUSED, new["reason"])
+    if not decision.launches and new["state"] in ("needs-user", "blocked"):
+        return fail(NOTHING, f"nothing resumed: {new['reason']}")
+    say(decision.message or f"chain {new['chain_id']} is now {new['state']}: {new['reason']}")
+    return OK
+
+
+# ----------------------------------------------------------------------------- tick
+
+UNLISTED_GRACE = 120  # a launched session that is still unlisted this long after the launch is lost, not slow
+
+
+def _unknown(chain: dict, why: str, stamp: int, events: list[dict]) -> dict:
+    events.append({"ts": stamp, "chain": chain["chain_id"], "event": "launch-unknown", "why": why})
+    if chain["state"] == "needs-user":  # already with the user: keep the intent, do not repeat the failure
+        return chain
+    return stage_chain.unknown_launch(chain, why, stamp)
+
+
+def reconcile_intent(chain: dict, listing: list[dict] | None, stamp: int, events: list[dict]) -> dict:
+    """Settle a launch intent left by an earlier process. Called under the lock, so a `launching` intent seen here
+    belongs to a process that died. Never launches and never touches a session it cannot match on its saved id.
+      launching            -> needs-user, intent kept (a session may or may not exist; nothing relaunches)
+      launched, id listed  -> adopted (sessions entry, intent cleared), whatever the chain's state
+      launched, unlisted   -> waits a short grace, then needs-user with the intent kept
+      launched, listing unreadable -> unchanged (try again next tick)"""
+    intent = chain.get("intent")
+    if not isinstance(intent, dict) or intent.get("phase") not in ("launching", "launched"):
+        return chain
+    if intent.get("phase") == "launching":
+        return _unknown(chain, "a launch was decided but the process ended before it finished", stamp, events)
+    short = intent.get("short_id")
+    if not isinstance(short, str) or not stage_chain_sessions.SHORT_ID.match(short):
+        return _unknown(chain, "a launched session has no usable saved id", stamp, events)
+    if listing is None:
+        return chain
+    found = [e["sessionId"] for e in listing if isinstance(e.get("sessionId"), str) and e["sessionId"].startswith(short)]
+    if len(found) == 1:
+        events.append({"ts": stamp, "chain": chain["chain_id"], "event": "launch-adopted", "short_id": short})
+        return stage_chain.confirm_launch(chain, short, stamp, session_id=found[0])
+    decided = intent.get("decided_at")
+    if not found and stage_chain.is_int(decided) and 0 <= stamp - decided < UNLISTED_GRACE:
+        return chain
+    return _unknown(chain, "the launched session id is " + ("ambiguous" if found else "not listed"), stamp, events)
+
+
+def session_observation(chain: dict, listing: list[dict] | None, stamp: int, boot: str | None) -> tuple[dict | None, dict]:
+    """(observation, new watch) for the session of the chain's current link. Nothing observed when the list or the
+    saved session id is missing."""
+    last = next((s for s in reversed(chain["sessions"]) if s.get("stage") == chain["link"] and s.get("session_id")), None)
+    if last is None or listing is None:
+        return None, chain.get("watch") or {}
+    entry = next((e for e in listing if e.get("sessionId") == last["session_id"]), None)
+    return world.classify_session(last["session_id"], entry, chain.get("watch"), stamp, boot,
+                                  epoch=len(chain["sessions"]))
+
+
+HOSTQ_JOBS_MAX = 200
+
+
+def hostq_dir() -> Path | None:
+    """The hostq state folder; under the test seams only STAGE_CHAIN_HOSTQ_DIR counts (None without it)."""
+    seam = stage_result.seam_env("STAGE_CHAIN_HOSTQ_DIR")
+    if seam:
+        return Path(seam)
+    if stage_result.test_mode():
+        return None
+    base = os.environ.get("HOSTQ_DIR")
+    if base:
+        return Path(base)
+    state = os.environ.get("XDG_STATE_HOME")
+    return (Path(state) if state else Path.home() / ".local" / "state") / "hostq"
+
+
+def hostq_outputs(chain: dict) -> list[Path]:
+    """Output logs of the hostq jobs that run in this chain's repo: a long test run writes there while the session
+    itself is silent. A job belongs to the repo when its `cwd` is the repo folder or below it; the stronghold's own
+    folder holds every other repo, so for it only the exact folder counts."""
+    root, found = hostq_dir(), stage_result.find_repo_dir(chain["repo"])
+    if root is None or found is None:
+        return []
+    repo = str(found[1])
+    try:
+        jobs = sorted((entry for entry in (root / "jobs").iterdir() if entry.is_dir()),
+                      key=lambda entry: entry.stat().st_mtime, reverse=True)[:HOSTQ_JOBS_MAX]
+    except OSError:
+        return []
+    out: list[Path] = []
+    for job in jobs:
+        try:
+            cwd = (job / "cwd").read_text().strip()
+        except OSError:
+            continue
+        inside = cwd == repo or (chain["repo"] != "stronghold" and cwd.startswith(repo.rstrip("/") + "/"))
+        if inside and (job / "out").is_file():
+            out.append(job / "out")
+    return out
+
+
+def attach_session_facts(session: dict | None, chain: dict, adapter: stage_chain_sessions.Sessions) -> None:
+    """Add what the machine needs and the classifier cannot see: for a live session the time of its last sign of life
+    (`progress_at`: transcript, subagent files and hostq output), for a lost one what its conversation file says
+    (`transcript`: found, and only the type and error of the last entry). A failed look leaves progress unknown (never
+    parks) and the transcript unreadable (never resumes)."""
+    if not isinstance(session, dict):
+        return
+    sid = next((s["session_id"] for s in reversed(chain["sessions"])
+                if s.get("stage") == chain["link"] and s.get("session_id")), None)
+    if sid is None:
+        return
+    kind = session.get("kind")
+    try:
+        if kind in ("busy", "waiting", "unknown") and chain["state"] in stage_chain.WATCHING:
+            value = adapter.progress_at(sid, hostq_outputs(chain))
+            session["progress_at"] = int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+        elif kind in stage_chain.LOST_KINDS:
+            session["transcript"] = adapter.transcript_info(sid)
+    except Exception:  # noqa: BLE001 - an unreadable file must read as "unknown", never as "idle" or "fine"
+        if kind in stage_chain.LOST_KINDS:
+            session["transcript"] = {"found": None, "last": None}
+        else:
+            session["progress_at"] = None
+
+
+def execute_park(chain: dict, action: dict, adapter: stage_chain_sessions.Sessions, stamp: int) -> dict:
+    """Stop the session of a question nobody answered for 48 hours, after re-checking everything. Returns the chain to
+    save. Checks, in order, each of which calls the park off (the chain stays `waiting-user`):
+      1. the kill switch and the mode (a fresh read);
+      2. a fresh session list: the session is still `blocked` and waiting, with the very pid and pid start time the
+         watcher bound to it;
+      3. no sign of life newer than the one the decision was made on (transcript, subagent files, hostq output);
+      4. the kill switch and mode once more, right before the stop.
+    Then `claude stop`. `claude stop` cannot be made conditional, so a window of seconds remains in which an answer can
+    land; afterwards the session is looked at again, and if anything moved the chain is parked as `raced` (the notice
+    says so) and a session that did not stop is left alone. A crash or an unclear stop keeps `park_intent`: the next
+    tick finishes the park when it sees the session stopped, and drops the intent when it sees it running."""
+    sid, chain_id = action["session_id"], chain["chain_id"]
+    watch = chain.get("watch") or {}
+
+    def called_off(why: str, restart: bool = False) -> dict:
+        store.append_events([{"ts": stamp, "chain": chain_id, "event": "park-called-off", "why": why}])
+        new = stage_chain.park_called_off(chain, why, stamp, restart)
+        store.save_chain(new)
+        return new
+
+    def still_waiting(listing: list[dict]) -> str | None:
+        entry = next((e for e in listing if e.get("sessionId") == sid), None)
+        if entry is None or entry.get("state") != "blocked" or not (entry.get("status") == "waiting" or entry.get("waitingFor")):
+            return "the session is no longer waiting for an answer"
+        pid = entry.get("pid")
+        if not world.pid_alive(pid) or watch.get("pid") is None or pid != watch.get("pid") \
+                or world.pid_start(pid) != watch.get("pid_start"):
+            return "the session's process is not the one that was watched"
+        return None
+
+    why = launch_allowed()
+    if why:
+        return called_off(why)
+    try:
+        listing = adapter.list()
+    except Exception as exc:  # noqa: BLE001 - nothing was stopped
+        return called_off(f"sessions could not be listed ({type(exc).__name__})")
+    why = still_waiting(listing)
+    if why:
+        return called_off(why, restart=True)
+    try:
+        progress = adapter.progress_at(sid, hostq_outputs(chain))
+    except Exception as exc:  # noqa: BLE001
+        return called_off(f"activity could not be checked ({type(exc).__name__})")
+    if not isinstance(progress, (int, float)) or int(progress) > action["progress_at"]:
+        return called_off("there was activity since the park was decided", restart=True)
+    why = launch_allowed()
+    if why:
+        return called_off(why)
+    crash_point("park-checked")
+    try:
+        adapter.stop(sid)
+    except stage_chain_sessions.LaunchRefused as exc:  # certain nothing was stopped
+        return called_off(f"stop refused: {exc}"[:200])
+    except Exception as exc:  # noqa: BLE001 - it may have stopped: the intent stays, the next tick settles it
+        store.append_events_quietly([{"ts": stamp, "chain": chain_id, "event": "park-stop-unclear",
+                                      "error": f"{type(exc).__name__}"}])
+        return chain
+    crash_point("park-stopped")
+    raced = False
+    try:
+        after = adapter.progress_at(sid, hostq_outputs(chain))
+        raced = not isinstance(after, (int, float)) or int(after) > action["progress_at"]
+        entry = next((e for e in adapter.list() if e.get("sessionId") == sid), None)
+        if entry is not None and entry.get("state") in ("working", "blocked") and world.pid_alive(entry.get("pid")):
+            store.append_events_quietly([{"ts": stamp, "chain": chain_id, "event": "park-stop-not-effective"}])
+            return chain  # still running: not parked; park_intent is dropped once the next tick sees it running
+    except Exception:  # noqa: BLE001 - cannot tell: park it, flagged as raced
+        raced = True
+    decision = stage_chain.park_done(chain, stamp, raced, store.load_config())
+    new = decision.chain
+    assert new is not None
+    enqueue_alerts([a for a in decision.actions if a["type"] == "alert"], new, stamp)
+    store.save_chain(new)
+    store.append_events(decision.events + [
+        {"ts": stamp, "chain": chain_id, "event": "alert", **{k: v for k, v in a.items() if k != "type"}}
+        for a in decision.actions if a["type"] == "alert"])
+    return new
+
+
+def conversation_observation(chain: dict, adapter: stage_chain_sessions.Sessions) -> dict:
+    """Whether the conversation a parked chain would resume still exists: {"found": True|False|None}."""
+    sid = chain.get("parked_session")
+    if not isinstance(sid, str):
+        return {"found": False}
+    try:
+        info = adapter.transcript_info(sid)
+    except Exception:  # noqa: BLE001
+        return {"found": None}
+    return {"found": info.get("found") if isinstance(info, dict) else None}
+
+
+def enqueue_alerts(actions: list[dict], chain: dict, stamp: int) -> None:
+    """Put the machine's alerts in the outbox. A failure never stops the chain: the next tick's reconcile recreates the
+    notice from the chain's state. Logged on change, then hourly."""
+    if not actions:
+        return
+    try:
+        alerts.enqueue_all(actions, chain, stamp)
+    except Exception as exc:  # noqa: BLE001
+        text = f"outbox not written: {type(exc).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc).split())))[:120]}"
+        if store.should_log("outbox", text, stamp):
+            print(f"stage-chain: {text}", file=sys.stderr)
+            store.append_events_quietly([{"ts": stamp, "event": "outbox-error", "error": text}])
+
+
+def plan_ci_steps(chain: dict) -> tuple[str, ...]:
+    """The CI steps the chain's plan names as proof (`[ci: ...]` boxes). They only add a line to the ready notice, so a
+    plan that cannot be read asks for none."""
+    try:
+        path = stage_result.find_plan(chain["repo"], chain["plan"])
+        names = plan_parse.ci_steps(plan_parse.parse_plan(path)) if path else []
+    except Exception as exc:  # noqa: BLE001
+        store.append_events_quietly([{"ts": store.now(), "chain": chain.get("chain_id"), "event": "plan-ci-steps-unread",
+                                      "error": type(exc).__name__}])
+        return ()
+    return tuple(name for name in names if len(name) <= CI_STEP_NAME_MAX)[:CI_STEPS_MAX]
+
+
+def poll_pr(chain: dict, stamp: int, deadline: float, reader: stage_chain_pr.PrReader | None) -> dict | None:
+    """The PR observation for a chain waiting for a merge: one read-only `pr-state.sh --json` every five minutes, never
+    longer than a minute and never into the time reserved for the alert round. None when no read is due or there is
+    no time to start one (the next tick tries again; nothing is concluded from a read that was not made)."""
+    if not stage_chain.pr_poll_due(chain, stamp):
+        return None
+    left = deadline - time.monotonic() - tick_budget() * ALERT_RESERVE_SHARE
+    timeout = stage_chain_pr.timeout_for(left)
+    if timeout is None:
+        return None
+    reader = reader or stage_chain_pr.RealPrReader()
+    repo_dir, number = chain.get("pr_repo_dir"), chain.get("pr")
+    try:
+        answer = reader.read(repo_dir, number, timeout, plan_ci_steps(chain))  # type: ignore[arg-type]
+    except Exception as exc:  # noqa: BLE001 - a crash in the reader reads as "GitHub unavailable", never as a verdict
+        answer = stage_chain_pr.failed(f"reader failed: {type(exc).__name__}")
+    if not isinstance(answer, dict):
+        answer = stage_chain_pr.failed("reader gave no answer")
+    return {"event": "poll", "exit": answer.get("exit"), "data": answer.get("data"), "error": answer.get("error", "")}
+
+
+def merged_answer(poll: object) -> bool:
+    """Does this PR observation say the PR merged (a poll answer with exit 0, state MERGED and a merge time, or the
+    older `merged-split` event)?"""
+    if not isinstance(poll, dict):
+        return False
+    if poll.get("event") == "merged-split":
+        return True
+    data = poll.get("data")
+    return poll.get("event") == "poll" and poll.get("exit") == 0 and isinstance(data, dict) \
+        and data.get("state") == "MERGED" and bool(data.get("merged_at"))
+
+
+def tick_chain(chain: dict, chains: list[dict], adapter: stage_chain_sessions.Sessions, listing: list[dict] | None,
+               capacity: object, boot: str | None, stamp: int, config: dict, deadline: float,
+               poll: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None) -> dict:
+    """One chain's pass. Returns the chain as saved. `poll` is a PR answer read BEFORE the state lock was taken (see
+    `_apply_polls`); this function never reads GitHub itself."""
+    events: list[dict] = []
+    original = chain
+    chain = reconcile_intent(chain, listing, stamp, events)
+    if chain is not original:
+        store.save_chain(chain)
+    if chain["intent"] is not None and chain["intent"].get("phase") in ("launching", "launched"):
+        store.save_chain(chain)
+        store.append_events(events)
+        return chain  # still unconfirmed: nothing else happens to this chain until it is settled
+    obs = build_observations(chain, chains, stamp, listing=listing, capacity=capacity, step_gate=step_gate)
+    obs["session"], watch = session_observation(chain, listing, stamp, boot)
+    attach_session_facts(obs["session"], chain, adapter)
+    obs["pr"] = poll
+    answer = poll.get("data") if isinstance(poll, dict) else None
+    if chain.get("state") == "waiting-merge" and stage_chain.is_split(chain) and merged_answer(poll):
+        obs["split_gate"] = split_gate(chain, adapter, listing, stamp)  # only when a part has just been seen merged
+    if chain.get("state") == "waiting-merge" and poll is not None and not (isinstance(answer, dict) and answer.get("ready") is True):
+        held = fixer_hold(chain, listing)  # only a PR that is not ready can get a fixer: a ready one costs no git reads
+        # (unknown counts as busy: fail closed)
+        obs["fix_busy"], obs["fix_busy_why"] = held is not None, held
+    decision = stage_chain.step(chain, obs, stamp, config)
+    new = decision.chain
+    if new is None:
+        store.append_events(events + decision.events)
+        return chain
+    new["watch"] = watch
+    enqueue_alerts([a for a in decision.actions if a["type"] == "alert"], new, stamp)  # before the save: a crash in
+    # between repeats the same notice (same episode, one item); the other order could lose it
+    store.save_chain(new)  # the intent (if any) is on disk before anything is launched
+    store.append_events(events + decision.events + [
+        {"ts": stamp, "chain": chain["chain_id"], "event": "alert", **{k: v for k, v in a.items() if k != "type"}}
+        for a in decision.actions if a["type"] == "alert"])
+    if decision.launches:
+        new = launch_and_save(decision, adapter, stamp, obs["records"], deadline, step_gate)
+    else:
+        parks = [a for a in decision.actions if a["type"] == "park"]
+        if parks:  # the intent is on disk; one stop per chain per tick
+            new = execute_park(new, parks[0], adapter, stamp)
+    return new
+
+
+def isolate_failure(chain: dict, exc: Exception, stamp: int) -> dict:
+    """One chain's pass raised: log it, park the chain as `needs-user` when the saved copy can be re-read and saved
+    safely, and hand back the chain as it is on disk now (the in-memory one may be stale). Never raises. The error
+    text is masked and short; no environment value is ever logged."""
+    chain_id = chain.get("chain_id", "?")
+    error = f"{type(exc).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc).split())))[:120]}"
+    parked_ok, fresh = False, None
+    try:
+        fresh = store.load_chain(chain_id)
+        parked = stage_chain.park_after_error(fresh, error, stamp)
+        if parked is None:
+            return fresh  # already with the user (or finished): leave it as it is, say nothing more every minute
+        store.save_chain(parked)
+        parked_ok, result = True, parked
+    except Exception as exc2:  # noqa: BLE001 - the last line of defence of the tick: nothing may escape from here
+        text2 = f"not parked: {type(exc2).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc2).split())))[:120]}"
+        if quiet_ok(f"chain-park:{chain_id}", text2, stamp):
+            print(f"stage-chain: chain {chain_id}: {text2}", file=sys.stderr)
+        result = fresh if fresh is not None else chain
+    alert = {"kind": "needs-you", "plan": f"{chain.get('repo')}/{chain.get('plan')}", "stage": chain.get("link"),
+             "text": "a chain hit an internal error and is waiting for you"}
+    if parked_ok:  # first time only: a parked chain returns early above
+        enqueue_alerts([{"type": "alert", **alert}], result, stamp)
+    # A chain that fails the same way every minute is logged once, then at most hourly.
+    if parked_ok or quiet_ok(f"chain-error:{chain_id}", error, stamp):
+        print(f"stage-chain: chain {chain_id}: error during the tick: {error}", file=sys.stderr)
+        events = [{"ts": stamp, "chain": chain_id, "event": "tick-chain-error", "error": error, "parked": parked_ok}]
+        if parked_ok:
+            events.append({"ts": stamp, "chain": chain_id, "event": "alert", **alert})
+        store.append_events_quietly(events)
+    return result
+
+
+def quiet_ok(key: str, text: str, stamp: int) -> bool:
+    """`store.should_log` that cannot raise: True (log it) when the throttle itself fails."""
+    try:
+        return store.should_log(key, text, stamp)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def read_runs_for_alerts() -> tuple[list[dict] | None, bool]:
+    """(master runs, any file unreadable) for the alert round. `None` runs: the store could not be listed, so the notices
+    of master runs are neither rebuilt nor dropped this round. Never raises."""
+    try:
+        runs, bad = masters.load_runs()
+    except (store.StoreError, OSError):
+        return None, True
+    return runs, bool(bad)
+
+
+def check_masters_heartbeat(stamp: int) -> None:
+    """The masters pass writes `masters-heartbeat` at the end of every pass. With an unfinished master run and no pass
+    for 15 minutes the user is told once per heartbeat value (its own marker, not a run state). Never raises."""
+    try:
+        runs, _bad = masters.load_runs()
+        beat = store.read_heartbeat(masters.HEARTBEAT_FILE)
+        if not masters.heartbeat_stale(runs, beat, stamp):
+            return
+        marker = store.state_dir() / "masters-stale-seen"
+        episode = f"masters-stale@{beat or 0}"
+        with contextlib.suppress(OSError):
+            if marker.read_text().strip() == episode:
+                return
+        store.write_atomic(marker, f"{episode}\n")
+        store.append_events_quietly([{"ts": stamp, "event": "masters-heartbeat-stale", "last": beat}])
+        alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": "masters",
+                        "text": "a master run is waiting but the masters pass has not run for over 15 minutes "
+                                "(is its cron line installed? make host-guard)", "command": "make chain-ls",
+                        "episode": episode, "slot": "masters"}, None, stamp)
+    except Exception as exc:  # noqa: BLE001 - a report must never stop the tick
+        text = f"masters heartbeat check failed: {type(exc).__name__}"
+        if quiet_ok("masters-heartbeat", text, stamp):
+            store.append_events_quietly([{"ts": stamp, "event": "masters-heartbeat-error", "error": text}])
+
+
+def run_alerts(chains: list[dict] | None, stamp: int, sender: alerts.Sender) -> None:
+    """The alert round of a tick: reconcile, resolve, and send at most one message. Never raises and never changes a
+    chain. `chains` None means the chain files could not be read strictly: use the readable ones and raise the one
+    notice that a file is unreadable. A failed send is logged on change, then hourly, and retried by the next tick."""
+    try:
+        bad: list[tuple[str, str]] = []
+        if chains is None:
+            chains, bad = store.load_chains()
+        if bad:
+            alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": alerts.GLOBAL_STAGE,
+                            "text": "a chain state file is unreadable, so nothing launches", "command": "make chain-ls",
+                            "episode": "unreadable-state"}, None, stamp)
+        runs, runs_bad = read_runs_for_alerts()
+        if runs_bad:
+            alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": alerts.GLOBAL_STAGE,
+                            "text": "a master run file is unreadable, so its notices cannot be checked", "command": "make chain-ls",
+                            "episode": "unreadable-masters", "slot": "masterfile"}, None, stamp)
+        events, error = alerts.flush(stamp, chains, bool(bad), sender, runs, runs_bad)
+        store.append_events_quietly(events)
+        if error and quiet_ok("alert-send", error, stamp):
+            print(f"stage-chain: {error}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001 - an alert problem must not stop the heartbeat or the other chains
+        text = f"alert round failed: {type(exc).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc).split())))[:120]}"
+        if quiet_ok("alert-round", text, stamp):
+            print(f"stage-chain: {text}", file=sys.stderr)
+            store.append_events_quietly([{"ts": stamp, "event": "alert-round-error", "error": text}])
+
+
+def check_breaker(chains: list[dict], stamp: int) -> None:
+    """The circuit breaker: BREAKER_FAILURES failed launches (any chains) within an hour switch everything off, as
+    `chain-off` does, and tell the user at once. Only failures newer than the last trip count, so clearing OFF with
+    `chain-on` is not undone by the same failures. It never raises: a failing check must not stop the tick."""
+    try:
+        marker = store.state_dir() / "breaker-seen"
+        try:
+            after = int(marker.read_text().strip())
+        except (OSError, ValueError):
+            after = 0
+        failures = stage_chain.breaker_failures(chains, stamp, after)
+        if len(failures) < stage_chain.BREAKER_FAILURES:
+            return
+        newly = store.read_off() is False
+        if newly:
+            store.create_off("circuit breaker")
+        store.write_atomic(marker, f"{failures[-1]}\n")
+        store.append_events_quietly([{"ts": stamp, "event": "circuit-breaker", "failures": len(failures), "off_created": newly}])
+        if newly:
+            alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": "circuit-breaker", "urgent": True,
+                            "text": f"{len(failures)} launches failed within an hour, so everything is switched off",
+                            "command": "make chain-on", "episode": f"breaker@{failures[-1]}", "slot": "breaker"}, None, stamp)
+    except Exception as exc:  # noqa: BLE001
+        text = f"circuit breaker check failed: {type(exc).__name__}"
+        if quiet_ok("breaker", text, stamp):
+            store.append_events_quietly([{"ts": stamp, "event": "breaker-error", "error": text}])
+
+
+def housekeeping(chains: list[dict], config: dict, stamp: int) -> None:
+    """Retention (hourly) after the pass; never raises."""
+    try:
+        done = store.prune_retention(chains, config, stamp)
+        if any(done.values()):
+            store.append_events_quietly([{"ts": stamp, "event": "retention", **done}])
+    except Exception as exc:  # noqa: BLE001
+        text = f"retention failed: {type(exc).__name__}"
+        if quiet_ok("retention", text, stamp):
+            store.append_events_quietly([{"ts": stamp, "event": "retention-error", "error": text}])
+
+
+def refusal_exit(exc: Refusal, stamp: int) -> int:
+    """The exit code of a refused tick; the message is printed once per change, then hourly (cron would otherwise
+    repeat the same line every minute)."""
+    if quiet_ok("tick-refusal", str(exc), stamp):
+        return fail(exc.code, str(exc))
+    return exc.code
+
+
+def tick_budget() -> float:
+    """Seconds one tick may work (90). STAGE_CHAIN_TICK_TENTHS (test seam) shortens it."""
+    value = stage_result.seam_env("STAGE_CHAIN_TICK_TENTHS")
+    return int(value) / 10 if value and value.isdigit() and int(value) > 0 else float(TICK_BUDGET)
+
+
+def launch_room(budget: float | None = None) -> float:
+    """Seconds of the tick that must be left before a launch or resume may start: a `claude` call can take 60 s."""
+    return (tick_budget() if budget is None else budget) * LAUNCH_ROOM_SHARE
+
+
+def children_of_self() -> list[int]:
+    """Direct child processes of this one, read from /proc (real /proc: this is about the real tick process)."""
+    me, found = os.getpid(), []
+    try:
+        names = [entry for entry in os.listdir("/proc") if entry.isdigit()]
+    except OSError:
+        return []
+    for name in names:
+        try:
+            text = Path("/proc", name, "stat").read_text()
+            if int(text[text.rindex(")") + 1:].split()[1]) == me:
+                found.append(int(name))
+        except (OSError, ValueError, IndexError):
+            continue
+    return found
+
+
+def arm_watchdog(seconds: float) -> bool:
+    """End the whole tick, alert round included, after `seconds`: log it, kill the tick's own children and exit
+    TICK_TIMEOUT. The state lock is a flock, so it dies with the process and the next tick runs. A launch that was cut
+    off leaves its saved intent, which the next tick treats as an orphan (`needs-user`, never relaunched). False when it
+    cannot be armed (not the main thread)."""
+    def expire(_signum: int, _frame: object) -> None:
+        try:
+            for pid in children_of_self():  # first: whole process groups (each adapter child leads its own)
+                with contextlib.suppress(OSError):
+                    os.killpg(pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    os.kill(pid, signal.SIGKILL)
+            stamp = store.now()
+            message = f"tick stopped after {seconds:g}s (its own limit); the next tick runs"
+            with contextlib.suppress(OSError):
+                os.write(2, f"stage-chain: {message}\n".encode())  # not print(): the handler may land mid-write
+            store.append_events_quietly([{"ts": stamp, "event": "tick-timeout", "seconds": seconds}])
+        finally:
+            os._exit(TICK_TIMEOUT)
+    try:
+        signal.signal(signal.SIGALRM, expire)
+        signal.setitimer(signal.ITIMER_REAL, seconds)
+    except ValueError:
+        return False
+    return True
+
+
+def disarm_watchdog() -> None:
+    with contextlib.suppress(ValueError):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+
+
+def listing_failures() -> int:
+    """Consecutive ticks that could not list sessions (login environment or `claude agents` failed)."""
+    try:
+        return max(0, int((store.state_dir() / "listing-failures").read_text().strip()))
+    except (OSError, ValueError):
+        return 0
+
+
+def note_listing(ok: bool, stamp: int) -> None:
+    """Count ticks that could not list sessions; after LISTING_ALERT_AFTER in a row tell the user once (a chain would
+    otherwise wait for ever in silence while the heartbeat keeps advancing)."""
+    path = store.state_dir() / "listing-failures"
+    if ok:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+        return
+    count = listing_failures() + 1
+    with contextlib.suppress(OSError):
+        store.write_atomic(path, f"{count}\n")
+    if count == LISTING_ALERT_AFTER:
+        with contextlib.suppress(Exception):
+            alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": alerts.GLOBAL_STAGE, "urgent": True,
+                            "text": f"the chain watcher could not list sessions for {count} ticks in a row, so nothing "
+                                    "launches or resumes. Run stage-chain.sh env-names and check ~/.zshrc and PATH",
+                            "command": "make chain-ls", "episode": f"no-listing@{stamp}", "slot": "listing"}, None, stamp)
+
+
+def read_cursor(name: str = "rr-cursor") -> str | None:
+    try:
+        return (store.state_dir() / name).read_text().strip() or None
+    except OSError:
+        return None
+
+
+def write_cursor(chain_id: str, name: str = "rr-cursor") -> None:
+    with contextlib.suppress(OSError):
+        store.write_atomic(store.state_dir() / name, chain_id + "\n")
+
+
+def clear_cursor(name: str = "rr-cursor") -> None:
+    """Every chain got its pass: the next tick starts from the oldest again."""
+    with contextlib.suppress(OSError):
+        (store.state_dir() / name).unlink(missing_ok=True)
+
+
+def round_robin(chains: list[dict], cursor: str | None) -> list[dict]:
+    """Chains oldest first, starting after the one the previous tick ended on, so a tick that runs out of time never
+    starves the chains at the end of the list."""
+    ordered = sorted(chains, key=lambda c: (c["created_at"], c["chain_id"]))
+    ids = [c["chain_id"] for c in ordered]
+    if cursor in ids:
+        start = ids.index(cursor) + 1
+        return ordered[start:] + ordered[:start]
+    return ordered
+
+
+def report_gap(previous: int | None, chains: list[dict], stamp: int) -> None:
+    """The first tick after a gap over 10 minutes (host off, watcher down, cron disabled) says so: one event always,
+    and an information notice when a chain was waiting to be watched. Never raises."""
+    try:
+        if previous is None or not 0 < stamp - previous > GAP_REPORT_AFTER:
+            return
+        gap = stamp - previous
+        watched = [c for c in chains if c["state"] not in stage_chain.TERMINAL]
+        store.append_events_quietly([{"ts": stamp, "event": "watcher-gap", "seconds": gap, "chains": len(watched)}])
+        if watched:
+            alerts.enqueue({"kind": "info", "plan": alerts.GLOBAL_PLAN, "stage": alerts.GLOBAL_STAGE,
+                            "text": f"the watcher did not run for {alerts.format_age(gap)} (host off or watcher stopped); "
+                                    "chains were not watched in that time"}, None, stamp)
+    except Exception as exc:  # noqa: BLE001 - a report must never stop the tick
+        store.append_events_quietly([{"ts": stamp, "event": "gap-report-error", "error": type(exc).__name__}])
+
+
+def cron_log_path() -> Path:
+    """The file the cron line appends the tick's stderr to (host_guard.py `STATE`)."""
+    if stage_result.test_mode():
+        return store.state_dir() / "tick-cron.log"
+    return Path(os.environ.get("HOSTQ_DIR") or Path.home() / ".local" / "state" / "hostq") / "stage-chain-tick-cron.log"
+
+
+def rotate_cron_log() -> None:
+    """Keep the cron log from growing for ever: past 2 MB it moves to `.1` (one old copy). The cron shell opens the
+    file anew every run, so a rename between runs is safe. Never raises."""
+    path = cron_log_path()
+    with contextlib.suppress(OSError):
+        if path.stat().st_size >= CRON_LOG_MAX:
+            os.replace(path, path.with_name(path.name + ".1"))
+
+
+def cmd_tick(_args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None,
+             sender: alerts.Sender | None = None, pr_reader: stage_chain_pr.PrReader | None = None,
+             step_gate: stage_chain_steps.StepGate | None = None) -> int:
+    """One pass over every chain that is not over. A tick that finds the lock held exits 17: the earlier tick is still
+    working. The whole tick, alert round included, ends after its budget (90 s): see `arm_watchdog`. With no chain in
+    a non-final state it never runs `claude` or `gh`, but still sends alerts, prunes and writes the heartbeat."""
+    adapter = adapter or stage_chain_sessions.RealSessions()
+    sender = sender or alerts.RealSender()
+    budget = tick_budget()
+    deadline = time.monotonic() + budget
+    armed = arm_watchdog(budget)
+    try:
+        return _tick(adapter, sender, deadline, budget, pr_reader, step_gate)
+    finally:
+        if armed:
+            disarm_watchdog()
+
+
+class TickRun:
+    """What one tick shares between its passes: the chains as they are now, the session listing, capacity, the one
+    launch allowed, and the chains whose PR read was deferred until the state lock is free."""
+
+    def __init__(self, adapter: stage_chain_sessions.Sessions, deadline: float, budget: float, stamp: int,
+                 pr_reader: stage_chain_pr.PrReader | None, step_gate: stage_chain_steps.StepGate | None = None) -> None:
+        self.adapter, self.deadline, self.budget, self.stamp, self.pr_reader = adapter, deadline, budget, stamp, pr_reader
+        self.step_gate = step_gate
+        self.alert_chains: list[dict] | None | bool = False  # False: no alert round; None: chain files unreadable
+        self.chains: list[dict] = []
+        self.config: dict = {}
+        self.listing: list[dict] | None = None
+        self.boot: str | None = None
+        self.capacity_by_repo: dict[str, bool | None] = {}
+        self.launched = False
+        self.deferred: list[tuple[dict, str]] = []  # (chain, its saved text when the read was decided)
+
+
+def _run_one(run: TickRun, chain: dict, poll: dict | None = None) -> dict:
+    if run.launched:
+        capacity: bool | None = False  # one launch per tick: the next chain waits for the memory to show up
+    else:
+        if chain["repo"] not in run.capacity_by_repo:
+            run.capacity_by_repo[chain["repo"]] = safe_capacity(chain, run.listing)
+        capacity = run.capacity_by_repo[chain["repo"]]
+    before = chain.get("intent")
+    try:
+        new = tick_chain(chain, run.chains, run.adapter, run.listing, capacity, run.boot, run.stamp, run.config,
+                         run.deadline, poll, run.step_gate)
+    except Exception as exc:  # noqa: BLE001 - one bad chain must not stop the others or the heartbeat
+        new = isolate_failure(chain, exc, run.stamp)
+        if new is chain or (isinstance(new.get("intent"), dict)
+                            and new["intent"].get("phase") in ("launching", "launched")):
+            run.launched = True  # a launch may be under way (or the saved state is unknown): no second one
+    run.chains = [new if c["chain_id"] == new["chain_id"] else c for c in run.chains]
+    if len(new["launches"]) > len(chain["launches"]) or (new.get("intent") != before and new["intent"]):
+        run.launched = True
+    return new
+
+
+def _first_pass(run: TickRun) -> None:
+    """Every chain except the ones with a PR read due, under the state lock. Those are set aside: a read can take a
+    minute, and `chain-cancel`, `chain-resume` and `chain-off` must never wait for GitHub."""
+    stamp = run.stamp
+    with store.locked(wait=TICK_LOCK_WAIT):
+        if stage_result.seam_env("STAGE_CHAIN_HANG_AT") == "tick":
+            time.sleep(3600)  # test seam: a tick that hangs, ended only by its own watchdog
+        try:
+            run.chains = load_all()  # strict: one unreadable chain file means no launches this tick
+        except Refusal as exc:
+            if exc.code == BAD_STATE:
+                run.alert_chains = None  # the user still hears about it, after the lock is released
+            raise
+        run.config = store.load_config()
+        previous_beat = store.read_heartbeat()
+        report_gap(previous_beat, run.chains, stamp)
+        watching = [c for c in run.chains if c["state"] not in stage_chain.TERMINAL]
+        if watching:  # nothing to watch: no `claude`, no `gh`
+            run.listing, run.boot = safe_list(run.adapter), world.boot_id()
+            note_listing(run.listing is not None, stamp)
+            if run.listing is None and quiet_ok("tick-no-listing", "no listing", stamp):
+                store.append_events([{"ts": stamp, "event": "tick-no-listing", "in_a_row": listing_failures()}])
+        else:
+            note_listing(True, stamp)
+        check_breaker(run.chains, stamp)
+        check_masters_heartbeat(stamp)
+        for chain in round_robin(run.chains, read_cursor()):
+            if chain["state"] in stage_chain.TERMINAL:
+                continue  # a cancelled chain never adopts, launches or resumes
+            if time.monotonic() >= run.deadline - run.budget * ALERT_RESERVE_SHARE:
+                store.append_events([{"ts": stamp, "event": "tick-out-of-time"}])
+                break
+            write_cursor(chain["chain_id"])
+            if chain.get("intent") is None and stage_chain.pr_poll_due(chain, stamp):
+                run.deferred.append((chain, stage_chain.dumps(chain)))  # its read and its step come after the lock
+                continue
+            _run_one(run, chain)
+        else:
+            clear_cursor()  # only a tick that ran out of time leaves a cursor for the next one
+        run.alert_chains = run.chains
+        check_breaker(run.chains, stamp)
+        housekeeping(run.chains, run.config, stamp)
+        rotate_cron_log()
+        store.write_heartbeat(stamp)  # last: only a tick that got this far counts as alive
+
+
+def _read_polls(run: TickRun) -> dict[str, dict | None]:
+    """The PR reads of the deferred chains, with NO lock on the state, in a rotation that starts after the chain the
+    last tick read first, one shared time budget (a slow read leaves the later ones for the next tick). The tick lock
+    is still held, so no other tick runs meanwhile."""
+    answers: dict[str, dict | None] = {}
+    by_id = {c["chain_id"]: c for c, _ in run.deferred}
+    for chain in round_robin(list(by_id.values()), read_cursor(PR_CURSOR)):
+        left = run.deadline - time.monotonic() - run.budget * ALERT_RESERVE_SHARE
+        if stage_chain_pr.timeout_for(left) is None:  # no time to start this read: the cursor stays on the last one tried
+            store.append_events([{"ts": run.stamp, "event": "tick-pr-reads-out-of-time"}])
+            return answers
+        write_cursor(chain["chain_id"], PR_CURSOR)  # before the read: a read that ends the tick is not first again
+        poll = poll_pr(chain, run.stamp, run.deadline, run.pr_reader)
+        if poll is None:
+            continue  # not due after all: nothing to read for this one
+        answers[chain["chain_id"]] = poll
+    clear_cursor(PR_CURSOR)
+    return answers
+
+
+def _apply_polls(run: TickRun, answers: dict[str, dict | None]) -> None:
+    """Take the state lock, reload every deferred chain and give it its step with the answer ONLY when the saved chain is
+    exactly the one the read was made for (same state, link, PR number, head and every other field). A chain the user
+    cancelled, resumed or changed meanwhile, or that is gone, discards the answer and waits for the next tick."""
+    run.stamp = stamp = store.now()  # the reads may have taken a minute: events and read times use the time of the step
+    try:
+        with store.locked(wait=APPLY_LOCK_WAIT):
+            try:
+                reloaded = {c["chain_id"]: c for c in load_all()}
+            except Refusal:
+                store.append_events([{"ts": stamp, "event": "tick-pr-apply-skipped", "why": "chain files unreadable"}])
+                return
+            run.chains = list(reloaded.values())  # what is saved now, user changes during the reads included
+            for chain, saved in run.deferred:
+                if time.monotonic() >= run.deadline - APPLY_MIN_LEFT:
+                    store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "tick-out-of-time"}])
+                    continue  # a step is cheap and a launch refuses itself when little time is left
+                current = reloaded.get(chain["chain_id"])
+                if current is None or stage_chain.dumps(current) != saved:
+                    store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "pr-answer-discarded",
+                                          "why": "the chain changed while GitHub was read"}])
+                    continue
+                _run_one(run, current, answers.get(current["chain_id"]))
+            run.alert_chains = run.chains
+    except store.LockBusy:
+        store.append_events([{"ts": stamp, "event": "tick-pr-apply-skipped", "why": "state lock busy",
+                              "chains": [c["chain_id"] for c, _ in run.deferred]}])
+
+
+def _close_one(run: TickRun, chain: dict, sid: str, entry: dict | None) -> dict:
+    """Close one session whose stage is over. Only a listed background session that is `done` or `blocked`, `idle`, not
+    waiting and silent for CLOSE_AFTER is stopped; anything unknown leaves it open. `blocked` is Claude's own label for
+    a last turn that left something open: with the stage over it is out of date, and a real pending question shows as
+    `waiting`, not `idle`. Returns the chain to go on with."""
+    gone = entry is None or entry.get("state") == "stopped" or (entry.get("state") == "done" and entry.get("pid") is None)
+    if not gone:
+        assert entry is not None
+        if entry.get("kind") != "background" or entry.get("state") not in ("done", "blocked") \
+                or entry.get("status") != "idle" \
+                or entry.get("waitingFor"):
+            return chain
+        quiet_since = run.adapter.progress_at(sid)
+        if isinstance(quiet_since, bool) or not isinstance(quiet_since, (int, float)) \
+                or store.now() - quiet_since < stage_chain.CLOSE_AFTER:
+            return chain  # the user may be talking to it
+        if launch_allowed():
+            return chain  # chaining was switched off meanwhile: every session is left alone
+        run.adapter.stop(sid)
+        store.append_events_quietly([{"ts": run.stamp, "chain": chain["chain_id"], "event": "session-closed",
+                                      "session": sid[:8]}])
+    new = stage_chain.mark_closed(chain, sid, run.stamp)
+    store.save_chain(new)
+    return new
+
+
+def _close_finished(run: TickRun) -> None:
+    """Close the chains' own sessions whose stage is over (conversations are kept). It runs after every step of the tick,
+    on freshly loaded chains, so it can neither hold one up nor discard a PR answer."""
+    if launch_allowed():
+        return
+    try:
+        with store.locked(wait=APPLY_LOCK_WAIT):
+            due = [(c, sid) for c in load_all() for sid in stage_chain.closable_sessions(c, run.stamp)]
+            listing = safe_list(run.adapter) if due else None
+            if listing is None:
+                return
+            by_id = {e.get("sessionId"): e for e in listing}
+            chains = {c["chain_id"]: c for c, _ in due}
+            for chain, sid in due:
+                if time.monotonic() >= run.deadline - run.budget * ALERT_RESERVE_SHARE:
+                    return  # the next tick goes on
+                try:
+                    chains[chain["chain_id"]] = _close_one(run, chains[chain["chain_id"]], sid, by_id.get(sid))
+                except Exception as exc:  # noqa: BLE001 - a session left open is harmless; the next tick tries again
+                    if quiet_ok(f"close:{sid}", type(exc).__name__, run.stamp):
+                        store.append_events_quietly([{"ts": run.stamp, "chain": chain["chain_id"],
+                                                      "event": "session-close-failed", "session": sid[:8],
+                                                      "error": type(exc).__name__}])
+    except (Refusal, store.LockBusy, store.StoreError):
+        return  # already reported by the passes before this one
+
+
+def _tick(adapter: stage_chain_sessions.Sessions, sender: alerts.Sender, deadline: float, budget: float,
+          pr_reader: stage_chain_pr.PrReader | None = None,
+          step_gate: stage_chain_steps.StepGate | None = None) -> int:
+    stamp = store.now()
+    run = TickRun(adapter, deadline, budget, stamp, pr_reader, step_gate)
+    try:
+        with store.locked(wait=TICK_LOCK_WAIT, name="tick-lock"):  # one tick at a time, even while the state lock is free
+            _first_pass(run)
+            if run.deferred:
+                _apply_polls(run, _read_polls(run))
+            _close_finished(run)
+    except Refusal as exc:
+        code = refusal_exit(exc, stamp)
+        if run.alert_chains is not False:
+            run_alerts(run.alert_chains, stamp, sender)
+        return code
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    # the alert round runs after the state lock is released: a slow Discord never holds up user commands or the next tick
+    run_alerts(run.alert_chains, stamp, sender)
+    return OK
+
+
+# ----------------------------------------------------------------------------- watchdog and status
+
+def uptime_seconds() -> float | None:
+    """Seconds the host has been up (`/proc/uptime`; STAGE_CHAIN_PROC_DIR replaces /proc under the test seams)."""
+    try:
+        return float((world.proc_dir() / "uptime").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+DEADMAN_FILE = "deadman.json"
+
+
+def read_deadman() -> dict:
+    try:
+        data = json.loads((store.state_dir() / DEADMAN_FILE).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def set_deadman(data: dict | None) -> None:
+    path = store.state_dir() / DEADMAN_FILE
+    with contextlib.suppress(OSError):
+        if data is None:
+            path.unlink(missing_ok=True)
+        else:
+            store.write_atomic(path, json.dumps(data) + "\n")
+
+
+def recheck_pause() -> None:
+    """Wait DEADMAN_RECHECK seconds (real runs); under the test flag no wait, so tests step the clock instead."""
+    if not stage_result.test_mode():
+        time.sleep(DEADMAN_RECHECK)
+
+
+def cmd_deadman(_args: argparse.Namespace, sender: alerts.Sender | None = None) -> int:
+    """The watcher's own watchdog (a systemd user timer fires it every 5 minutes; it is independent of cron and of
+    the tick). It alerts when a chain is in a non-final state and the heartbeat is over 10 minutes old, and does nothing
+    until the host has been up 10 minutes (a catch-up run right after a boot cannot beat the first cron tick). It takes no
+    state lock (a stuck tick would hide the very thing it looks for), sends the one alert itself through the same outbox
+    and alert script, and tells the user once per stopped period, again after 6 hours. Exit: 0 fine or alerted,
+    23 a needed alert was not delivered (the unit then shows as failed)."""
+    sender = sender or alerts.RealSender()
+    stamp = store.now()
+    up = uptime_seconds()
+    if up is not None and up < DEADMAN_UPTIME:
+        return OK  # just booted: the first cron tick has not had its chance yet
+    try:
+        chains, bad = store.load_chains()
+    except store.StoreError:
+        chains, bad = [], [("chains", "unreadable directory")]  # cannot prove nothing is being watched
+    watching = bool(bad) or any(c["state"] not in stage_chain.TERMINAL for c in chains)
+    beat = store.read_heartbeat()
+    stale = beat is None or abs(stamp - beat) > DEADMAN_STALE
+    if watching and stale:
+        # a catch-up run after a suspend or a long gap can start in the same minute as the cron tick: look again once,
+        # after the next tick has had its chance, before telling anyone the watcher stopped
+        recheck_pause()
+        stamp = store.now()
+        beat = store.read_heartbeat()
+        stale = beat is None or abs(stamp - beat) > DEADMAN_STALE
+    if not watching or not stale:
+        if read_deadman():
+            set_deadman(None)  # recovered: the next stop is a new episode
+        return OK
+    episode = beat or 0
+    told = read_deadman()
+    if told.get("episode") == episode and isinstance(told.get("alerted_at"), int) \
+            and 0 <= stamp - told["alerted_at"] < DEADMAN_REPEAT:
+        return OK
+    since = "has never run" if beat is None else f"last ran {alerts.format_age(stamp - beat)} ago"
+    alerts.enqueue({"kind": "needs-you", "plan": alerts.GLOBAL_PLAN, "stage": alerts.GLOBAL_STAGE, "urgent": True,
+                    "text": f"the chain watcher {since}, so chains are not being watched. "
+                            + ("A chain state file cannot be read, and a tick that cannot read it does not count as a "
+                               "run: check the tick log in ~/.local/state/hostq first, then crontab -l" if bad else
+                               "Check crontab -l and the tick log in ~/.local/state/hostq"),
+                    "command": "make host-guard", "episode": f"watcher-stopped@{episode}", "slot": "watcher"},
+                   None, stamp)
+    events, error = alerts.flush(stamp, chains, bool(bad), sender)
+    delivered = any(e.get("event") == "alert-sent" and "global.watcher.needs-you" in e.get("keys", []) for e in events)
+    # no state lock here, so no log rotation either (rotation needs the lock)
+    store.append_events_quietly(events + [{"ts": stamp, "event": "deadman", "heartbeat": beat, "delivered": delivered}],
+                                rotate=False)
+    if delivered:
+        set_deadman({"episode": episode, "alerted_at": stamp})
+        return OK
+    if error:
+        print(f"stage-chain: {error}", file=sys.stderr)
+    return ALERT_FAILED
+
+
+def status_report(stamp: int | None = None) -> dict:
+    """What `make doctor` and `make host-health` show: watcher age, mode, OFF, parked and shadow chains, undelivered
+    alerts, each as a level (warn|info) plus a line. Read-only, no lock."""
+    stamp = store.now() if stamp is None else stamp
+    flags: list[dict] = []
+    beat = store.read_heartbeat()
+    try:
+        chains, bad = store.load_chains()
+    except store.StoreError:
+        chains, bad = [], [("chains", "unreadable directory")]
+    watching = [c for c in chains if c["state"] not in stage_chain.TERMINAL]
+    up = uptime_seconds()
+    booting = up is not None and up < DEADMAN_UPTIME
+    age = None if beat is None else stamp - beat
+    mode, off = store.read_mode(), store.read_off()
+    parked = [c for c in chains if c["state"] == "parked"]
+    shadow = [c for c in watching if c.get("shadow")]
+    undelivered, failing = 0, 0
+    try:
+        for entry in alerts.outbox_dir().iterdir():
+            if entry.name.endswith(".json") and entry.name != "meta.json":
+                item = alerts.read_item(entry.name[:-5])
+                if item is not None and item["delivered_at"] is None:
+                    undelivered += 1
+        meta = json.loads((alerts.outbox_dir() / "meta.json").read_text())
+        failing = int(meta.get("failures", {}).get("count", 0))
+    except (OSError, ValueError, AttributeError, TypeError):
+        pass
+    if age is None:
+        if watching and not booting:
+            flags.append({"level": "warn", "text": "stage-chain watcher has never run but a chain is waiting; make host-guard"})
+        else:
+            flags.append({"level": "info", "text": "stage-chain watcher has not run yet"})
+    elif age > DEADMAN_STALE and not booting:
+        flags.append({"level": "warn", "text": f"stage-chain watcher last ran {alerts.format_age(age)} ago; "
+                                               "check crontab -l (make host-guard) and the tick log"})
+    else:
+        flags.append({"level": "info", "text": f"stage-chain watcher ran {alerts.format_age(max(age, 0))} ago"})
+    flags.append({"level": "info", "text": f"stage-chain mode {mode}"})
+    if listing_failures() >= 2 and watching:
+        flags.append({"level": "warn", "text": f"stage-chain could not list sessions for {listing_failures()} ticks in a row; "
+                                               "run stage-chain.sh env-names"})
+    if off is not False:
+        what = "stage-chain OFF is set" if off else "stage-chain OFF cannot be checked"
+        flags.append({"level": "warn", "text": f"{what}: nothing launches until make chain-on"})
+    if parked:
+        flags.append({"level": "warn", "text": f"{len(parked)} stage-chain chain(s) parked after 48 h with no answer; make chain-ls"})
+    if shadow:
+        flags.append({"level": "info", "text": f"{len(shadow)} shadow chain(s) (observe mode: nothing is launched for them)"})
+    if bad:
+        flags.append({"level": "warn", "text": f"{len(bad)} stage-chain state file(s) unreadable; nothing launches"})
+    if undelivered or failing:
+        flags.append({"level": "warn", "text": f"{undelivered} stage-chain alert(s) not delivered yet"
+                                               + (f", {failing} failed send(s) in a row; check the webhook file" if failing else "")})
+    return {"heartbeat_age": age, "mode": mode, "off": off, "chains": len(watching), "parked": len(parked),
+            "shadow": len(shadow), "undelivered": undelivered, "flags": flags}
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    report = status_report()
+    if args.json:
+        say(json.dumps(report))
+    else:
+        for flag in report["flags"]:
+            say(f"{flag['level']:<5} {flag['text']}")
+    return DENIED if any(f["level"] == "warn" for f in report["flags"]) else OK
+
+
+def cmd_env_names(_args: argparse.Namespace) -> int:
+    """The NAMES (never values) of the environment a launch would give `claude`, marked where each came from, so the
+    environment of a cron launch can be compared with a normal session. Exit 20 when it cannot be built."""
+    try:
+        env, facts = stage_chain_sessions.build_session_env()
+    except stage_chain_sessions.LoginEnvError as exc:
+        return fail(REFUSED, f"the launch environment cannot be built, so nothing would launch: {stage_result.mask(str(exc))[:200]}")
+    login = set(facts["login_names"])
+    for name in sorted(env):
+        say(f"{name} {'login' if name in login else 'caller-or-default'}")
+    say(f"variables={facts['variables']} from_login={facts['from_login']} shell={facts['shell']} dur={facts['seconds']}s")
+    return OK
+
+
+# ----------------------------------------------------------------------------- test alert
+
+def cmd_test_alert(_args: argparse.Namespace, sender: alerts.Sender | None = None) -> int:
+    """Send one test message through the alert script; `alert-proof` is written only after delivery succeeded (that file
+    is what lets `start` run). Takes no lock: it changes nothing but that one file."""
+    sender = sender or alerts.RealSender()
+    try:
+        require_user()
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    stamp = store.now()
+    ok, error = sender.send("stage-chain test alert. If you can read this, chain alerts reach you.")
+    if not ok:
+        store.append_events_quietly([{"ts": stamp, "event": "test-alert", "delivered": False, "error": alerts.clean(error, 160)}])
+        return fail(ALERT_FAILED, f"the test alert was not delivered ({alerts.clean(error, 160)}); alert-proof not written")
+    try:
+        store.write_alert_proof(stamp)
+    except OSError as exc:
+        return fail(BAD_STATE, f"the test alert was delivered but alert-proof could not be written: {type(exc).__name__}")
+    store.append_events_quietly([{"ts": stamp, "event": "test-alert", "delivered": True}])
+    say("test alert delivered; alert-proof written (chain-start accepts it for 30 days)")
+    return OK
+
+
+# ----------------------------------------------------------------------------- off, on, mode, live, observe
+
+def cmd_off(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None) -> int:
+    try:
+        store.create_off(f"pid {os.getpid()}")
+    except OSError as exc:
+        return fail(BAD_STATE, f"cannot create OFF: {exc}")
+    with contextlib.suppress(OSError):  # lockless: no rotation; a logging failure never blocks the switch
+        store.append_events([{"ts": store.now(), "event": "off", "by": f"pid {os.getpid()}"}], rotate=False)
+    say("OFF created: nothing will launch, resume or park until make chain-on")
+    if not args.stop:
+        return OK
+    adapter = adapter or stage_chain_sessions.RealSessions()
+    try:
+        # A launch in flight holds the lock until it has saved its id (up to the launch timeout): wait for it, so its
+        # session is named before we stop.
+        with store.locked(wait=stage_chain_sessions.LAUNCH_TIMEOUT + 10):
+            chains = load_all(lenient=True)
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, f"OFF is set, but sessions were NOT stopped: {exc}")
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    owned = [c for c in chains if c.get("state") not in ("finished",)]  # a cancelled chain's session is still ours
+    ids = [s.get("session_id") or s.get("short_id") for c in owned for s in c["sessions"]
+           if s.get("session_id") or s.get("short_id")]
+    ids += [c["intent"]["short_id"] for c in owned if isinstance(c.get("intent"), dict)
+            and isinstance(c["intent"].get("short_id"), str)]  # launched but not yet confirmed: still ours
+    for c in owned:
+        intent = c.get("intent")
+        if isinstance(intent, dict) and not intent.get("short_id") and intent.get("phase") in ("launching", "launched"):
+            say(f"warning: chain {c['chain_id']} has a launch whose session id was never saved; a session may be "
+                "running that cannot be named (check claude agents)")
+    ids = list(dict.fromkeys(i for i in ids if isinstance(i, str)))  # one stop per session, in the order the chains name them
+    failures = []
+    for session_id in ids:  # every session gets its stop; one failure must not leave the rest running
+        try:
+            adapter.stop(session_id)
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{session_id}: {type(exc).__name__}: {exc}")
+    if failures:
+        return fail(REFUSED, f"OFF is set, but {len(failures)} of {len(ids)} session(s) were NOT stopped: "
+                    + "; ".join(failures))
+    return OK
+
+
+def cmd_on(_args: argparse.Namespace) -> int:
+    try:
+        with store.locked():
+            require_user()
+            store.clear_off()
+            store.append_events([{"ts": store.now(), "event": "on"}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except OSError as exc:
+        return fail(BAD_STATE, f"cannot clear OFF: {exc}")
+    say("OFF cleared")
+    return OK
+
+
+def cmd_mode(_args: argparse.Namespace) -> int:
+    say(store.read_mode())
+    return OK
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    try:
+        with store.locked():
+            require_user()
+            chains = load_all()
+            shadows = [c for c in chains if c["shadow"] and c["state"] not in stage_chain.TERMINAL]
+            for chain in shadows:
+                last = chain["would_launch"][-1] if chain["would_launch"] else "-"
+                say(f"shadow chain {chain['chain_id']} {chain['repo']}/{chain['plan']} state={chain['state']} "
+                    f"last would-launch={last}")
+            if not args.confirm:
+                say("nothing changed: pass --confirm (make chain-live CONFIRM=1) to go live")
+                return NEEDS_CONFIRM
+            stamp = store.now()
+            events = []
+            for chain in shadows:
+                converted = stage_chain.convert_shadow_chain(chain, stamp)
+                if converted is not None:
+                    store.save_chain(converted)
+                    events.append({"ts": stamp, "chain": chain["chain_id"], "event": "shadow-converted"})
+            store.write_mode("live")
+            store.append_events(events + [{"ts": stamp, "event": "mode", "mode": "live"}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except (store.StoreError, OSError) as exc:
+        return fail(BAD_STATE, str(exc))
+    say(f"mode is live; {len(shadows)} shadow chain(s) now need a resume (make chain-resume PLAN=<repo>/<plan>, "
+        "one per chain; make chain-ls lists them). Nothing was launched.")
+    return OK
+
+
+def cmd_observe(_args: argparse.Namespace) -> int:
+    try:
+        with store.locked():
+            require_user()
+            store.write_mode("observe")
+            store.append_events([{"ts": store.now(), "event": "mode", "mode": "observe"}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except (store.StoreError, OSError) as exc:
+        return fail(BAD_STATE, str(exc))
+    say("mode is observe: nothing will launch, resume or stop")
+    return OK
+
+
+# ----------------------------------------------------------------------------- policy
+
+def deny_policy(session: str, why: str) -> int:
+    """Exit 1 (the same code for every denial). A session that belongs to a chain (any state) or cannot be checked
+    also says so on stderr, so a skill can tell "the chain withdrew its authority or the check failed" from "this is
+    the user's own session" (silent): the first must fail closed, the second is never stopped or asked."""
+    try:
+        owned = not session or store.chain_owns_session(session)  # no session id: ownership cannot be proven either way
+    except store.StoreError:
+        owned = True
+    if owned:
+        print(f"stage-chain: policy denied for a chain session ({why}); its authority is withdrawn or unreadable",
+              file=sys.stderr)
+    return DENIED
+
+
+def step_grants(chain: dict, entry: dict) -> dict:
+    """What only the newest plan-creator session of a master step's chain may do: make the step's worktree and issue.
+    Computed from the live chain at policy time and never stored in `authorizations`; nothing for any other stage,
+    an older session, a chain without a usable step parent, or a chain that has moved past plan-creator."""
+    parent = chain.get("parent")
+    if entry.get("stage") != stage_chain.FIRST_STAGE or chain.get("from_stage") != stage_chain.FIRST_STAGE \
+            or chain.get("link") != stage_chain.FIRST_STAGE or stage_chain.parent_problems(parent, False):
+        return {}
+    newest = [e for e in chain["sessions"] if e.get("stage") == stage_chain.FIRST_STAGE][-1:]
+    if not newest or newest[0] is not entry:
+        return {}
+    return {"create_step_worktree": True, "create_step_issue": True,
+            "parent": {key: parent[key] for key in ("master_repo", "master", "step")}}
+
+
+def cmd_policy(args: argparse.Namespace) -> int:
+    """Exit 0 and the saved authorizations only for a session this plan's active chain launched or resumed."""
+    session = args.session if args.session is not None else os.environ.get(SESSION_ENV, "")
+    try:
+        bucket, name = stage_result.split_plan_arg(args.plan)
+        if not session:
+            return deny_policy(session, "no session id")
+        chains = load_all()
+    except stage_result.Usage:
+        return deny_policy(session, "bad plan argument")
+    except Refusal:
+        return deny_policy(session, "chain state unreadable")
+    if store.read_off() is not False:
+        return deny_policy(session, "kill switch set or unreadable")  # it also withdraws sessions already running
+    for chain in chains:
+        if (chain["repo"], chain["plan"]) != (bucket, name) or not store.is_active(chain) \
+                or chain["state"] in ("needs-user", "blocked", "parked"):
+            continue
+        for entry in chain["sessions"]:
+            if entry.get("session_id") == session:
+                if entry.get("stage") == "pr-review-fixer" and (
+                        entry is not chain["sessions"][-1] or chain["state"] not in FIXER_POLICY_STATES):
+                    continue  # an earlier round's session, or one that outlived its round: never granted again
+                say(json.dumps({**chain["authorizations"], **step_grants(chain, entry),
+                                "chain_id": chain["chain_id"], "plan": f"{bucket}/{name}",
+                                "stage": entry.get("stage"), "round": chain["round"]}, sort_keys=True))
+                return OK
+    return deny_policy(session, "no active chain grants this plan to this session")
+
+
+# ----------------------------------------------------------------------------- main
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="stage-chain.sh")
+    sub = parser.add_subparsers(dest="command", required=True)
+    start = sub.add_parser("start")
+    start.add_argument("plan")
+    start.add_argument("--from", dest="from_stage", default="plan-reviewer")
+    how = start.add_mutually_exclusive_group()
+    how.add_argument("--check", action="store_true")
+    how.add_argument("--practice", action="store_true", help="start a shadow chain only; refused when mode is live")
+    listing = sub.add_parser("ls")
+    listing.add_argument("--json", action="store_true")
+    for name in ("show", "cancel", "resume"):
+        sub.add_parser(name).add_argument("ref")
+    sub.choices["resume"].add_argument("--confirm", action="store_true")
+    off = sub.add_parser("off")
+    off.add_argument("--stop", action="store_true")
+    sub.add_parser("on")
+    sub.add_parser("mode")
+    live = sub.add_parser("live")
+    live.add_argument("--confirm", action="store_true")
+    sub.add_parser("observe")
+    sub.add_parser("tick")
+    sub.add_parser("deadman")
+    sub.add_parser("env-names")
+    status = sub.add_parser("status")
+    status.add_argument("--json", action="store_true")
+    sub.add_parser("test-alert")
+    policy = sub.add_parser("policy")
+    policy.add_argument("plan")
+    policy.add_argument("--session")
+    return parser
+
+
+COMMANDS = {"start": cmd_start, "ls": cmd_ls, "show": cmd_show, "cancel": cmd_cancel, "resume": cmd_resume,
+            "off": cmd_off, "on": cmd_on, "mode": cmd_mode, "live": cmd_live, "observe": cmd_observe,
+            "policy": cmd_policy, "tick": cmd_tick, "test-alert": cmd_test_alert, "deadman": cmd_deadman,
+            "status": cmd_status, "env-names": cmd_env_names}
+
+
+def main(argv: list[str]) -> int:
+    try:
+        args = build_parser().parse_args(argv)
+    except SystemExit as exc:
+        return USAGE if exc.code else OK
+    try:
+        return COMMANDS[args.command](args)
+    except Exception as exc:  # noqa: BLE001 - a crash must not read as a success or as a policy grant
+        print(f"stage-chain: internal error: {stage_result.mask(f'{type(exc).__name__}: {exc}')[:300]}", file=sys.stderr)
+        return DENIED if args.command == "policy" else BAD_STATE
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

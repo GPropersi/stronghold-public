@@ -28,7 +28,7 @@
 # safe to expose (or are themselves authenticated), and stop the tunnel when done.
 set -euo pipefail
 
-CFLARED_IMAGE="cloudflare/cloudflared:2026.6.1"   # pinned; matches app-main's compose
+CFLARED_IMAGE="cloudflare/cloudflared:2026.12.0"   # pinned; matches app-main's compose
 NAME_PREFIX="qtunnel-"
 TRYCF_RE='https://[a-z0-9-]+\.trycloudflare\.com'
 

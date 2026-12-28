@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# hostq cleanup step 10: stale rebuildable caches left in /tmp (node-compile-cache, go-build<digits>,
+# playwright-transform-cache-*), files older than 1 h and not open. All work is in lib/hostq_cleanup_sweep.py.
+set -uo pipefail
+lib="$(dirname "$(readlink -f "$0")")/../lib"
+if [ "${HOSTQ_NO_UNIT:-}" = 1 ]; then
+  # fail closed in test mode: a missing override must never fall back to the real /tmp
+  if [ -z "${HOSTQ_CLEANUP_TMP_ROOT:-}" ]; then
+    msg="$(date -u +%FT%TZ) epoch=$(date +%s) step=10-tmp-caches refused reason=override-missing var=HOSTQ_CLEANUP_TMP_ROOT"
+    if [ -n "${HOSTQ_CLEANUP_LOG:-}" ]; then printf '%s\n' "$msg" >>"$HOSTQ_CLEANUP_LOG"; else printf '%s\n' "$msg" >&2; fi
+    exit 3
+  fi
+  root="$HOSTQ_CLEANUP_TMP_ROOT"
+else
+  root="${HOSTQ_CLEANUP_TMP_ROOT:-/tmp}"
+fi
+exec python3 "$lib/hostq_cleanup_sweep.py" caches "$root" "$@"

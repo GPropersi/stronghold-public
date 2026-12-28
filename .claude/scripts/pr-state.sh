@@ -4,6 +4,14 @@
 #
 # Usage:
 #   pr-state.sh <repo-dir> <pr-number> [--wait] [--timeout S] [--interval S]
+#   pr-state.sh <repo-dir> <pr-number> --json     (one JSON readiness document; not with --wait, exit 2)
+#       [--ci-step NAME ...]   adds `ci_steps` {NAME: passed|not-run|unknown} for a ready PR; never changes `ready`
+#
+# --json keys: schema, verdict, state, url, checks{pass,fail,running}, failed[], merge_state, head, merged_at,
+# ci_finished, ready, behind. ready is true only for an OPEN PR with checks all passed and finished, a head sha and
+# merge_state CLEAN|HAS_HOOKS|BLOCKED and draft false (also key `draft`); anything unknown is false; never use
+# `verdict` for readiness (UNSTABLE is OPEN-READY but not ready; BLOCKED is ready). Exit codes are the text-mode ones
+# (ready PR exits 5). Unavailable (exit 4) prints no JSON: not ready.
 #
 # Prints state, mergeState, auto-merge, the latest attempt of every check (reruns collapse), and a final
 # `VERDICT:` line: MERGED | CLOSED | OPEN-CI-FAILED | OPEN-CI-RUNNING | OPEN-BLOCKED | OPEN-READY. A merged PR

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# hostq cleanup step 30: regular files in /tmp/claude untouched for 24 h and not open; per-uid scratchpads
+# (/tmp/claude-*) are only measured. All work is in lib/hostq_cleanup_sweep.py.
+set -uo pipefail
+lib="$(dirname "$(readlink -f "$0")")/../lib"
+if [ "${HOSTQ_NO_UNIT:-}" = 1 ]; then
+  # fail closed in test mode: a missing override must never fall back to the real /tmp/claude
+  if [ -z "${HOSTQ_CLEANUP_CLAUDE_DIR:-}" ]; then
+    msg="$(date -u +%FT%TZ) epoch=$(date +%s) step=30-tmp-claude-old refused reason=override-missing var=HOSTQ_CLEANUP_CLAUDE_DIR"
+    if [ -n "${HOSTQ_CLEANUP_LOG:-}" ]; then printf '%s\n' "$msg" >>"$HOSTQ_CLEANUP_LOG"; else printf '%s\n' "$msg" >&2; fi
+    exit 3
+  fi
+  root="$HOSTQ_CLEANUP_CLAUDE_DIR"
+else
+  root="${HOSTQ_CLEANUP_CLAUDE_DIR:-/tmp/claude}"
+fi
+exec python3 "$lib/hostq_cleanup_sweep.py" claude-old "$root" "$@"

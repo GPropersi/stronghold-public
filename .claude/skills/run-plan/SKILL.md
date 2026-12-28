@@ -40,6 +40,8 @@ Expand `~` in `<worktree>` to the full absolute home path before injecting it in
 
 ## Workflow
 
+Every ending of this skill, a blocker report, a Branch Guard STOP or a declined question included, runs Step 4's sync and then Step 5's result record before the final text is printed; only the handoff block is COMPLETE-only.
+
 ### Step 1: Locate and Read the Plan
 
 - **Argument forms:** `<plan-name>` or `<repo>/<plan-name>`. A `<repo>/` prefix (a `Plans bucket` value, e.g. `app-main/soft-delete-trash-api`) fixes the working repo regardless of session context: it is the `~/code/<dir>` whose `Plans bucket` equals the prefix (identical to the directory name in every current repo), or `~/code` for `stronghold`. Match only the part after the slash as the plan name below.
@@ -158,7 +160,7 @@ When all steps are done or the plan is marked finished:
    - `run-suite.sh` is declared in `sandbox.excludedCommands`, so no `dangerouslyDisableSandbox` is needed. A Commands-table entry that is not a single `make` target (for example `a && b`) is run as separate `run-suite.sh` calls.
    - Read the printed result to decide pass/fail; Read the kept output file only for the failures it names.
    - **Investigate every failure** — never dismiss a failure as "pre-existing" or "flaky" because the test file wasn't modified on this branch. Current changes can break tests indirectly (shared fixtures, CSS/selector changes, templates, timing, imports). For each failure: read the traceback, check if branch changes could affect the failing path, and fix it. If it's unrelated to the branch (isolation reruns 2-3 times), still harden the flaky test (see CLAUDE.md → Test Failures) — never leave it as-is.
-3. If failures exist, enter the **Test Fix Loop** (Section 2e). Stamp the verify step: before running the suites (item 2), run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> start <N>` for the "Verify All Tests Pass" step `<N>` and re-Read the step's line range afterwards (plan-mark replaced the file). Once the final suite passes, tick the plan's "Verify All Tests Pass" boxes (and any Finished Flag edit), then run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> done <N>` after the last plan edit (no plan Edit follows without a re-Read), and run `~/code/.claude/scripts/plan-status.sh <repo>/<plan-name> --verify` (exit 5 means unticked boxes remain: fix them before reporting). A stamp failure never blocks: plan-mark exit 6 is retried once, exits 3 and 5 are reported in one line without retry, any other non-zero is reported, then continue (same handling as `next-step-taker`).
+3. If failures exist, enter the **Test Fix Loop** (Section 2e). Stamp the verify step: before running the suites (item 2), run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> start <N>` for the "Verify All Tests Pass" step `<N>` and re-Read the step's line range afterwards (plan-mark replaced the file). Once the final suite passes, tick the plan's "Verify All Tests Pass" boxes (and any Finished Flag edit), then run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> done <N>` after the last plan edit (no plan Edit follows without a re-Read), and run `~/code/.claude/scripts/plan-status.sh <repo>/<plan-name> --verify` (exit 5 means unticked boxes remain: fix them before reporting). A check only the PR's CI can make is not a reason to leave the plan unfinished: record it as `next-step-taker` → "Tick the Step's Body Boxes" says, then finish. A stamp failure never blocks: plan-mark exit 6 is retried once, exits 3 and 5 are reported in one line without retry, any other non-zero is reported, then continue (same handling as `next-step-taker`).
 4. **UI Verification Screenshot.** If `<touched-frontend>` is true, do the following before the final report; otherwise skip to the next item. Capture and provide a Playwright screenshot of the **actual built feature** so the user sees the rendered result, not just a green suite. This catches what tests miss (e.g. CSS that compiles and passes assertions but renders invisibly).
    - The UI-tests run above already rebuilt and brought up the stack with built assets, so the app is live at the repo's **App URL** — capture against that state.
    - Use the repo's **Test login** mechanism to reach an authenticated view (for app-main this is the scoped `login-with-playwright` skill). Capture the key state(s) of the change (e.g. open AND closed for a toggle/sheet) at **both a desktop viewport (1280px wide) and a mobile viewport (420px wide), always** — never desktop only, even when the feature is not mobile-specific.
@@ -182,6 +184,32 @@ The exact `/git-push` command follows this report in the final Handoff block (af
 
 If failures persist after the fix loop, report them and stop for user guidance.
 
+### Step 3b: Final Review (only a COMPLETE `repo: stronghold` plan)
+
+A sub-repo plan gets its whole-change review in `/git-push`. A stronghold plan has no push stage, so it gets the same review here, after the suites pass and before Step 4. The per-step syncs may already have put the work on `main`: this review finds problems after they land, and fixes go in as new commits.
+
+1. **List the changed files.** The union of the files each step's subagent reported as changed; for steps done in an earlier session, take them from the plan's steps and `git log --name-only` since the plan's first `**Started:**` stamp, keeping only files a step names. Files only, stronghold-relative, deleted ones included; leave out `changelog/` and files only another session changed. A plan that changed no code lists its plan file.
+2. **Save the diff.** `<base>` = `git rev-list -1 --before="<first Started stamp>" main`. Write `git diff <base> -- <files>` to `<plan-dir>/tmp/final-review.diff` (`<plan-dir>` = the plan's current folder, usually `completed/<topic>/` by now). `main` is shared, so the diff can hold another session's edits to the same files: tell the reviewers what the plan was for and to judge only its work.
+3. **Review** with `/git-push`'s panel: launch the 5 subagents of `~/code/.claude/skills/git-push/SKILL.md` Step 3 (same table, prompts, `subagent_type: "reviewer"`, `model: sonnet`), giving them the diff file and `<plan-dir>/tmp/` as their output folder. Then merge the findings with `python3 ~/code/.claude/scripts/lib/review_tools.py coordinate <plan-dir>/tmp --out /tmp/claude/coordinator-<plan-name>.json`.
+4. **Fix.** One fix subagent applies the mechanical findings. Ask design decisions with `AskUserQuestion`, recommendation first; one the user declines ends the run as `needs-user`. Rerun the affected suites through `run-suite.sh`, commit (Section 2d), then re-run only the reviewers that failed on the new diff. At most 2 fix rounds; a critical or major finding left after that is a blocker.
+5. **Write `<plan-dir>/reviews/<plan-name>-final-review.md`**, replacing an older one, in exactly this shape (`stage-result.sh` reads it). `Verdict: CLEAN` only when no critical or major finding is open, otherwise `Verdict: BLOCKED`. Include files the fixes changed.
+
+   ```markdown
+   # Final review: <plan-name>
+
+   Verdict: CLEAN
+
+   ## Files changed
+
+   - `<path of a changed file>`
+
+   ## Findings
+
+   - <finding>: fixed in <short sha>, or "none"
+   ```
+
+6. **Judge the UI** on the final diff, as in Step 5's "any other plan" bullet but with the diff command `git diff <base> -- <files>`. For `yes` or `unsure`, run Step 4's sync first, then capture the affected screen at 1280px and 420px wide into `<plan-dir>/screenshots/` (images must be newer than the last commit of the changed files; Step 3.4 images that are older are taken again). Step 6 sends them.
+
 ### Step 4: Sync to Stronghold (final step — always run)
 
 After the execution loop finishes (all steps done or plan marked finished) and the completion report is produced, commit + push the stronghold plans-store / changelog changes to `main` via the central sync script (see `~/code/CLAUDE.md` → "Stronghold Auto-Sync (`.claude/scripts/stronghold-sync.sh`)"):
@@ -192,9 +220,43 @@ After the execution loop finishes (all steps done or plan marked finished) and t
 - This runs **once at the very end**, not per step. Each delegated `/next-step-taker` may itself call this same sync as its own final step; because the script is idempotent (it skips when nothing is staged), that redundancy is intentional and this end-of-run call is a cheap no-op if the per-step syncs already pushed everything.
 - Do NOT open a PR or feature branch for this — the stronghold pushes direct to `main`. (This syncs only the stronghold; the sub-repo code changes committed during the run keep their own normal git-commit/git-push/PR flow.)
 
-### Step 5: Handoff (final text output — always the last thing printed; only when the run completed; Step 6 then sends the screenshot files)
+### Step 5: Result Record, then Handoff (the record is written on every ending; the handoff is the final text output — always the last thing printed, only when the run completed; Step 6 then sends the screenshot files)
 
-When the run ended COMPLETE (not on a blocker — then print the blocker report instead), print this block from values resolved this run (no extra tool calls):
+**Result record first.** It is written after Step 4's sync (so it also proves the sync finished) and just before the final text. Manual runs write it too; it does nothing without a chain. Run it as its own Bash call with `<repo>` the `Plans bucket` value and `<plan-name>` the plan basename. Write exactly one:
+
+- **COMPLETE, a `stronghold` plan** (after Step 3b and Step 4's sync; the script checks the final review and that every listed file is on GitHub's `main`):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage run-plan --result ready --plan <repo>/<plan-name> --ui-change <ui_change> --ui-reason "<ui_reason>" --screenshots <captured|not-ui|missing:reason>
+  ```
+
+  When it is downgraded with `not on GitHub's main`, run Step 4's sync once more and write the record again. If it is refused a second time, report it as a blocker; never drop a file from the list to get past the check.
+
+- **COMPLETE, any other plan.** First judge the complete diff against `origin/<default-branch>` with the one shared question in `~/code/.claude/ui-change-check.md` (read it and the actual diff; judge by meaning, not file type). Delegate that read to one read-only subagent (`model: sonnet`) given the diff command (`git -C <worktree> diff origin/<default-branch>...HEAD`) and the file path, and ask it to return exactly two lines: `ui_change: yes|no|unsure` and `ui_reason: <one plain sentence: what a person will or will not notice>`. A missing or malformed answer, or a diff command that fails, counts as `unsure`. A reason that only names files, folders or languages is malformed: ask once more, then use `unsure`. Then write:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage run-plan --result ready --plan <repo>/<plan-name> --ui-change <ui_change> --ui-reason "<ui_reason>"
+  ```
+
+- **A blocker report** (every case that prints one: failures left after the Test Fix Loop, UNRESOLVED review findings, a `VALIDATION: FAIL`, an ambiguous step, `finished` already `true`, a Branch Guard STOP) writes, once the plan file is known:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage run-plan --result blocked --plan <repo>/<plan-name> --reason "<one line: the blocker>"
+  ```
+
+- **A question the user declined or dismissed** (the capacity question in Step 3, any other stop-and-ask the user does not answer with a go-ahead) writes:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage run-plan --result needs-user --plan <repo>/<plan-name> --reason "<one line: the open question>"
+  ```
+
+A STOP before the plan is located (a missing `Plans bucket` key, no matching plan) writes no record: there is nothing to bind it to, and the absence of a record means a chain stops.
+
+Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example unticked steps or a dirty checkout): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
+
+**A chain runs this session?** Just before printing the block, run `~/code/.claude/scripts/stage-chain.sh policy <repo>/<plan-name>` as its own Bash call. On exit 0 with valid JSON, when the result record was written as `ready`, print this one line **instead of** the block, with no command, no "fresh session" and no `/clear` tip: `Nothing for you to do: the chain starts <the next stage, in plain words> by itself, in a new session, as soon as there is room.` *Why:* a printed command reads as a request, and running it by hand would start the stage twice (2026-12-28). Any other answer: print the block.
+
+**Then the handoff.** When the run ended COMPLETE (not on a blocker — then print the blocker report instead), print this block from values resolved this run (no extra tool calls):
 
 ```
 Next step — plan executed and committed. Copy/paste:
@@ -205,11 +267,11 @@ Repo: <repo-dir> · Branch: <plan-branch> · Worktree: <worktree-or-primary-clon
 Tip: /clear first — the commits and the plan file hold all state, so a fresh context loses nothing and cuts token spend.
 ```
 
-`<repo-dir>` is the working repo's directory, `<plan-branch>` the branch resolved by the Branch Guard (never the Default branch), `<worktree-or-primary-clone>` the resolved `<worktree>` (as `~/code/...`), `<repo>` the `Plans bucket` value, and the plan path reflects the plan's final location (`completed/<topic>/` when next-step-taker moved the topic after `finished: true`). For `repo: stronghold` plans there is no `/git-push` (the stronghold pushes direct to `main` via the sync above) — print `Done: stronghold changes are already synced to main.` instead.
+`<repo-dir>` is the working repo's directory, `<plan-branch>` the branch resolved by the Branch Guard (never the Default branch), `<worktree-or-primary-clone>` the resolved `<worktree>` (as `~/code/...`), `<repo>` the `Plans bucket` value, and the plan path reflects the plan's final location (`completed/<topic>/` when next-step-taker moved the topic after `finished: true`). For `repo: stronghold` plans there is no `/git-push` (the stronghold pushes direct to `main` via the sync above) — print `Done: reviewed, and the stronghold changes are on main.` instead, only when the record was written as `ready`.
 
-### Step 6: Send UI Screenshots (the very last action — only when `<touched-frontend>` is true and the run completed)
+### Step 6: Send UI Screenshots (the very last action — only when `<touched-frontend>` is true or Step 3b captured any, and the run completed)
 
-After the Handoff block is printed, send every desktop and mobile screenshot saved in Step 3.4 with `SendUserFile`, one call per image (desktop then mobile for each state). Nothing else is printed or run after this step. If Step 3.4 could not capture them, the final report already said so; send nothing.
+After the Handoff block is printed, send every desktop and mobile screenshot saved in Step 3.4 or Step 3b with `SendUserFile`, one call per image (desktop then mobile for each state). Nothing else is printed or run after this step. If Step 3.4 could not capture them, the final report already said so; send nothing.
 
 ## Key Differences from next-step-taker
 

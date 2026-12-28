@@ -7,6 +7,7 @@
 #   NOW_INT       current epoch seconds       REMINDER_S  re-alert interval in seconds
 #   TIMEOUT_S     timeout for the curl call   DRIFT_PREFIX  message prefix (default "[drift-check]")
 #   log <text>    a logging function (stderr); the caller owns its format
+# Optional: WEBHOOK_NO_MENTIONS=1 makes post_webhook send allowed_mentions.parse=[] (default: not sent)
 # Optional hook: `drift_keep_record <key>` (rc 0 = keep that record although no alert is pending for it). A caller
 # that defines none keeps nothing, so only cleared keys are forgotten.
 # Callers fill ALERT_MSG through want_alert, then call send_alerts. A failed POST marks nothing as sent.
@@ -36,8 +37,11 @@ post_webhook() { # <message>: the URL travels on curl's stdin config, never argv
   text=$(printf '%s' "${DRIFT_PREFIX:-[drift-check]} $1" | tr -cd 'A-Za-z0-9 .,:;_/=()[]+~\n-')
   text=${text:0:1990}
   text=${text//$'\n'/\\\\n}
+  # WEBHOOK_NO_MENTIONS=1 (opt-in, set by stage-chain-alert.sh) adds allowed_mentions.parse=[] so Discord pings nobody
+  local extra=''
+  if [ "${WEBHOOK_NO_MENTIONS:-}" = 1 ]; then extra=',\"allowed_mentions\":{\"parse\":[]}'; fi
   t0=$SECONDS
-  err=$(printf 'url = "%s"\nheader = "Content-Type: application/json"\ndata = "{\\"content\\":\\"%s\\"}"\n' "$url" "$text" \
+  err=$(printf 'url = "%s"\nheader = "Content-Type: application/json"\ndata = "{\\"content\\":\\"%s\\"%s}"\n' "$url" "$text" "$extra" \
     | timeout "$TIMEOUT_S" curl -sS --fail --proto '=https' --max-time "$TIMEOUT_S" -o /dev/null -K - 2>&1)
   rc=$?
   err=${err//"$url"/***}

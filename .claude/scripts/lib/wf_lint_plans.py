@@ -6,8 +6,10 @@ import json
 import os
 import re
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 
+import plan_deps
 import plan_lifecycle
 import plan_parse
 import wf_frontmatter
@@ -21,20 +23,52 @@ WT_RESOLVE = Path(__file__).resolve().parent.parent / "wt-resolve.sh"
 PLAN_TYPES = frozenset({"plan", "master", "orchestrator"})
 ALL_TYPES = PLAN_TYPES | plan_lifecycle.NON_PLAN_TYPES
 ALLOWED_TYPES_TEXT = "|".join(sorted(ALL_TYPES))
-STATUS_VOCAB = frozenset({"todo", "in-progress", "done", "merged", "moved"})
+STATUS_VOCAB = frozenset({"todo", "in-progress", "done", "merged", "deployed", "live-checked", "moved"})
 # The eleven plan-schema rules are binding (the backfill landed); plans.github-issue-consistent stays a permanent warn.
 PROMOTED_IDS = frozenset({
     "plans.type-required", "plans.finished-in-status", "plans.steps-parseable", "plans.master-step-fields",
     "plans.link-resolves", "plans.completed-has-open-boxes", "plans.checkbox-grammar",
     "plans.progress-tracking-retired", "plans.frontmatter-complete", "plans.github-issue-required",
-    "plans.topic-root-file-type",
+    "plans.topic-root-file-type", "plans.master-step-depends",
 })
 BOX_VARIANT_RE = re.compile(r"^[ \t]*([*+-])([ \t]+)\[([ xX~])\]")
 
 
 def _severity(check_id: str) -> str:
-    """`error` for the eleven promoted plan-schema rules; every other plans.* rule here stays `warn`."""
+    """`error` for the promoted plan-schema rules; every other plans.* rule here stays `warn`."""
     return "error" if check_id in PROMOTED_IDS else "warn"
+
+
+def build_resolver(ctx: base.Context) -> plan_deps.Resolver:
+    """One dependency resolver per lint run, over the same plan index the board uses (UTC date, like the CLI)."""
+    store = plan_lifecycle.Store(ctx.root)
+    store.ctx = ctx
+    no_pr = set(ctx.cfg["fixed_buckets"].values())
+    return plan_deps.Resolver(plan_lifecycle.plan_index(store), no_pr, datetime.now(timezone.utc).date())
+
+
+def _depends_problems(resolver: plan_deps.Resolver, plan: Path) -> list[str]:
+    """`step N: reason` for every broken pending step of this master (the resolver skips settled and `moved` steps)."""
+    mine = plan.resolve()
+    problems: list[str] = []
+    for result in resolver.results:
+        if result.path.resolve() == mine and result.reasons:
+            problems.append(f"step {result.label}: {'; '.join(result.reasons)}")
+    return problems
+
+
+def _blocked_by_steps(plan: Path, doc: plan_parse.PlanDoc, no_pr: bool) -> list[str]:
+    """Labels of the master's unsettled steps (numbered and lettered) with a still-blocking `**Blocked by:**` line."""
+    try:
+        lines = plan.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        lines = []
+    steps = [*doc.steps, *plan_deps.lettered_steps(lines)]
+    return [
+        str(step.n) for step in sorted(steps, key=lambda s: s.start)
+        if plan_deps._blocked_text(step.blocked) is not None
+        and plan_deps.status_rank(step.status, no_pr) < plan_deps.RANKS["merged"]
+    ]
 
 
 def _topics(bucket_dir: Path, state: str) -> list[Path]:
@@ -154,7 +188,7 @@ def _grammar_variants(plan: Path) -> int:
 
 def _check_hygiene(
     ctx: base.Context, bucket: str, state: str, plan: Path, doc: plan_parse.PlanDoc,
-    slug: str | None, master_issues: set[int],
+    slug: str | None, master_issues: set[int], resolver: plan_deps.Resolver,
 ) -> list[base.Finding]:
     """Schema rules for one plan/master/orchestrator doc (severity per `_severity`)."""
     out: list[base.Finding] = []
@@ -190,6 +224,15 @@ def _check_hygiene(
         if kinds:
             detail = ", ".join(f"{count} {kind}" for kind, count in sorted(kinds.items()))
             warn("plans.link-resolves", f"{sum(kinds.values())} sub-plan link(s) do not resolve ({detail})")
+    if state == "open" and plan_parse.reconcile_skip_reason(doc, plan) is None:
+        problems_deps = _depends_problems(resolver, plan)
+        if problems_deps:
+            warn("plans.master-step-depends",
+                 f"{len(problems_deps)} pending step(s) with a missing or broken Depends-on: " + " | ".join(problems_deps))
+        blocked = _blocked_by_steps(plan, doc, bucket in ctx.cfg["fixed_buckets"].values())
+        if blocked:
+            warn("plans.master-step-blocked-by",
+                 f"step(s) {', '.join(blocked)} use `**Blocked by:**`: move it into Depends on as an `event:` item or a reference")
     if state == "completed":
         boxes = [b for step in doc.steps for b in step.boxes] + doc.stray_boxes
         unticked = sum(1 for b in boxes if b.state == "open")
@@ -218,7 +261,9 @@ def _check_hygiene(
     return out
 
 
-def _check_topic_files(ctx: base.Context, bucket: str, state: str, topic: Path, store: plan_lifecycle.Store) -> list[base.Finding]:
+def _check_topic_files(
+    ctx: base.Context, bucket: str, state: str, topic: Path, store: plan_lifecycle.Store, resolver: plan_deps.Resolver,
+) -> list[base.Finding]:
     out: list[base.Finding] = []
     repo = ctx.repo_for_bucket(bucket)
     for entry in sorted(p for p in topic.iterdir() if p.is_file() and not p.name.startswith(".") and p.suffix != ".md"):
@@ -236,11 +281,11 @@ def _check_topic_files(ctx: base.Context, bucket: str, state: str, topic: Path, 
                                     f"unrecognised `type: {doc.type}` (allowed: {ALLOWED_TYPES_TEXT})", repo))
         if doc.type in plan_lifecycle.NON_PLAN_TYPES:
             continue
-        out.extend(_check_hygiene(ctx, bucket, state, plan, doc, slug, master_issues))
+        out.extend(_check_hygiene(ctx, bucket, state, plan, doc, slug, master_issues, resolver))
     return out
 
 
-def _check_bucket(ctx: base.Context, bucket_dir: Path) -> list[base.Finding]:
+def _check_bucket(ctx: base.Context, bucket_dir: Path, resolver: plan_deps.Resolver) -> list[base.Finding]:
     out: list[base.Finding] = []
     bucket = bucket_dir.name
     repo = ctx.repo_for_bucket(bucket)
@@ -267,7 +312,7 @@ def _check_bucket(ctx: base.Context, bucket_dir: Path) -> list[base.Finding]:
             plans = _plan_files(topic)
             for plan in plans:
                 out.extend(_check_plan(ctx, bucket, state, plan))
-            out.extend(_check_topic_files(ctx, bucket, state, topic, store))
+            out.extend(_check_topic_files(ctx, bucket, state, topic, store, resolver))
             if state == "open" and plan_lifecycle.is_review_only(topic):
                 out.append(base.Finding("warn", "plans.open-topic-has-plan", ctx.rel(topic),
                                         "open topic is review-only, no plan (it belongs in completed/): run `make plan-sweep`", repo))
@@ -286,6 +331,7 @@ def run(ctx: base.Context) -> list[base.Finding]:
     if not plans_dir.is_dir():
         return []
     out: list[base.Finding] = []
+    resolver = build_resolver(ctx)
     allowed = set(ctx.declared_buckets()) | set(ctx.cfg["fixed_buckets"].values())
     # an exempt repo (no bot script) still keeps its plans in the central store under its declared bucket
     allowed |= {ctx.bucket_of(repo) for repo in ctx.repos if ctx.is_exempt(repo) and ctx.bucket_of(repo)}
@@ -296,7 +342,7 @@ def run(ctx: base.Context) -> list[base.Finding]:
         if bucket_dir.name not in allowed:
             out.append(base.Finding("warn", "plans.bucket-has-repo", ctx.rel(bucket_dir),
                                     f"plans/{bucket_dir.name}/ is not the `Plans bucket` of any repo", repo))
-        out.extend(_check_bucket(ctx, bucket_dir))
+        out.extend(_check_bucket(ctx, bucket_dir, resolver))
     code, listing = base.git(ctx.root, "ls-files", "plans")
     if code == 0:
         for path in listing.splitlines():

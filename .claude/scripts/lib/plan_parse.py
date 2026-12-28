@@ -20,6 +20,10 @@ from datetime import datetime
 from pathlib import Path
 
 STEP_RE = re.compile(r"^###[ \t]+(?:Step[ \t]+)?([0-9]+)[.:)][ \t]+(.*)$")
+LETTERED_STEP_RE = re.compile(r"^###[ \t]+(?:Step[ \t]+)?([0-9]+[a-z])[.:)][ \t]+(.*)$")
+STEP_HEADING_RE = re.compile(r"^###[ \t]")
+DEPENDS_RE = re.compile(r"^\*\*Depends on:\*\*[ \t]*(.*?)[ \t]*$")
+BLOCKED_RE = re.compile(r"^\*\*Blocked by:\*\*[ \t]*(.*?)[ \t]*$")
 STEP_PREFIX_RE = re.compile(r"^###[ \t]+(Step[ \t]+)?[0-9]+[.:)][ \t]")
 H2_RE = re.compile(r"^##[ \t]")
 BOX_RE = re.compile(r"^[ \t]*- \[([ xX~])\][ \t]*(.*)$")
@@ -38,6 +42,7 @@ MD_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
 SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 MANUAL_TAG_RE = re.compile(r"^\(manual,[ \t]*post-merge\)")
 POST_TAG_RE = re.compile(r"^\(post-merge\)")
+CI_TAG_RE = re.compile(r"^\(post-merge\)[ \t]*\[ci:[ \t]*([^\]]+?)[ \t]*\]")  # the CI step that proves the item
 STATES = ("open", "completed")
 
 
@@ -62,6 +67,8 @@ class Step:
     summary: list[str] = field(default_factory=list)  # plain-English bullets under `**Summary:**`
     started: str | None = None  # raw `**Started:**` value (first match), None when absent
     done_at: str | None = None  # raw `**Done:**` value (first match), None when absent
+    depends: str | None = None  # raw `**Depends on:**` value (first match), None when absent
+    blocked: str | None = None  # raw `**Blocked by:**` value (first match), None when absent
 
 
 @dataclass
@@ -106,6 +113,13 @@ def _classify(marker: str, text: str) -> str:
     if POST_TAG_RE.match(text):
         return "post-merge"
     return "open"
+
+
+def ci_steps(doc: PlanDoc) -> list[str]:
+    """The CI step names of the unticked `(post-merge) [ci: <step name>]` boxes: checks only the PR's own CI can prove."""
+    found = [CI_TAG_RE.match(b.text) for b in [*doc.stray_boxes, *(b for step in doc.steps for b in step.boxes)]
+             if b.state == "post-merge"]
+    return list(dict.fromkeys(match.group(1) for match in found if match))
 
 
 def _issue(raw: str | None) -> int | str | None:
@@ -159,6 +173,7 @@ def parse_text(text: str, path: str | Path) -> PlanDoc:
     fence: str | None = None
     summarizing = False
     heading_seen = False
+    deps_open = True
     master_plan_link: str | None = None
 
     def close(end_line: int) -> None:
@@ -202,6 +217,7 @@ def parse_text(text: str, path: str | Path) -> PlanDoc:
                 close(number - 1)
                 current = Step(int(step_match.group(1)), step_match.group(2).strip(), number, number)
                 summarizing = False
+                deps_open = True
                 continue
         if section == "status" and finished is None:
             found = FINISHED_RE.match(line.strip())
@@ -232,7 +248,9 @@ def parse_text(text: str, path: str | Path) -> PlanDoc:
                 stray.append(item)
             continue
         if current is not None:
-            _master_field(current, line)
+            if LETTERED_STEP_RE.match(line):
+                deps_open = False  # a lettered heading ends depends/blocked capture for this numbered step only
+            _master_field(current, line, deps_open)
     close(len(lines))
 
     return PlanDoc(
@@ -284,7 +302,18 @@ def reconcile_skip_reason(doc: PlanDoc, path: str | Path) -> str | None:
     return None
 
 
-def _master_field(step: Step, line: str) -> None:
+def _master_field(step: Step, line: str, capture_deps: bool = True) -> None:
+    if capture_deps:
+        found = DEPENDS_RE.match(line)
+        if found:
+            if step.depends is None:
+                step.depends = found.group(1)
+            return
+        found = BLOCKED_RE.match(line)
+        if found:
+            if step.blocked is None:
+                step.blocked = found.group(1)
+            return
     found = SUBPLAN_RE.match(line)
     if found and step.sub_plan_link is None:
         value = found.group(1)

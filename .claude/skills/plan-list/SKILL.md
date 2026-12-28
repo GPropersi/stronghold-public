@@ -49,6 +49,8 @@ keeping the command both **token-cheap** and **accurate**:
    Pick the scoped form when the user names a repo ("what's open for app-main?" →
    `plan-list.sh --open app-main`). Use the bare form for a cross-repo overview.
 
+   For "what can I run now / what is waiting" across repos, use `make plan-board [REPO=<name>]` instead (ready, in-flight and waiting master steps with what each waits on).
+
 2. Relay the script's output to the user **verbatim** — it is already grouped, formatted, and
    summarized (including the trailing `## Not Done` and any `## Mismatches` section). Do **not** re-read
    individual plan files or re-derive status; the script is the source of truth.

@@ -269,7 +269,8 @@ keys. Keep `split_into:` **below** those keys so it never pushes `github_issue:`
 or a master phase has `**Sub-plan:**` pointing at it — `grep -l '<plan-name>' <repo>/open/*/*-master.md`),
 edit that phase's `**Status:**` line in the master to the repo's existing merged form, e.g.
 `**Status:** merged — PRs #902, #905, #907, #908 (split from <branch>), plus hardening PR #912 (YYYY-MM-DD, <sha>)`
-(list every part PR, HP included; date and sha from the last part's `pr-state.sh` merge line). Only
+(list every part PR, HP included; date and sha from the last part's `pr-state.sh` merge line). If the line already
+reads `deployed` or `live-checked`, keep that word (never downgrade it to `merged`) and add the PRs to its text. Only
 that phase's status line — do not tick or rewrite its to-dos or other phases. If a prerequisite phase's
 status is visibly stale (`awaiting merge` though its sub-plan is in `completed/`), fix it only when its PR
 numbers are verifiable (`plan-pr-link.sh`, the sub-plan frontmatter or `gh pr view`); otherwise report it

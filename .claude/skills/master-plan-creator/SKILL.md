@@ -104,6 +104,8 @@ github_issue: none
 
 **Branch:** `<branch-name>`
 
+**Depends on:** none
+
 **Status:** todo
 
 **To-do:**
@@ -113,6 +115,23 @@ github_issue: none
 ---
 
 ### 2. <Phase title>
+<One sentence describing what this phase accomplishes.>
+
+**Sub-plan:** none
+
+**Branch:** `<branch-name>`
+
+**Depends on:** Step 1
+
+**Status:** todo
+
+**To-do:**
+- [ ] <Coarse bullet>
+- [ ] <Coarse bullet>
+
+---
+
+### 3. <Phase title>
 ...
 
 ## Status
@@ -120,7 +139,8 @@ finished: false
 ```
 
 **Rules:**
-- Every step MUST have a `**Branch:**` line with a backtick-quoted branch name, a `**Sub-plan:** none` placeholder (`/plan-creator` replaces it with the link) and a `**Status:** todo` line (vocabulary: `todo|in-progress|done|merged|moved`, lowercase).
+- Every step MUST have a `**Branch:**` line with a backtick-quoted branch name, a `**Sub-plan:** none` placeholder (`/plan-creator` replaces it with the link) and a `**Status:** todo` line (vocabulary: `todo|in-progress|done|merged|deployed|live-checked|moved`, lowercase; `deployed` and `live-checked` are written later by `make plan-step-status`, never by hand at creation).
+- Every step MUST have exactly one `**Depends on:**` line between `**Branch:**` and `**Status:**`. The template shows `none` (step 1) and `Step 1` (step 2); replace each per step with what it really waits for, in the grammar documented in the module docstring of `plan_deps` (in the stronghold's `.claude/scripts/lib/`): `none`, or items separated by `,`, `;` or ` and `: `Step 3`, `Steps 1, 2 and 6b`, `Steps 2-5`, `<bucket>/<stem> step N` (another master's step), `<bucket>/<stem>` (a whole plan finished), `after YYYY-MM-DD`, and `event: <text>` (last item only). Add a level word after a step item when it must be more than merged: `merged`, `deployed` or `live-checked` (e.g. `Step 2 deployed and Step 3`). Parenthesised text is commentary and ignored. Never put dates, counts or other numbers outside that grammar on the line.
 - To-dos are intentionally coarse — they name the work, not every file. Sub-plans elaborate.
 - Do NOT include TDD Enforcement, Package Pinning, Dead Import Elimination, Function Signature Change, or Frontend/Backend Colocation sections. Those belong in sub-plans (`/plan-creator` enforces them).
 - Do NOT include any test-verification step (per-phase OR a final umbrella one). Each sub-plan already runs the working repo's full suites (its **Commands** table — integration / UI / JS-unit tests) as its last step, so the master needs no separate verification phase.
@@ -131,7 +151,7 @@ finished: false
 Before reporting success, verify:
 1. Every step has a `**Branch:**` line matching the pattern `\*\*Branch:\*\* \`[^\`]+\``. Use Grep on the master plan file.
 2. The `## Status` block is present with `finished: false`.
-3. Every step has the three block fields `**Sub-plan:**`, `**Branch:**` and `**Status:**`.
+3. Every step has the four block fields `**Sub-plan:**`, `**Branch:**`, `**Depends on:**` and `**Status:**`, and each `**Depends on:**` line is parseable in the grammar above. Check each line against the grammar by eye, then run `make workflow-lint REPO=<repo>`, whose `plans.master-step-depends` rule fails on a missing, unparseable or unresolvable Depends-on line.
 
 If any check fails, fix the plan file. Do not proceed to Step 7 until all pass.
 
@@ -240,7 +260,25 @@ When all other work for this invocation is complete, commit + push the stronghol
 - The script operates on the stronghold (`~/code`) regardless of your current working directory, stages only `plans/ changelog/ .claude/ CLAUDE.md` etc. (never a blanket add), and **skips cleanly if nothing changed** — so it is always safe to call even if this run wrote nothing to the stronghold.
 - Do NOT open a PR or feature branch for this — the stronghold pushes direct to `main`. (This syncs only the stronghold; any sub-repo code changes keep their own normal git-commit/git-push/PR flow.)
 
-## Next-Command Handoff (final output — always the last thing printed, after the sync)
+## Result Record (after the sync, just before the handoff)
+
+The record is written after the sync so it also proves the sync finished. It does nothing without a master run, and no chain can launch this stage. Run it as its own Bash call, with `<repo>` the `Plans bucket` value and `<plan-name>` the master plan basename without extension:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage master-plan-creator --result ready --plan <repo>/<plan-name>
+```
+
+`ready` needs the master's `github_issue:` frontmatter to be the umbrella issue number and `finished: false`; otherwise the writer downgrades it. Write `blocked` instead when the run stops without finishing (an unrecoverable failure in Step 5 to Step 7 that you report instead of finishing, or a sync that failed) **after the master file was written**:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage master-plan-creator --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+```
+
+No record on a STOP before Step 5 wrote the master file: there is no plan to bind a record to, and the absence of a record means a chain stops. There is no `needs-user` result for this stage.
+
+Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues. The handoff below is printed either way.
+
+## Next-Command Handoff (final output — always the last thing printed, after the sync and the result record)
 
 Print this block from values resolved this run (no extra tool calls):
 

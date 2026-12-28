@@ -333,7 +333,9 @@ the deny matches only the relative spelling, so the broad `Bash(~/code/.claude/s
 allow lets it through — a gap in the guardrail, not permission to use it. Report the gap; never close
 it by editing permissions yourself.
 
-Stop at a green PR, report it, and hand back. The skill resumes from `split-manifest.md` when
+Stop at a green PR, judge its UI change and capture screenshots when needed, write the `waiting-merge`
+record (Skill Step 5h-ui), report it, and hand back. A stage chain then watches the PR and, once it is
+merged, starts the resume form of this skill for the next part; two parts are never open at once. The skill resumes from `split-manifest.md` when
 re-invoked — which is why §6's writes happen before the hand-back and not after.
 
 When re-invoked, **confirm the merge before cutting part *k+1***, from `<part-wt>` or the primary

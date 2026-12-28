@@ -140,9 +140,11 @@ Run `~/code/.claude/scripts/plan-pr-sync.sh` once (not per repo) as its own stan
 
 ### 5e. Next master-plan step
 
-For each repo cleaned in 5b, run `~/code/.claude/scripts/plan-lifecycle.sh next <repo-dir>` as its own standalone Bash call (read-only; `make plan-next REPO=<repo-dir>` is the same). It names every open master step whose `Depends on:` steps are all merged, with the command to run (`/plan-creator`, `/run-plan` or `/git-push`). Only the `NEXT` lines for the master the merged PR belonged to are needed; skip the others unless the user asked. Non-fatal: note a failure and continue.
+For each repo cleaned in 5b, run `make plan-board REPO=<repo-dir>` as its own standalone Bash call (read-only; it reads every bucket for dependencies but lists only that repo's entries). Its first line is the `READY | IN FLIGHT | WAITING | BROKEN` summary. For the master the merged PR belonged to, act on its READY entries (each carries the command to run: `/plan-creator`, `/run-plan` or `/git-push`) and report its WAITING ON YOU entries (events to confirm, `record` entries, unticked manual post-merge boxes) and any BROKEN lines; skip other masters unless the user asked. Non-fatal: note a failure and continue.
 
-Then, for each plan whose PR merged in this run, list its operator checklist with `grep -n -E '^[[:space:]]*- \[ \] \((manual|post-merge)' <plan-file>` (bare `grep`, its own call). Every line it prints goes into the Step 6 report as `Manual follow-up: step N: <item>`, ahead of the `NEXT` commands, so a merge never ends with unread rollout work (secrets, host installs, live checks).
+When the deploy or live check the merged work needed is seen succeeding (a green deploy run, a verified live check), record it with `make plan-step-status PLAN=<bucket>/<master> STEP=<N> TO=deployed` (or `TO=live-checked`); a WAITING ON YOU `record` entry prints this exact command. Never record either before the evidence is seen. Re-run `make plan-board REPO=<repo-dir>` afterwards to show what it unblocked.
+
+Then, for each plan whose PR merged in this run, list its operator checklist with `grep -n -E '^[[:space:]]*- \[ \] \((manual|post-merge)' <plan-file>` (bare `grep`, its own call). Every line it prints goes into the Step 6 report as `Manual follow-up: step N: <item>`, ahead of the READY commands, so a merge never ends with unread rollout work (secrets, host installs, live checks).
 
 ### 6. Report
 

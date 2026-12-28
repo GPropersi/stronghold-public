@@ -1,0 +1,20 @@
+[Unit]
+Description=m2u-lanwatch: LAN watcher for giovanni-mbookair (path B), plan mbookair-ubuntu-conversion
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+ExecStartPre=/usr/local/sbin/m2u-lanwatch.sh --check --env-file /etc/m2u-lanwatch.env
+ExecStart=/usr/local/sbin/m2u-lanwatch.sh --env-file /etc/m2u-lanwatch.env
+Restart=always
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+SyslogIdentifier=m2u-lanwatch
+
+[Install]
+WantedBy=multi-user.target

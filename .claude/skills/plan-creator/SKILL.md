@@ -42,9 +42,27 @@ Before Branch Guard, check whether this is a sub-plan of an existing master plan
 
 When sub-plan mode is active, Branch Guard and Step 1 use the overrides below; otherwise follow the normal flow.
 
+## Chained master step: policy
+
+Only in sub-plan mode, and only when the prompt is the chain form `/plan-creator step <N> of <master> (repo <dir>) <plan file name>` (a chain launch always names the plan file after the `(repo ...)`; a user's own prompt does not). Anything else skips this section and asks exactly as today. Right after Step 0, as its own Bash call, ask the chain:
+
+```
+~/code/.claude/scripts/stage-chain.sh policy <bucket>/<plan-name>
+```
+
+`<plan-name>` is the plan file name from the prompt without extension; `<bucket>` is the `Plans bucket` seam value of the repo directory named by `(repo <dir>)` in the prompt (`stronghold` maps to bucket `stronghold`). The chain saves this session's id only after the launch returns, so an early denial is retried: up to 5 times about 15 s apart (about 60 s in all), then fall back to asking as today.
+
+**Exit 0 with `stage` exactly `plan-creator`:** use the `parent` (`master_repo`, `master`, `step`) and the plan file name the policy printed, never the prompt's. If the prompt names a different master, step or plan name, refuse the exception and ask as today. Then:
+
+- **`create_step_worktree` is exactly `true`:** the user confirmed it by starting the master run, and only for this step's own `**Branch:**` (the one in the master step the policy named, never another). When `wt-resolve.sh <repo-dir> --branch <target-branch>` reports `kind=none`, run `make wt-new REPO=<repo-dir> BRANCH=<target-branch>` without the Branch Guard question, then read it back with `wt-resolve.sh ... --assert`. Low memory (a refusal that names capacity): run `~/code/.claude/scripts/wait-capacity.sh <repo-dir>` in the background and retry; never ask. `has no worktree support`: record the branch as today. Any other failure: STOP, surface stderr, and write no record.
+- **`create_step_issue` is exactly `true`:** Step 4a asks nothing (see there).
+- An open design decision is still asked with `AskUserQuestion`, never assumed.
+
+**Any other exit, a missing key or an error after the retries:** everything stays as today, including every question.
+
 ## Branch Guard
 
-> **Never create a branch or worktree without explicit user confirmation — including from the repo's Default branch.** Under the worktree discipline (`~/code/.claude/worktree-discipline.md` → Worktree Discipline) each branch gets its own worktree, so creating one touches no one else's checkout (a concurrent `/run-plan` keeps working in its own worktree) — but it still goes through an `AskUserQuestion` the user approves first. This skill never runs `git checkout` or `git switch`, and never switches the primary clone off the Default branch; `make wt-new` (from `~/code`, its own Bash call, never compounded) is the only code path that creates a branch or worktree.
+> **Never create a branch or worktree without explicit user confirmation — including from the repo's Default branch.** Under the worktree discipline (`~/code/.claude/worktree-discipline.md` → Worktree Discipline) each branch gets its own worktree, so creating one touches no one else's checkout (a concurrent `/run-plan` keeps working in its own worktree) — but it still goes through an `AskUserQuestion` the user approves first. This skill never runs `git checkout` or `git switch`, and never switches the primary clone off the Default branch; `make wt-new` (from `~/code`, its own Bash call, never compounded) is the only code path that creates a branch or worktree. **One named exception:** a chained master step (see "Chained master step: policy" above) may create its own step's worktree without asking.
 
 **Default behavior** (not sub-plan mode) — evaluate `<current-branch>` (the PRIMARY clone's branch, resolved in the preamble above via `git -C ~/code/<repo-dir> branch --show-current`), never the stronghold cwd:
 0. **`<repo>` is `stronghold`:** skip the fetch, `wt-new` and `wt-resolve.sh` below (use bare `git` for any stronghold git call, never `-C`). No worktree: omit `worktree:`, leave `<plan-branch>` unset (the stronghold works directly on `main`), and proceed.
@@ -187,7 +205,7 @@ finished: false
 - Think like a staff engineer: anticipate edge cases, dependencies, and ordering constraints.
 - Each phase must have at least one actionable to-do checkbox.
 - **Contracts exact, mechanics to the executor (trial since 2026-10-17).** Spell out exactly what is expensive to get wrong late: endpoints, methods and status codes; request/response and data shapes; DB schema and migrations; signatures that cross module boundaries and their callers in other files; authorization/security rules; UX states (empty, error, mobile); step ordering. Leave out what the executor discovers and its tests or lint catch at once: imports, internal helper names, exact edit locations, which existing test files need key updates, standard verify commands. *Why:* plan reviews kept finding majors in pass 3, mostly mechanical (a missing import, exact-equality tests, a misdescribed helper API), each of which fails on the executor's first test run. Contract bugs (a 404, a universal 400) are the ones that cost a late redesign. Re-measure after 2-3 plans (findings by class per pass, executor fix loops, push-review finds); if push review starts catching contract bugs, move the line.
-- **Checkbox marker grammar.** Boxes are `- [ ]`, `- [x]` or `- [~]` (deferred). Write `- [ ] (post-merge) text` only for an item that completes by itself when its PR merges and needs nothing else done. Anything needing an action after merge (deploy, restart, verify in production) is `- [ ] (manual, post-merge) text`, which reconcile never ticks. Do not add a `## Progress Tracking` section; the body boxes are the progress record.
+- **Checkbox marker grammar.** Boxes are `- [ ]`, `- [x]` or `- [~]` (deferred). Write `- [ ] (post-merge) text` only for an item that completes by itself when its PR merges and needs nothing else done. Anything needing an action after merge (deploy, restart, verify in production) is `- [ ] (manual, post-merge) text`, which reconcile never ticks. A check that only the PR's own CI can make (a new CI step really runs) is `- [ ] (post-merge) [ci: <exact CI step name>] text`: the plan can finish and be pushed without it, and a stage chain looks for that step on the green PR and reports it in the ready notice. Never put such a check in a `Must be true:` list or a plain box: the push would wait for the plan and the plan for the push. Do not add a `## Progress Tracking` section; the body boxes are the progress record.
 - **Issue ownership.** A sub-plan of a master gets its own distinct issue, never the master's number (the master's number is the umbrella).
 - **Every step gets a `**Summary:**` list (the plans dashboard shows it).** 2-4 bullets in plain English: what the step does and why, one short line each, no code, file paths, identifiers or SQL. A reader with no repo context should follow it. Bullets are plain `- ` lines, never checkboxes, and sit before `**To-do:**`.
 - **Every step gets a `Must be true:` list.** It names the behaviors the step's tests must prove, failure modes and edge cases included. It is the safety net for detail the plan no longer spells out: the executor must satisfy every item, and the step review panel checks each one is proven by a test.
@@ -439,6 +457,8 @@ GH_TOKEN=$(<Token generator>) gh issue list \
   --repo <Repo slug>
 ```
 
+**Chained step with `create_step_issue` true (policy above):** ask nothing. Reuse a returned open issue only when it is already a sub-issue of the master's issue (`github_issue` of the master) and its title equals this plan's issue title, so a resumed run makes no duplicate; otherwise skip the reuse and create a new one in 4b/4c, and name the other similar issues in the final text. Everything else in 4d onward is unchanged.
+
 If 1+ matches return, present up to the top 3 via `AskUserQuestion` with options labeled `#<N>: <title>` plus a "Create new" option.
 
 - **User picks existing #N:** capture `<issue-number>` and `<issue-url>=https://github.com/<Repo slug>/issues/<N>`. Skip 4b and 4c. Proceed to 4d.
@@ -580,7 +600,56 @@ When all other work for this invocation is complete, commit + push the stronghol
 - The script operates on the stronghold (`~/code`) regardless of your current working directory, stages only `plans/ changelog/ .claude/ CLAUDE.md` etc. (never a blanket add), and **skips cleanly if nothing changed** — so it is always safe to call even if this run wrote nothing to the stronghold.
 - Do NOT open a PR or feature branch for this — the stronghold pushes direct to `main`. (This syncs only the stronghold; any sub-repo code changes keep their own normal git-commit/git-push/PR flow.)
 
-## Next-Command Handoff (final output — always the last thing printed, after the sync)
+## Result Record (after the sync, just before the handoff)
+
+The record is written after the sync so it also proves the sync finished. Manual runs write it too; it does nothing without a chain. Run it as its own Bash call, with `<repo>` the `Plans bucket` value and `<plan-name>` the plan basename without extension (the plan file written this run; a sub-plan uses the sub-plan file's name, never its master's):
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-creator --result ready --plan <repo>/<plan-name>
+```
+
+Write `blocked` instead when the run stops without finishing (an unrecoverable failure in Step 3 or Step 4 that you report instead of finishing, or a sync that failed) **after the plan file was written**:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-creator --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+```
+
+No record on the STOPs before Step 3 wrote the plan file (Step 0 without a `**Branch:**` field, a missing `Plans bucket` key, a `wt-new` failure other than "no worktree support"): there is no plan to bind a record to, and the absence of a record means a chain stops. The Branch Guard question is a choice, not a decline path. A STOP in the chained policy section (a `wt-new` failure) is one of these: write no record, no pre-plan `blocked` record; the chain then ends as `needs-user` with reason "no record" after its grace period.
+
+Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues. The handoff below is printed either way (after the Chain Start, which a `ready` record alone can trigger).
+
+## Chain Start (after a written `ready` record, before the handoff)
+
+Only when the record above was written as `ready` (exit 0). After `blocked`, exit 7, any failed write or a STOP, skip this section. Check whether a chain could start, as its own Bash call:
+
+```
+~/code/.claude/scripts/stage-chain.sh start <repo>/<plan-name> --check
+```
+
+**Exit 13 (practice mode, every other check passed):** ask nothing. Run `~/code/.claude/scripts/stage-chain.sh start <repo>/<plan-name> --practice` as its own Bash call: it only logs what a chain would do, launches nothing, and refuses if the mode has gone live. Exit 0: say in one line that this plan is being followed as a practice run and nothing starts by itself. Nonzero: relay the one-line reason. Print the handoff below as today either way.
+
+**Any other nonzero exit means: start nothing and print the handoff below exactly as today** (chaining is off, alerts are unproven, a chain exists, the plan already started, or this is a chain session).
+
+**Exit 0 means a chain can run: start it without asking.** The user typing `/plan-creator` is the request to chain the plan (standing decision, 2026-12-28); never ask "chain the rest?". Two exceptions start nothing and print the handoff below as today:
+
+- the user asked for the plan only, in any words ("just the plan", "don't run it yet");
+- the user did not ask for this plan: another skill, a subagent or a scheduled job invoked this skill on its own.
+
+Otherwise run `~/code/.claude/scripts/stage-chain.sh start <repo>/<plan-name> --from plan-reviewer` as its own Bash call:
+
+- **Exit 0 and the output does not say "shadow chain"** (run `show` ONLY after a successful `start`, never before or instead): run `~/code/.claude/scripts/stage-chain.sh show <repo>/<plan-name>` and print the start message below (if `show` itself fails, say the chain started but its status could not be read, and print the handoff below as today; otherwise the message replaces the next-command block; do not run `/plan-reviewer` yourself, the chain launches it).
+- **Exit 0 but the output says "mode is observe: this is a shadow chain"** (observe mode was switched on after the check): tell the user in plain words that this is a practice run that launches nothing, and print the handoff below as today so they run `/plan-reviewer` by hand.
+- **Any nonzero exit:** relay the one-line reason and print the handoff below as today.
+
+**The start message.** The user does not read plan files, so it must stand alone in plain language, with no step numbers, file names or script names:
+
+1. the plan's goal in one or two sentences: what they will have afterwards;
+2. every assumption you made without asking that changes what they get (one short sentence each), or "none";
+3. that the review starts by itself within about a minute, and how to stop it: `make chain-cancel PLAN=<repo>/<plan-name>`.
+
+An open decision that changes what the user gets is asked while planning (Step 3), never left for this message.
+
+## Next-Command Handoff (final output — always the last thing printed, after the sync, the result record and the chain start; replaced by the chain status only when a chain started)
 
 Print this block from values resolved this run (no extra tool calls):
 

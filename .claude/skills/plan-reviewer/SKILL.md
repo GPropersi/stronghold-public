@@ -58,6 +58,7 @@ Track the current pass number (1 through `<pass-cap>`). When writing to the revi
 
 ### Step 1: Locate the Plan (once, before the loop)
 
+- **Note the start time first:** run `date +%s` as its own Bash call and keep the number as `<started>` (the result record's `--since`; the review file must be modified after it).
 - Read the **working repo's `## Claude Config`** and resolve `<repo>` = the value of the working repo's `Plans bucket` seam key (a missing key means STOP and report it; plans about `~/code` itself use the literal bucket `stronghold`). `<repo-dir>` = the working repo's directory name (the basename of its primary clone under `~/code`): it is what is passed to `wt-resolve.sh` and `plan-folder.sh` and used in `~/code/<repo-dir>` paths. Plans live in the **central store** at `~/code/plans/<repo>/`, never inside the sub-repo.
 - **Argument forms:** `<plan-name>` or `<repo>/<plan-name>`. A `<repo>/` prefix (a `Plans bucket` value, e.g. `app-main/soft-delete-trash-api`) fixes the working repo regardless of session context: it is the `~/code/<dir>` whose `Plans bucket` equals the prefix (identical to the directory name in every current repo), or `~/code` for `stronghold`; match only the part after the slash as **$0** below.
 - Search `~/code/plans/<repo>/open/**/` recursively for a file matching **$0** (fuzzy match on filename). If not found there, search `~/code/plans/<repo>/completed/**/`.
@@ -375,7 +376,18 @@ If the subagent returns "Coherent", proceed to Steps 10-11 / finish. If it retur
 
 This check runs regardless of early exit vs. hard cap. It is cheap (one subagent, ~1 min) and catches the class of bugs where the writer ran before DDs were resolved.
 
+**Count the open items before the cleanup.** Read `<plan-dir>/tmp/fix-manifest.md` (small) and take the `unresolved` array of the LAST entry in `passes`: `<open-count>` is its length and `<open-titles>` its titles. Also keep `<passes-run>` (the number of passes that ran) and whether the loop ended by the **early exit** (a clean pass) or the **hard cap**.
+
 **Cleanup:** Once this step fully completes (including any Auto-fix corrector round), delete all files in `<plan-dir>/tmp/`, including `fix-manifest.md` — its data now lives in the review document and is no longer needed.
+
+### Step 9b: Accept or stop (after Step 9 and its cleanup, before the sync)
+
+**Skip this step** when the loop ended by the early exit (a clean pass) **and** `<open-count>` is 0: that run writes `ready` with `--outcome clean` (see "Result Record"). Otherwise (the hard cap was reached, or items are unresolved) ask with `AskUserQuestion` (`header: "Review limit or open items"`), stating the pass count, the tier and `<open-titles>` (with `<open-count>` 0 at the hard cap, say that nothing is open and skip the subagent below when **Accept** is chosen):
+
+- **Stop and look at the open items (Recommended)** — the run ends with a `needs-user` record. Nothing is changed in the plan.
+- **Accept and continue** — launch one subagent (`model: sonnet`) to move every item in `<open-titles>` into the plan as an unticked `- [ ]` to-do under the step it belongs to (or under the last implementation step when none fits), each marked `(from plan review)`, and return a one-line summary. The run ends with a `ready` record that says the plan was accepted at its limit.
+
+Only an explicit **Accept and continue** produces `ready`. A dismissed question, an unclear answer or **Stop** produces `needs-user`. While the question is unanswered no record is written.
 
 ### Steps 10-11: Root-Cause Analysis & Skill Self-Improvement (conditional)
 
@@ -408,14 +420,48 @@ If prior reviews exist and the current pass found findings that prior passes mis
 
 ## Sync to Stronghold (final step — always run)
 
-When all other work for this invocation is complete (all passes done, Step 9 coherence check finished, `<plan-dir>/tmp/` cleaned up), commit + push the stronghold plans-store / changelog changes to `main` via the central sync script (see `~/code/CLAUDE.md` → "Stronghold Auto-Sync (`.claude/scripts/stronghold-sync.sh`)"):
+When all other work for this invocation is complete (all passes done, Step 9 coherence check finished, `<plan-dir>/tmp/` cleaned up, Step 9b answered when it applied), commit + push the stronghold plans-store / changelog changes to `main` via the central sync script (see `~/code/CLAUDE.md` → "Stronghold Auto-Sync (`.claude/scripts/stronghold-sync.sh`)"):
 
 - Run `.claude/scripts/stronghold-sync.sh "<MESSAGE>"` — it is declared in `sandbox.excludedCommands`, so it runs unsandboxed for the SSH push automatically. Do **not** pass `dangerouslyDisableSandbox` (the DDS flag forces an un-suppressible permission prompt; the exclusion achieves the same unsandboxed run silently).
 - `<MESSAGE>` = `plans(<repo>): plan-reviewer <plan-name>` — fill in the resolved `<repo>` (the `Plans bucket` value) and the `<plan-name>` of the plan reviewed this run.
 - The script operates on the stronghold (`~/code`) regardless of your current working directory, stages only `plans/ changelog/ .claude/ CLAUDE.md` etc. (never a blanket add), and **skips cleanly if nothing changed** — so it is always safe to call even if this run wrote nothing to the stronghold.
 - Do NOT open a PR or feature branch for this — the stronghold pushes direct to `main`. (This syncs only the stronghold; any sub-repo code changes keep their own normal git-commit/git-push/PR flow.)
 
-## Handoff (final output — always the last thing printed, after the sync)
+## Result Record (after the sync, just before the handoff)
+
+The record is written after the sync so it also proves the sync finished. Manual runs write it too; it does nothing without a chain. Run exactly one of these as its own Bash call, with `<repo>` the `Plans bucket` value, `<plan-name>` the plan basename, `<passes-run>` and `<started>` from Steps 9 and 1:
+
+Clean early exit with `<open-count>` 0 (Step 9b was skipped):
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result ready --plan <repo>/<plan-name> --outcome clean --passes <passes-run> --since <started> --open-items 0
+```
+
+Step 9b answered **Accept and continue** (after the subagent moved the items into the plan):
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result ready --plan <repo>/<plan-name> --outcome capped --user-accepted --passes <passes-run> --since <started> --open-items 0
+```
+
+Step 9b answered **Stop and look at the open items**, or the question was dismissed:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result needs-user --plan <repo>/<plan-name> --reason "<one line: review limit reached with N open items, user stopped>" --open-items <open-count>
+```
+
+The run stops without finishing (a STOP such as a `--assert` mismatch, or a sync that failed) **after the plan was located in Step 1**:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+```
+
+A design-decision question (Step 5) or coherence question (Step 9) the user declines or dismisses ends the run with the `needs-user` command above (reason names the question, `--open-items <open-count>` or 0 when not yet counted); "Accept as-is" at Step 9 is an answer, not a decline. A STOP before the plan is located (a missing `Plans bucket` key, no matching plan) writes no record: there is no plan to bind it to, and the absence of a record means a chain stops.
+
+Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues. The handoff below is printed either way.
+
+## Handoff (final output — always the last thing printed, after the sync and the result record)
+
+**A chain runs this session?** Just before printing the block, run `~/code/.claude/scripts/stage-chain.sh policy <repo>/<plan-name>` as its own Bash call. On exit 0 with valid JSON, when the result record was written as `ready`, print this one line **instead of** the block, with no command, no "fresh session" and no `/clear` tip: `Nothing for you to do: the chain starts <the next stage, in plain words> by itself, in a new session, as soon as there is room.` *Why:* a printed command reads as a request, and running it by hand would start the stage twice (2026-12-28). Any other answer: print the block as below.
 
 Print this block, filled from values already resolved this run (no extra tool calls):
 

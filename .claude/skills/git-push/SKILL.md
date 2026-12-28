@@ -29,7 +29,7 @@ fall back to the ambient value and note the assumption rather than erroring.
 
 **Precondition: you MUST be inside the working checkout of the SUB-REPO (`<worktree>`), not the stronghold.** Every command in this skill (`git diff`, `git branch --show-current`, `push-gate.sh`, the bot push) runs against the current working directory. The cwd (`$CLAUDE_PROJECT_DIR`) defaults to `~/code` (the stronghold, remote `OWNER/stronghold`), which sits on `main` *by design*; running git-push from there would review and push the stronghold's workflow files instead of your sub-repo code.
 
-**Argument forms:** none, `<branch>`, or `<repo-dir>:<branch>` (e.g. `app-main:feat/soft-delete-trash-api`, the form `/run-plan` prints). A `<repo-dir>:` prefix names the working repo (the directory under `~/code`) regardless of session context; a `:` never appears in a git branch name, so the split is unambiguous.
+**Argument forms:** none, `<branch>`, or `<repo-dir>:<branch>` (e.g. `app-main:feat/soft-delete-trash-api`, the form `/run-plan` prints). A `<repo-dir>:` prefix names the working repo (the directory under `~/code`) regardless of session context; a `:` never appears in a git branch name, so the split is unambiguous. Any form may be followed by `--no-record` (only `/pr-review-fixer` passes it): Step 10b then writes no record and the final report carries the UI judgment instead. `/pr-review-fixer --ci` also passes `--plan <repo>/<plan-name>`: Step 1b (part branch of a split) and Steps 7d, 9 and 10b use it. Without `--plan` Step 1b is skipped and nothing here changes.
 
 Resolve `<worktree>` **once** with `~/code/.claude/scripts/wt-resolve.sh <repo-dir> --branch <branch> [--assert]` (`<branch>` = the branch you were asked to push, else, with no argument, the branch of the sub-repo checkout you are already in via `git branch --show-current`; an empty result means detached HEAD, so STOP and report; the script's header documents the rules and it prints JSON with `kind`, `worktree_abs` and `problems`). Consequences: `kind=none` means the branch is checked out nowhere, so there is nothing to push from a worktree: STOP and report (a new worktree is `make wt-new REPO=<repo-dir> BRANCH=<branch>` from `~/code`, orchestrator only; `has no worktree support` means use the primary clone `~/code/<repo-dir>`); `kind=primary` means `<worktree>` is the primary clone; an `--assert` mismatch (the checkout is not on the branch you were asked to push) means STOP and report. Never check out, switch or invent a branch. Use bare `git ...` instead of `git -C ~/code/<repo-dir> ...` when that path is already the cwd, because a redundant `-C` is blocked by a hook.
 
@@ -44,6 +44,8 @@ Then check the current branch (now the sub-repo checkout's). This skill never ru
 2. If already on a feature branch: proceed normally
 
 ## Workflow
+
+Every run ends by writing a result record at Step 10b, after the sync: each STOP below, the `**BLOCKED**` verdict and a user abort go to Step 10b to find out whether they get a record (the sync of Step 10 first where the step says so), and so do the "Split in a new session" choice of Step 7e, the UI stop of Step 7d-ii and a pushed PR. A chain's authority is read at Step 7d ("Chain check") and read again before a chain-launched split (7e) and before a chain-launched push (8); with no chain every step below asks and does exactly what it always did. A gate exit 75 (queued), an INTERRUPTED result or a low-memory reap relaunch is not an end: rerun, write nothing. A `**BLOCKED**` run still runs Step 10's sync before its record.
 
 ### 0. Squash-Merge Staleness Precheck (MANDATORY)
 
@@ -97,6 +99,10 @@ git status --short
 ```
 
 If the diff is empty (nothing to push), inform the user and stop.
+
+### 1b. Part branch of a split (only when `--plan <repo>/<plan-name>` was given)
+
+Find the plan file with `find ~/code/plans/<repo>/open ~/code/plans/<repo>/completed -maxdepth 2 -name <plan-name>.md` (open wins) and read `<plan-dir>/split/split-manifest.md` beside it. The branch is a **part branch** when a row's `branch` column equals it; then `<plan-dir>` is that folder, `<plan-name>` is the argument's name for Steps 7d and 10b, and the plan's `branch:` frontmatter is never edited. Run the Chain check of Step 7d now, once, and reuse its answer there. **A part branch whose row `PR#` is not its existing PR** (or the branch has no open PR) is a STOP, however the session was launched: push nothing, report that the split manifest and the PR disagree (Step 10b's `needs-user` record), because Step 9 would rewrite a part PR's body. **Only when it is `chain-launched`** (`policy` exit 0 with valid JSON) and the row's `PR#` is the existing PR for the branch: skip Step 2's plan-folder questions, Step 2c's plan-branch mismatch STOP and Step 2d. **Otherwise** (`typed`, `chain-unclear`, no manifest, no matching row) Steps 2 and 2c ask exactly as today, except that a part branch's mismatch question never offers to update the plan's `branch:` and a part branch never creates an issue in Step 2d. Whoever runs it, a part branch whose row `PR#` is its existing PR uses the **Step 9 part rule** (a part PR's title, body and closing lines are `/split-pr`'s); read the PR's current closing issues now, before any push: `GH_TOKEN=$(<token-generator>) gh pr view <PR_NUMBER> --json closingIssuesReferences --jq '[.closingIssuesReferences[].number]|join(",")'` (empty means `none`), and keep them as `<current-closing>`.
 
 ### 2. Resolve Plan Folder
 
@@ -200,8 +206,8 @@ Parse:
 
 Evaluate:
 
-- **ALL PASS, no findings at all**: Proceed to Step 7d (test gate), Step 7e (size check), then Step 8 (push).
-- **ALL PASS, only minor findings**: Write findings (Step 5), classify. If any findings exist (mechanical or design), proceed to Step 6. Otherwise proceed to Step 7d (test gate), Step 7e (size check), then Step 8 (push).
+- **ALL PASS, no findings at all**: Proceed to Step 7d (test gate), Step 7d-ii (UI judgment), Step 7e (size check), then Step 8 (push).
+- **ALL PASS, only minor findings**: Write findings (Step 5), classify. If any findings exist (mechanical or design), proceed to Step 6. Otherwise proceed to Step 7d (test gate), Step 7d-ii (UI judgment), Step 7e (size check), then Step 8 (push).
 - **ANY FAIL**: Write findings (Step 5), classify, proceed to Step 6.
 
 Partition all findings into two lists:
@@ -459,7 +465,7 @@ the issue still exists in the current code.
 Write results to the same `<tmp-dir>/<role>.md` files.
 
 Evaluate re-review results:
-- **All now PASS**: Update review file verdict to `**RESOLVED — PUSHED**`. Proceed to Step 7d (test gate), Step 7e (size check), then Step 8 (push).
+- **All now PASS**: Update review file verdict to `**RESOLVED — PUSHED**`. Proceed to Step 7d (test gate), Step 7d-ii (UI judgment), Step 7e (size check), then Step 8 (push).
 - **Still FAIL with new findings**: apply the **Fix-Round Policy** above.
 
 ### 7d. Mandatory Push Gate (NEVER SKIP)
@@ -468,7 +474,21 @@ Evaluate re-review results:
 
 Rationale: `/git-push` mutates code (mechanical fixes in Step 6, design-decision implementations in Step 7b), frequently adding new test code. The moment it does, any upstream green run is stale and cannot have covered the new code. The gate re-establishes green over the actual pushed tree.
 
-**Capacity read (orchestrator-level Bash call, made immediately before the push-gate.sh launch):** run `make -C ~/code wt-capacity REPO=<repo-dir>` as its own Bash call (`<repo-dir>` = the working repo's directory name; output redirected to `/tmp/claude/wt-capacity-<repo-dir>.txt`, then Read it and delete it). If `suites_ceiling` is 0, AskUserQuestion before launching the gate (never a sleep loop); if `suites_ceiling` is `n/a` there is no gate, proceed. The read-only review subagents are exempt.
+**Chain check (once per run, as its own Bash call, before the capacity read; a plan-less push skips it and is `typed`; when Step 1b already ran it, reuse that answer and do not run it again).** A stage chain may have launched this session. Ask it, with `<plan-name>` as in Step 10b (the `--plan` argument's name when given):
+
+```
+~/code/.claude/scripts/stage-chain.sh policy <repo>/<plan-name>
+```
+
+Decide from the exit code and stderr only; on any error (timeout, signal, other exit code) run it once more before concluding:
+
+- **Exit 0 with one JSON object on stdout:** `chain-launched`. Its keys `ui_push_refusal`, `accept_split` and `capacity_wait` each count only when exactly `true`; a missing or other value means "ask as today" for that case.
+- **Exit 1 with no output at all** (stderr empty; ignore only the Bash tool's own "Exit code 1" notice, which is not the script's output; any other line from the script is not this case): `typed` (the user ran this). Every question and step stays exactly as written here; nothing is stopped and nothing new is asked.
+- **Anything else** (exit 1 with a `stage-chain:` line on stderr, which means a chain session whose authority was withdrawn or whose state cannot be read; any other exit code; empty or invalid JSON; a missing script): `chain-unclear`. It may be a chain session whose authority was withdrawn (the user turned chaining off or cancelled the chain), so it never pushes or splits on its own: Step 7d-ii asks the "Chain check" question once, before any push or split, UI work or not.
+
+Remember the answer for the capacity read below and for Steps 7d-ii, 7e and 8; do not run the check again except as Steps 7e and 8 say. Any result other than exit 0 with valid JSON never grants anything.
+
+**Capacity read (orchestrator-level Bash call, made immediately before the push-gate.sh launch):** run `make -C ~/code wt-capacity REPO=<repo-dir>` as its own Bash call (`<repo-dir>` = the working repo's directory name; output redirected to `/tmp/claude/wt-capacity-<repo-dir>.txt`, then Read it and delete it). If `suites_ceiling` is 0 and the run is `chain-launched` with `capacity_wait` `true`, never ask and never write `needs-user` for capacity: use the low-memory-reap recipe below (poll the same command until `suites_ceiling` is above 0, waiting with `wait-for.sh` or a Monitor until-loop; never `ScheduleWakeup` when called with `--no-record`), then loop again on every timeout. Otherwise, if `suites_ceiling` is 0, AskUserQuestion before launching the gate (never a sleep loop); if `suites_ceiling` is `n/a` there is no gate, proceed. The read-only review subagents are exempt.
 
 **1. Run the FULL gate** after the last fix commit, from the sub-repo checkout (standalone `cd` first), with `run_in_background`:
 
@@ -476,17 +496,30 @@ Rationale: `/git-push` mutates code (mechanical fixes in Step 6, design-decision
 ~/code/.claude/scripts/push-gate.sh <branch>
 ```
 
-The script reads the repo's `Push gate` seam key, maps the changed paths to suites (when in doubt, the whole matched suite runs, never an under-scoped one), runs the suites sequentially and writes `<git-common-dir>/push-gate/<sha>.json` (status `running`, then `pass`, `fail` or `na`). It refuses a dirty tracked tree (commit or `git stash` first; untracked files are ignored). Wait for the completion notification, then Read the result file (`push-gate.sh --status <branch>` prints its path and JSON). Per the amended CLAUDE.md "Background job completions" rule, this gate was launched by this skill under the user's explicit `/git-push` request, so a `pass` or `na` result continues straight to Step 7e and Step 8 WITHOUT asking the user again; the hook still refuses the push unless the result passed for the pushed sha. Any other background completion still waits for the user.
+The script reads the repo's `Push gate` seam key, maps the changed paths to suites (when in doubt, the whole matched suite runs, never an under-scoped one), runs the suites sequentially and writes `<git-common-dir>/push-gate/<sha>.json` (status `running`, then `pass`, `fail` or `na`). It refuses a dirty tracked tree (commit or `git stash` first; untracked files are ignored). Wait for the completion notification, then Read the result file (`push-gate.sh --status <branch>` prints its path and JSON). Per the amended CLAUDE.md "Background job completions" rule, this gate was launched by this skill under the user's explicit `/git-push` request, so a `pass` or `na` result continues straight to Step 7d-ii (then Step 7e and Step 8) WITHOUT asking the user again; the hook still refuses the push unless the result passed for the pushed sha. Any other background completion still waits for the user.
 
-The gate runs through `hostq.sh` (host-wide FIFO queue, detached systemd unit): it may print `QUEUED pos N … behind: …` while other heavy jobs hold the slots, and it survives its launching shell being killed. **Exit 75 means the gate was still queued when the wait limit ran out: it never started and is NOT a failure.** Report "queued behind <labels>", check `hostq.sh status`, and rerun the gate (or ask the user) rather than treating it as a failed suite. A result whose `--status` says `INTERRUPTED` (its hostq job is gone) is likewise not a verdict: rerun `push-gate.sh <branch>`.
+The gate runs through `hostq.sh` (host-wide FIFO queue, detached systemd unit): it may print `QUEUED pos N … behind: …` while other heavy jobs hold the slots, and it survives its launching shell being killed. **Exit 75 means the gate was still queued when the wait limit ran out: it never started and is NOT a failure.** Report "queued behind <labels>", check `hostq.sh status`, and rerun the gate (or ask the user) rather than treating it as a failed suite. A result whose `--status` says `INTERRUPTED` (its hostq job is gone) is likewise not a verdict: rerun `push-gate.sh <branch>`, unless the gate's hostq job shows rc 90 (too big alone; preempted again while running alone under host memory pressure): STOP and check the host before rerunning; this STOP follows the same record behaviour as the Evaluate too-big-alone STOP (exit 2/3/4 bullet), overriding the "INTERRUPTED result ... (not an end)" no-record wording for the rc-90 case only. Look the job up with `hostq.sh status --all --json` (without `--all` the listing never includes finished jobs), matching the id recorded in the gate result file and falling back to the label `push-gate <slug> <branch>` (only the newest 20 finished jobs are visible). If the job is still `waiting` or `running`, the governor requeued it: do not rerun. (Interim text until the Step 8 protected patch.)
 
-**Low-memory reap (standing user authorization, overrides the reaper note's "do not start it again on your own").** If the gate's background task is killed "because the system is running low on memory", that is not a failure and not a reason to stop or hand back. Do this without asking: (1) say in one line that it was reaped; (2) poll `make -C ~/code wt-capacity REPO=<repo-dir>` (output to `/tmp/claude/…`, read `live_usable_gb` and `suites_ceiling`) until `suites_ceiling` is above 0, waiting with a `wait-for.sh`/Monitor until-loop or a `ScheduleWakeup` of 1200s+, never echo/sleep turns; (3) relaunch `push-gate.sh <branch>` with `run_in_background`; (4) carry on to Step 7e and Step 8. The reaper note means "check memory first", not "wait for a prompt".
+**Low-memory reap (standing user authorization, overrides the reaper note's "do not start it again on your own").** If the gate's background task is killed "because the system is running low on memory", that is not a failure and not a reason to stop or hand back. Do this without asking, except exit 90 = too big alone (preempted again while running alone), which is a STOP, not a relaunch: (1) say in one line that it was reaped; (2) poll `make -C ~/code wt-capacity REPO=<repo-dir>` (output to `/tmp/claude/…`, read `live_usable_gb` and `suites_ceiling`) until `suites_ceiling` is above 0, waiting with a `wait-for.sh`/Monitor until-loop or, except when called with `--no-record`, a `ScheduleWakeup` of 1200s+ (a `--no-record` run never schedules a wakeup), never echo/sleep turns; (3) relaunch `push-gate.sh <branch>` with `run_in_background`; (4) carry on to Step 7d-ii, then Step 7e and Step 8. The reaper note means "check memory first", not "wait for a prompt".
 
 **2. Evaluate** by the exit code and the result file:
 
-- **Exit 0** (`pass` or `na`): record `Test gate: PASS` (or `N/A`) with each suite and its counts in the review file, then proceed to Step 7e.
+- **Too big alone** (checked before the Exit 1 and running/fail bullets, so a result file reading `running`/`fail` alongside rc 90 cannot fall into the fix-round bullet): gate exit 90, or `hostq.sh status --all --json` showing `rc` 90 for the gate's job (matched by the id in the gate result file, falling back to the label `push-gate <slug> <branch>`): preempted again while running alone under host memory pressure; check the host before rerunning. STOP: no fix round, no rerun, same record behaviour as the Exit 2/3/4 STOP bullet below.
+- **Exit 0** (`pass` or `na`): record `Test gate: PASS` (or `N/A`) with each suite and its counts in the review file, then proceed to Step 7d-ii (UI judgment) before Step 7e.
 - **Exit 1**, or (no exit code available after a killed run) a result file whose status is `running` or `fail` (red): **do NOT push.** Append the failing tests to the review file as a new `## Review N+1` section, classify into mechanical/design (Step 4b rules), then apply the **Fix-Round Policy** above (Step 7c); on the retry path, re-run this gate rather than Step 7c.
 - **Exit 2, 3 or 4, or a missing result file**: this is not a fix round. STOP, relay the printed reason to the user and do not push (the hook would refuse anyway); retry once after the user resolves it (dirty tree, stale branch, unmatched path or missing `Push gate` key, a suite that cannot run, a failed fetch).
+
+### 7d-ii. UI judgment (right after Step 7d passes, before Step 7e)
+
+Review fixes may have changed the diff, so judge the final one now with the shared question and answer format in `~/code/.claude/ui-change-check.md` (judge by meaning, never by file type). Delegate the read to one read-only subagent (`model: sonnet`) given the diff command (`git -C <worktree> diff origin/<default-branch>...HEAD`) and that file path, asking for exactly two lines: `ui_change: yes|no|unsure` and `ui_reason: <one plain sentence: what a person will or will not notice>`. A missing or malformed answer, or a failed diff command, is `unsure`, and `unsure` counts as `yes`. A reason that only names files, folders or languages is malformed: ask once more, then use `unsure`. Keep `ui_change` and `ui_reason` for Step 9b, Step 10b and the final report. Make no commit after this (it would invalidate the gate and this judgment). When `chain-launched` or `chain-unclear`, also save whether an open PR exists for the branch (`GH_TOKEN=$(<token-generator>) gh pr list --head <branch> --state open --json number`) and `git rev-parse origin/<branch>` (empty when the branch is not on the remote yet) for Step 8. Retry a failed PR lookup once. If it still fails, the PR state is `unknown`: it counts as "no open PR" for the UI stop below (fail closed: it never exempts a branch), the `ui-push` record is replaced by the plain `needs-user` record (the writer refuses a `ui-push` wait when a PR exists), and Step 8 treats `unknown` as "stop" (do not push) for a chain-launched run.
+
+**Handle `chain-unclear` first, unconditionally** (the last bullet below, whatever the UI answer or PR state): it is asked before anything else in this step and before Steps 7e and 8. For `chain-launched` and `typed` the rest of this paragraph applies.
+
+**UI stop** (for `chain-launched` and `typed`). When the answer is `yes` or `unsure` **and no open PR exists for the branch** (a branch whose PR exists is exempt: that is a CI fix):
+
+- `chain-launched`: **no push, no split, no Steps 7e, 8, 9 or 9b** (this holds whatever any policy key says: no key ever allows pushing UI work). Run Step 10 (sync), then Step 10b's `ui-push` record, then print: *"This branch changes how the software looks or works, so I did not push it. Run `/git-push <repo-dir>:<branch>` yourself to review the screenshots and push."* with the judgment and reason. Nothing is asked.
+- `typed`: never stopped. Continue to Step 7e.
+- `chain-unclear`: **asked once, before any push or split, whatever the UI answer or PR state** (the other rules of this list about the UI answer do not apply to it). Ask with `AskUserQuestion` (`header: "Chain check"`): "I could not confirm that you ran this push yourself: it may belong to a chain that was turned off or cancelled. The branch (changes the UI / does not change the UI: <ui_reason>). Push it?" with **Stop, nothing is pushed (Recommended)** and **Push, I typed this**. No answer or a dismissed question pushes nothing: treat it as Stop. On **Push, I typed this** the run is `typed` for the rest of the run and no second question is asked. On Stop: run Step 10 (sync), then write Step 10b's record (the `ui-push` record when the answer is `yes` or `unsure`, no open PR exists and the PR state is not `unknown`, otherwise the plain `needs-user` record with the reason "chain authority could not be confirmed"), print one line saying nothing was pushed and that `/git-push <repo-dir>:<branch>` can be run again, and stop (no 7e, 8, 9 or 9b).
 
 ### 7e. PR Size Check (after reviews and the gate, right before push)
 
@@ -498,9 +531,9 @@ A reviewer cannot meaningfully review a huge PR (a 12k-line PR once shipped as o
 git diff origin/main...HEAD --numstat -- . ':(exclude)*.lock' ':(exclude)package-lock.json' ':(exclude)go.sum' ':(exclude)*.snap' ':(exclude)*.min.js' ':(exclude)*.pb.go' ':(exclude)*.generated.*'
 ```
 
-Sum the added and deleted columns (changed lines). **Rough ceiling: about 1500 changed lines.** The real goal is thematic, modular PRs (one coherent concern each), so file count is not a limit; list the files only to help judge themes. Under the ceiling: continue silently to Step 8. Over it: surface it via `AskUserQuestion` (`header: "PR size"`) showing the line total, file and commit counts, and the distinct themes you can see (largest directories and commit subjects), with these options (first one recommended):
+Sum the added and deleted columns (changed lines). **Ceiling: 1500 changed lines.** At or under it: continue silently to Step 8. **Over it, splitting is the default and nobody is asked** (user decision 2026-12-27): choose **Split in a new session** and say so in one line with the line total and the themes you can see (largest directories and commit subjects). File count is not a limit. A `typed` run departs from the default only when the user's own request for this push already said otherwise ("one PR", "don't split": **Push as one PR anyway**; "split it here": **Split now**); never offer those yourself. When `chain-launched`, first run the Chain check's `policy` command again (a chain-launched run may have lost its authority since 7d): anything other than exit 0 with valid JSON means no split and no question: run Step 10 (sync), write Step 10b's plain `needs-user` record with the reason "chain authority withdrawn", report it in one line and stop. When the fresh answer is exit 0 and `accept_split` is `true`, do not ask: choose **Split in a new session** (a chain-launched run only gets here when Step 7d-ii answered `no`, or when a PR existed and Step 7e was skipped above); never choose "Split now" or "Push as one PR anyway" for the user. When `accept_split` is not `true`, the chain may not split: ask with `AskUserQuestion` (`header: "PR size"`), first option recommended. The three outcomes:
 
-- **Split in a new session (Recommended)** — skip Steps 8, 9 and 9b (no push, no PR for the whole branch), write the handoff file below, run Step 10 (sync) so the review file and the handoff are kept, then STOP and print the exact command from "Handoff file" for the user to run in a fresh session. Do not invoke `/split-pr` yourself: this session's context is already full of review rounds, and a split is a long multi-part run that deserves a clean one.
+- **Split in a new session (Recommended)** — skip Steps 8, 9 and 9b (no push, no PR for the whole branch), write the handoff file below, run Step 10 (sync) so the review file and the handoff are kept, then Step 10b's `split-handoff` record, then STOP and print the exact command from "Handoff file" for the user to run in a fresh session (`chain-launched`: the one line given there instead, never a command). Do not invoke `/split-pr` yourself: this session's context is already full of review rounds, and a split is a long multi-part run that deserves a clean one.
 - **Split now, in this session** — same skips, same handoff file and Step 10 sync (so a crash is resumable), then invoke `/split-pr --pre-pr --handoff <handoff-path>` and let it run.
 - **Push as one PR anyway** — continue to Step 8 and note the size and the user's decision in the PR body's Summary.
 
@@ -514,9 +547,11 @@ A split only moves already-reviewed code (its union invariant proves the parts r
 - Size: changed-line total, file and commit counts, the themes you saw (largest directories, commit subjects) and any suggested part boundaries, labelled **advisory — the slice planner decides**
 - `Do not:` commit anything to the branch, push it, or open a PR for it before the split (any new commit invalidates the gate evidence)
 
-Then print to the user, as its own copyable code block: `cd ~/code` (the fresh session's cwd), and the `Run:` line. Never rely on this conversation's context being available to the split session.
+**`chain-launched`: print neither the command nor the `cd`.** The chain starts the split itself. Once Step 10b has written the `split-handoff` record, end with one line instead: `Nothing for you to do: the branch is <N> changed lines, so the chain splits it by itself, in a new session, as soon as there is room.` If that record was not written (Step 10b), print the command as below. *Why:* a printed command reads as a request, and running it by hand would start the split twice (2026-12-28).
 
-The ceiling is a rough warning, not a gate: a single coherent theme (a migration, a mechanical rename, a large test suite) can legitimately exceed it, and a PR well under it that mixes unrelated themes is also worth flagging. Never split, reorder or rewrite commits yourself in this step; `/split-pr` owns that.
+Otherwise print to the user, as its own copyable code block: `cd ~/code` (the fresh session's cwd), and the `Run:` line. Never rely on this conversation's context being available to the split session.
+
+A single coherent theme (a migration, a mechanical rename, a large test suite) over the ceiling still goes to `/split-pr`, whose planner finds the boundaries. A PR well under it that mixes unrelated themes is worth one line in the final report. Never split, reorder or rewrite commits yourself in this step; `/split-pr` owns that.
 
 ### 8. Push
 
@@ -527,6 +562,8 @@ The ceiling is a rough warning, not a gate: a single coherent theme (a migration
 - Stores the token in a locally-scoped variable (not `GH_TOKEN`), avoiding any chance of a stale env-var PAT shadowing it at URL-expansion time.
 - Refuses to push to the default/`master` branch and refuses force-push flags.
 - Sets upstream tracking after a successful push.
+
+**Chain-launched only: check again right before the push** (a `typed` run skips this). (1) Run the Chain check's `policy` command again: anything other than exit 0 with valid JSON means the chain withdrew its authority, so do not push. (2) Fetch (`git fetch origin <branch>`; "no remote branch" is fine, any other fetch failure means do not push) and compare with what Step 7d-ii saved: a saved PR state of `unknown`, an open PR that was not there before, or `git rev-parse origin/<branch>` different from the saved value, means another run pushed this branch first, so do not push. Either way run Step 10 (sync), write Step 10b's `needs-user` record with the reason ("chain authority withdrawn" or "another push of this branch happened first: PR #N or a newer remote head"), report it in one line and stop. What remains: another process can still push in the seconds between this check and the push below. Git rejects a non-fast-forward push and the push script refuses force flags, so that second push fails instead of overwriting, and Step 9 updates an existing PR rather than opening a second one.
 
 Run it from the sub-repo checkout (standalone `cd` first), passing the literal branch name:
 
@@ -568,6 +605,7 @@ GH_TOKEN=$(<token-generator>) gh pr view <branch> 2>&1
 
 - **If a PR exists**: use `gh pr edit` to update title/body if the changes warrant it.
 - **If no PR exists**: create one with `gh pr create`.
+- **Part rule (a part branch from Step 1b with its existing PR):** never `gh pr create` or `gh pr edit`: leave the PR's title and body untouched, add no `Closes` line and skip "PR Title Format", "PR Body Format", the labels/milestone call and the plan link below. `/split-pr` 5e owns a part PR's wording, and only the **last** part may close an issue. After the push run `~/code/.claude/scripts/pr-closing-check.sh <repo-dir> <PR_NUMBER> --expect <current-closing>` (the list read in Step 1b, set before the push) **without `--fix`** (so it can never edit the body); exit 1 or 4 is a STOP (report; Step 10b's `blocked` record). Review and `push-gate.sh` apply as for any push.
 
 #### PR Title Format
 
@@ -682,14 +720,15 @@ Output:
 - The PR URL
 - Branch name and number of commits
 - One-line summary from each review subagent
+- The UI judgment: `ui_change`, `ui_reason` and the screenshots status (`captured`, `not-ui` or `missing:<reason>`), plus the `<plan-dir>/screenshots/` folder path when images were captured (so they can be viewed locally if `SendUserFile` is unavailable). A `--no-record` caller reads these from here.
 
 ### 9b. UI Verification Screenshots (capture only; orchestrator level)
 
-Run `git diff origin/<default-branch>...HEAD --name-only` and set `<touched-frontend>` true when the branch changed any JS/TS, template (HTML/Jinja) or CSS file, including an admin-only page. Otherwise skip this step.
+Run this step only when Step 7d-ii's answer is `yes` or `unsure` (the shared question in `~/code/.claude/ui-change-check.md`, judged by meaning, including admin-only pages). When it is `no`, skip it: the record passes `--screenshots not-ui`.
 
-When true, capture the **implemented, built feature** with Playwright MCP, at **both a desktop viewport (1280px wide) and a mobile viewport (420px wide), always** — never desktop only, even when the feature is not mobile-specific:
+Capture the **implemented, built feature** with Playwright MCP, at **both a desktop viewport (1280px wide) and a mobile viewport (420px wide), always** — never desktop only, even when the feature is not mobile-specific:
 - The Step 7d gate's UI suite already brought up the built stack for `<worktree>`; read its URL from the repo's **App URL** key (a worktree's port comes from the repo's stack-info command). If the stack is down, bring it up with the repo's built-UI start command; if it cannot be brought up, say so in the final report rather than skipping silently.
-- Reach an authenticated view with the repo's **Test login** key (for app-main, the scoped `login-with-playwright` skill; an admin page needs an admin login).
+- Reach an authenticated view with the repo's **Test login** key (for app-main, the scoped `login-with-playwright` skill; an admin page needs an admin login). **`n/a` is never a reason to skip.** It usually means no login is needed locally: read the rest of that key's value for a local UI recipe, then the repo's Makefile (`dev-web*`, `local-up`, `dev-*` targets) and e2e config (a `page.route` mock layer such as `web/e2e/support/*Mocks.ts` can drive the UI with no stack). Seed any data the feature needs (an empty select or list means seed it, not give up), capture against the real local stack when one exists, and check the backend effects (`curl` the local API) as well as the pixels. Only when none of these work, say which of them you tried in the final report (a skipped capture was once reported as "no test login" without ever reading the Makefile).
 - Capture each key state of the change (e.g. closed AND open for a modal, toggle or sheet). Use the final built UI, never a design mock.
 - Save under `<plan-dir>/screenshots/` (gitignored in the stronghold; never commit images to the sub-repo), named `<state>-desktop.png` / `<state>-mobile.png`. Do NOT send them here: they are sent in Step 11.
 
@@ -712,11 +751,53 @@ Then run:
 - `stronghold-sync.sh` is declared in `sandbox.excludedCommands`, so it runs unsandboxed for the SSH push automatically — **no `dangerouslyDisableSandbox`** needed (the DDS flag forces an un-suppressible permission prompt; the exclusion achieves the same unsandboxed run silently).
 - The script path-scopes its own staging and its safety guard refuses unless origin is `OWNER/stronghold` on `main`, so it only ever syncs the stronghold, never the sub-repo — safe to run from the `~/code` cwd even though the sub-repo work happened elsewhere.
 - Keep `<MESSAGE>` free of `;` `&&` `||` `$(` and backticks (the compound-command / substitution guard hooks inspect the whole invocation). Use a scoped message, e.g. `plans(<repo>): git-push <branch> push review + PR #<N>`.
-- End the final report with one line: `Tip: /clear before the next skill (e.g. /gmas after merge) — the PR, commits and review file hold all state, so a fresh context loses nothing and cuts token spend.`
+- End the final report with one line (not when `chain-launched`): `Tip: /clear before the next skill (e.g. /gmas after merge) — the PR, commits and review file hold all state, so a fresh context loses nothing and cuts token spend.`
+
+### 10b. Result record (after Step 10's sync, just before the final report or handoff text)
+
+The record is written after the sync so it also proves the sync finished. Manual runs write it too; it does nothing without a chain. Run it as its own Bash call (the absolute path works from any cwd), with `<repo>` the `Plans bucket` value and `<plan-name>` the basename of the `<plan-file>` found in Step 2c. Write the one that matches how the run ended:
+
+- **"Split in a new session"** (Step 7e), after the handoff file exists and Step 10's sync finished:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result split-handoff --plan <repo>/<plan-name> --reason "<one line: PR over the size ceiling, split handed to a new session>" --handoff ~/code/plans/<repo>/<open|completed>/<topic>/split/split-handoff.md
+  ```
+
+- **PR created or updated** (Step 9 finished), unless the run was called with `--no-record`:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result pr-opened --plan <repo>/<plan-name> --reason "<one line: PR opened or updated>" --pr <PR_NUMBER> --ui-change <yes|no|unsure> --ui-reason "<the one-line Step 7d-ii reason>" --screenshots "<captured|not-ui|missing:reason>"
+  ```
+
+  Pass Step 7d-ii's answer as `--ui-change` and `--ui-reason`. `--screenshots` is `captured` when Step 9b saved images, `not-ui` when the answer was `no`, and `missing:<one-line reason>` when the answer was `yes` or `unsure` and the capture failed (say why in the final report too). Never pass `--branch`, `--repo-dir` or `--head`: the writer fills `branch`, `repo_dir` and `head` itself from the plan and the checkout, for typed and chain-launched pushes alike, and checks that the PR head is that `head`. A `--no-record` caller (`/pr-review-fixer`) writes none and reads the PR number, `ui_change`, `ui_reason` and screenshots status from the final report, which therefore always names all four (also for a typed run).
+
+- **UI stop** (Step 7d-ii, `chain-launched` or the `chain-unclear` stop), after Step 10's sync, with the judgment and reason from Step 7d-ii (`yes` or `unsure`):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "<one line: the branch changes the UI, so the user must run /git-push>" --wait ui-push --ui-change <yes|unsure> --ui-reason "<the one-line Step 7d-ii reason>"
+  ```
+
+- **`**BLOCKED**` verdict, or any STOP once `<plan-file>` is known** (fix rounds exhausted, a gate exit 2, 3 or 4 or a missing result file, a STOP in Steps 2c to 9 such as a failed `pr-finish.sh` or `pr-closing-check.sh`):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+  ```
+
+- **A question the user declines or dismisses once `<plan-file>` is known** (the plan-branch mismatch question in Step 2c, a design-decision question, the default-branch confirmation, the capacity question of Step 7d; "Abort push" in Step 0 comes before the plan is known and writes none):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "<one line: which question the user declined>"
+  ```
+
+  The same record (no `--wait`) is written when Step 8's last check stops a chain-launched run, with the reason "chain authority withdrawn" or "another push of this branch happened first".
+
+No record on these paths: a STOP before the plan file is known (the Branch Guard STOPs such as `kind=none` or an `--assert` mismatch, Step 0's STALE or other precheck failure, an empty diff in Step 1, and Step 2's `plan-folder.sh` failure all happen before `<plan-file>` exists), a plan-less push (no `<plan-file>`), "Split now, in this session" (the `/split-pr` run it starts writes its own records), a gate exit 75, INTERRUPTED result or reap relaunch (not an end), and a `--no-record` call. The absence of a record means a chain stops.
+
+Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example a handoff file that does not name the head commit, or a PR head that is not the recorded head): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
 
 ### 11. Send UI Screenshots (the very last action — only when Step 9b captured any)
 
-After the final report and the `/clear` tip line are printed, send every desktop and mobile screenshot saved in Step 9b with `SendUserFile`, one call per image (desktop then mobile for each state). Nothing else is printed or run after this step.
+After the final report and the `/clear` tip line are printed, send every desktop and mobile screenshot saved in Step 9b with `SendUserFile` (the main path; it exists only in a session launched with Remote Control), one call per image (desktop then mobile for each state). When the tool is absent or not connected, send nothing and print one line: `Screenshots not sent (SendUserFile unavailable); view them in <plan-dir>/screenshots/.` Nothing else is printed or run after this step.
 
 ## Important Notes
 

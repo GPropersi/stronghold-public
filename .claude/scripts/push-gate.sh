@@ -21,6 +21,7 @@
 # Env: PG_GH (gh binary, default gh-bot.sh next to this script; tests point it at a stub)
 #      PG_LOG_DIR (suite logs, default /tmp/claude)
 #      PG_HOSTQ (queue wrapper, default hostq.sh next to this script; empty disables queuing)
+#      PG_MEM_NEED (hostq --mem-need for the full gate, default 6G)
 # Exit: 0 pass or na | 1 a suite failed | 2 usage | 3 precondition (stale, dirty tracked files in
 #   full mode, HEAD is not refs/heads/<branch>, default branch, unmatched path, nothing to push,
 #   Worktree policy denial) | 4 could not run (no Push gate key, malformed row, fetch failed,
@@ -76,6 +77,9 @@ if [ "$mode" = "full" ] && [ -n "$HOSTQ" ] && [ -x "$HOSTQ" ] && [ -z "${HOSTQ_J
     exit "$pre_rc"
   fi
   slug="$(basename -- "$(git rev-parse --show-toplevel)")"
-  exec "$HOSTQ" run --label "push-gate $slug $branch" --weight 1 -- "$SCRIPT_DIR/push-gate.sh" "$branch"
+  # Weight 2 = both default slots, plus 6G of headroom: a full gate is the heaviest job on the host, and a
+  # weight-1 gate beside a full suite drove committed memory past RAM+swap on 2026-12-24.
+  exec "$HOSTQ" run --label "push-gate $slug $branch" --weight 2 --mem-need "${PG_MEM_NEED:-6G}" \
+    -- "$SCRIPT_DIR/push-gate.sh" "$branch"
 fi
 exec python3 "$SCRIPT_DIR/lib/push_gate.py" run "$mode" "$branch"

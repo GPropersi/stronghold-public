@@ -30,10 +30,20 @@ Commands (<repo> is a sub-repo DIRECTORY name or `stronghold`, mapped to a bucke
                                         pushed) is merged only when EVERY part PR is, and gets `merged — PRs #A–#B (date, sha)`.
                                         Never unticks; `(manual, post-merge)` is never touched.
                                         Exit 1 when a named topic matches no master step.
-  next <repo> [<topic>]                 for each OPEN master plan, name the steps that can start now (every **Depends on:** step is
-                                        `merged`; a no-PR bucket also accepts `done`) and the command for each: `/plan-creator`
-                                        when the step has no sub-plan, `/run-plan` when it has an unfinished one, `/git-push` when
-                                        its sub-plan is finished but unmerged. `reconcile --merged` prints the same block last.
+  next <repo> [<topic>]                 for each OPEN master plan, name the steps that can start now (every **Depends on:** item is
+                                        satisfied, judged by the shared resolver in `plan_deps`: step, other-plan, plan and date
+                                        items, each at its level) and the command for each: `/plan-creator` when the step has no
+                                        sub-plan, `/run-plan` when it has an unfinished one, `/git-push` when its sub-plan is
+                                        finished but unmerged. A step that cannot start gets a detail line: `waiting: step N on
+                                        <target> (<status>; needs <level>)` (or `on after <date> (UTC)`), `blocked: step N by
+                                        <text>` (an `event:` item or **Blocked by:**, cut at 80 chars) or `broken: step N:
+                                        <reason>` (missing or unparseable line, bad reference, cycle; never startable).
+                                        `reconcile --merged` prints the same block last.
+  board [<repo>]                        every open master step across all repos in one lane (READY, IN FLIGHT, WAITING ON YOU,
+                                        WAITING ON DATE, WAITING ON ANOTHER STEP, STANDALONE, BROKEN), decided by the plan_deps
+                                        resolver, ready work first by how many steps it unblocks. First line is a summary
+                                        `READY n | IN FLIGHT n | WAITING n | BROKEN n`; `Nothing open.` when empty. <repo> only
+                                        filters which entries are listed; dependencies and `unblocks` span the whole store.
   backfill [--dry-run] [--only <rule>] [--force]
                                         idempotent migration of every plan in the store to the plan schema (rules a-g, see
                                         plan_backfill.py); skips dirty/untracked plan files unless --force; prints a per-rule summary.
@@ -59,11 +69,13 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 LIB_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB_DIR))
 
 import plan_backfill  # noqa: E402
+import plan_deps  # noqa: E402
 import plan_mark  # noqa: E402
 import plan_parse  # noqa: E402
 import wf_frontmatter  # noqa: E402
@@ -71,9 +83,7 @@ import wf_lint_base as base  # noqa: E402
 
 STATES = ("open", "completed")
 NUMBER_RE = re.compile(r"^[0-9]+$")
-DEPENDS_RE = re.compile(r"^\*\*Depends on:\*\*\s*(.*)$")
-LETTERED_STEP_RE = re.compile(r"^###[ \t]+(?:Step[ \t]+)?([0-9]+[a-z])[.:)][ \t]+(.*)$")
-STEP_HEADING_RE = re.compile(r"^###[ \t]")
+STEP_REPO_RE = re.compile(r"^([a-z0-9][a-z0-9_-]*):\s")
 SLUG_RE = re.compile(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$")
 ISSUE_URL_RE = re.compile(r"github\.com/([^/\s]+/[^/\s]+)/(?:issues|pull)/[0-9]+")
 GH_TIMEOUT = 90
@@ -503,6 +513,20 @@ def split_pr_numbers(plan: Path) -> list[int]:
     return sorted({int(n) for n in found})
 
 
+AUTO_DONE_RE = re.compile(r"^done(?: — awaiting merge \(\d{4}-\d{2}-\d{2}\))?$")
+
+
+def hand_written_detail(status: str) -> str:
+    """What a person wrote after `done` on a master step's Status line ('' for the script's own `done` forms)."""
+    status = status.strip()
+    if AUTO_DONE_RE.match(status):
+        return ""
+    detail = status[len("done"):].strip(" —-")
+    if detail.startswith("(") and detail.endswith(")") and detail.count("(") == 1:
+        detail = detail[1:-1].strip()
+    return detail
+
+
 def pr_label(numbers: list[int]) -> str:
     if len(numbers) == 1:
         return f"PR #{numbers[0]}"
@@ -535,7 +559,6 @@ class Reconciler:
         self.bucket = bucket
         self.merged = merged
         self.dry_run = dry_run
-        self.no_pr = bucket in store.ctx.cfg["fixed_buckets"].values()
         self.matched = 0
         self.lookups_ok = 0
         self.lookups_failed = 0
@@ -635,16 +658,37 @@ class Reconciler:
                 return candidate
         return None
 
-    def merged_pr(self, branch: str) -> dict | None:
-        if branch in self._lookups:
-            return self._lookups[branch]
+    def sub_bucket(self, sub: Path) -> str:
+        """The plans bucket a sub-plan lives in (a master's phase may sit in another repo's bucket)."""
+        try:
+            return sub.relative_to(self.store.plans).parts[0]
+        except (ValueError, IndexError):
+            return self.bucket
+
+    def links_into(self, master: Path, bucket: str) -> bool:
+        """True when a phase of `master` links a sub-plan that lives in `bucket` (read-only, silent on a dangling link)."""
+        if plan_parse.reconcile_skip_reason(plan_parse.parse_plan(master), master) is not None:
+            return False
+        for step in plan_parse.parse_plan(master).steps:
+            link = step.sub_plan_link
+            if not link or link == "none":
+                continue
+            found = plan_parse.resolve_link(master, link)
+            if found.path is not None and self.sub_bucket(found.path) == bucket:
+                return True
+        return False
+
+    def merged_pr(self, branch: str, bucket: str) -> dict | None:
+        key = f"{bucket}:{branch}"
+        if key in self._lookups:
+            return self._lookups[key]
         if self.phase == "lock":  # gh never runs under the lock: treat a miss as no hit, next run picks it up
             self.say(f"note     merged-PR lookup for `{branch}` was not prefetched (plan changed); skipped this run", err=True)
             return None
         found: dict | None = None
         try:
             out = self.store.run_gh(
-                self.bucket, "pr", "list", "--repo", self.store.slug_for(self.bucket), "--head", branch,
+                bucket, "pr", "list", "--repo", self.store.slug_for(bucket), "--head", branch,
                 "--state", "merged", "--limit", "20", "--json", "number,mergedAt,mergeCommit",
             )
             rows = [r for r in json.loads(out or "[]") if r.get("mergedAt")]
@@ -653,11 +697,11 @@ class Reconciler:
         except (Unavailable, ValueError, TypeError, AttributeError) as exc:
             print(f"note     merged-PR lookup for `{branch}` failed: {exc}", file=sys.stderr)
             self.lookups_failed += 1
-        self._lookups[branch] = found
+        self._lookups[key] = found
         return found
 
-    def merged_split(self, prs: list[int]) -> dict | None:
-        key = "split:" + ",".join(map(str, prs))
+    def merged_split(self, prs: list[int], bucket: str) -> dict | None:
+        key = f"{bucket}:split:" + ",".join(map(str, prs))
         if key in self._lookups:
             return self._lookups[key]
         if self.phase == "lock":
@@ -668,7 +712,7 @@ class Reconciler:
             rows = []
             for number in prs:
                 out = self.store.run_gh(
-                    self.bucket, "pr", "view", str(number), "--repo", self.store.slug_for(self.bucket),
+                    bucket, "pr", "view", str(number), "--repo", self.store.slug_for(bucket),
                     "--json", "number,mergedAt,mergeCommit",
                 )
                 rows.append(json.loads(out or "{}"))
@@ -722,14 +766,18 @@ class Reconciler:
         if sub_doc.finished is not True:
             return False
         sub_boxes = [b for s in sub_doc.steps for b in s.boxes] + sub_doc.stray_boxes
+        # The PR flow and the gh repo follow the sub-plan's bucket, not the master's: a stronghold master can hold a
+        # phase whose work merged by PR in a sub-repo.
+        sub_bucket = self.sub_bucket(sub)
+        no_pr = sub_bucket in self.store.ctx.cfg["fixed_buckets"].values()
         current = step.status
         new_status: str | None = None
         if current is None or current.startswith(("todo", "in-progress")):
-            new_status = "done" if self.no_pr else f"done — awaiting merge ({self.today})"
+            new_status = "done" if no_pr else f"done — awaiting merge ({self.today})"
         effective = new_status or current or ""
-        convert = self.no_pr
-        if self.merged and not self.no_pr and effective.startswith(("done", "merged")):
-            settled = effective.startswith("merged") and not any(
+        convert = no_pr
+        if self.merged and not no_pr and effective.startswith(("done", "merged", "deployed", "live-checked")):
+            settled = effective.startswith(("merged", "deployed", "live-checked")) and not any(
                 b.state == "post-merge" for b in [*step.boxes, *sub_boxes]
             )
             branch = str(sub_doc.frontmatter.get("branch") or step.branch or "")
@@ -737,9 +785,9 @@ class Reconciler:
             if settled:
                 hit = None
             elif split_prs:
-                hit = self.merged_split(split_prs)
+                hit = self.merged_split(split_prs, sub_bucket)
             else:
-                hit = None if branch in NON_BRANCHES else self.merged_pr(branch)
+                hit = None if branch in NON_BRANCHES else self.merged_pr(branch, sub_bucket)
             if hit is not None:
                 convert = True
                 if effective.startswith("done"):
@@ -747,6 +795,9 @@ class Reconciler:
                     sha = f", {commit[:7]}" if commit else ""
                     label = hit.get("label") or f"PR #{hit['number']}"
                     new_status = f"merged — {label} ({str(hit['mergedAt'])[:10]}{sha})"
+                    detail = hand_written_detail(effective)
+                    if detail:  # only the done/merged signal changes; what a person wrote about the phase stays
+                        new_status += f" — {detail}"
         changed = False
         for box in step.boxes:
             if box.state == "open" and self.tick(lines, master, box):
@@ -833,57 +884,21 @@ class Reconciler:
             self.locked(path, rewrite)
 
 
-def step_depends(lines: list[str], step: plan_parse.Step) -> list[str]:
-    """Step labels (`6`, `6b`) a step's `**Depends on:**` line names."""
-    for text in lines[step.start - 1 : step.end]:
-        found = DEPENDS_RE.match(text)
-        if found:
-            value = found.group(1)
-            return [] if value.strip("`*_ ").lower().startswith("none") else re.findall(r"\b\d+[a-z]?\b", value)
-    return []
-
-
-def lettered_steps(lines: list[str]) -> list[plan_parse.Step]:
-    """Steps whose heading carries a letter suffix (`### 5b. ...`), which `plan_parse` does not see.
-
-    `Step.n` holds the label string (`5b`) so these can sit beside the numbered steps in `next_actions`.
-    """
-    found: list[plan_parse.Step] = []
-    fence = False
-    current: plan_parse.Step | None = None
-    for number, line in enumerate(lines, start=1):
-        if line.lstrip().startswith(("```", "~~~")):
-            fence = not fence
-            continue
-        if fence:
-            continue
-        heading = LETTERED_STEP_RE.match(line)
-        if heading or line.startswith("## ") or STEP_HEADING_RE.match(line):
-            if current is not None:
-                current.end = number - 1
-                found.append(current)
-                current = None
-            if heading:
-                current = plan_parse.Step(heading.group(1), heading.group(2).strip(), number, number)  # type: ignore[arg-type]
-            continue
-        if current is not None:
-            plan_parse._master_field(current, line)
-    if current is not None:
-        current.end = len(lines)
-        found.append(current)
-    return found
+lettered_steps = plan_deps.lettered_steps  # moved to plan_deps; re-exported for existing callers
 
 
 def step_settled(step: plan_parse.Step, no_pr: bool) -> bool:
-    status = (step.status or "").lower()
-    if status.startswith("merged") or (no_pr and status.startswith("done")):
-        return True
-    return status.startswith("done") and "merged" in status and "awaiting" not in status
+    """Merged or beyond (`merged`/`deployed`/`live-checked`, or a done that needs no merge); `moved` is not settled."""
+    rank = plan_deps.status_rank(step.status, no_pr)
+    return plan_deps.RANKS["merged"] <= rank < plan_deps.MOVED_RANK
 
 
 def next_actions(store: Store, bucket: str, repo: str, topic_name: str | None) -> list[str]:
     """Lines naming the master steps that can start now (all Depends-on steps settled) and the command for each."""
-    no_pr = bucket in store.ctx.cfg["fixed_buckets"].values()
+    no_pr_buckets = set(store.ctx.cfg["fixed_buckets"].values())
+    no_pr = bucket in no_pr_buckets
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    resolved: dict[str, plan_deps.StepResult] | None = None
     out: list[str] = []
     for topic in store.topics(bucket, "open"):
         if topic_name and topic.name != topic_name:
@@ -896,36 +911,583 @@ def next_actions(store: Store, bucket: str, repo: str, topic_name: str | None) -
                 continue
             lines = master.read_text(encoding="utf-8").splitlines()
             steps = sorted([*doc.steps, *lettered_steps(lines)], key=lambda s: s.start)
-            settled = {str(s.n) for s in steps if step_settled(s, no_pr)}
+            # `moved` is the closed-out status (dropped or moved elsewhere): nothing to start, nothing to wait on.
+            moved = {str(s.n) for s in steps if (s.status or "").lower().startswith("moved")}
+            settled = moved | {str(s.n) for s in steps if step_settled(s, no_pr)}
             pending = [s for s in steps if str(s.n) not in settled and (s.branch or s.sub_plan_link)]
             if not pending:
                 out.append(f"NEXT [{master.stem}]: every step is merged; complete the master with plan-lifecycle.sh complete")
                 continue
-            ready = [s for s in pending if all(d in settled for d in step_depends(lines, s))]
+            if resolved is None:  # one resolver pass over the whole store, so cross-plan items resolve
+                res = plan_deps.Resolver(plan_index(store), no_pr_buckets, today)
+                resolved = {f"{r.bucket}/{r.stem}/{r.label}": r for r in res.results}
+            results = {str(s.n): resolved.get(f"{bucket}/{master.stem}/{s.n}") for s in pending}
+            ready = [s for s in pending if results[str(s.n)] is not None and results[str(s.n)].state == "ready"]
             if not ready:
                 blocked = ", ".join(f"step {s.n} ({s.status or 'no status'})" for s in pending)
                 out.append(f"NEXT [{master.stem}]: nothing can start yet; waiting on {blocked}")
-                continue
-            out.append(f"NEXT [{master.stem}]: {len(ready)} step(s) can start now")
-            for step in ready:
-                out.append(f"  step {step.n} {step.title} (branch {step.branch or 'none'}, status {step.status or 'todo'})")
-                out.extend(f"    {line}" for line in step_command(store, master, step, repo))
+            else:
+                out.append(f"NEXT [{master.stem}]: {len(ready)} step(s) can start now")
+                for step in ready:
+                    out.append(f"  step {step.n} {step.title} (branch {step.branch or 'none'}, status {step.status or 'todo'})")
+                    out.append(f"    {step_command(master, step, repo, store.plans).text}")
+            for step in pending:
+                out.extend(_wait_lines(step, results[str(step.n)]))
     return out
 
 
-def step_command(store: Store, master: Path, step: plan_parse.Step, repo: str) -> list[str]:
+def _wait_lines(step: plan_parse.Step, result: plan_deps.StepResult | None) -> list[str]:
+    """`broken:` / `waiting:` / `blocked:` detail lines for a pending step that is not ready (fail closed when unresolved)."""
+    if result is None:
+        return [f"  broken: step {step.n}: not resolved"]
+    out = [f"  broken: step {step.n}: {reason}" for reason in result.reasons]
+    for unmet in result.unmet:
+        dep = unmet.dep
+        if dep.kind == "event":
+            text = dep.text or ""
+            out.append(f"  blocked: step {step.n} by {text if len(text) <= 80 else text[:77] + '...'}")
+        elif dep.kind == "after":
+            out.append(f"  waiting: step {step.n} on after {dep.date} (UTC)")
+        else:
+            if dep.kind == "plan":
+                target = f"{dep.bucket}/{dep.stem}"
+            else:
+                bucket, stem, label = unmet.target or ("", "", "")
+                target = f"Step {label}" if (bucket, stem) == (result.bucket, result.stem) else f"{bucket}/{stem} step {label}"
+            out.append(f"  waiting: step {step.n} on {target} ({unmet.current_status}; needs {unmet.needed_level or plan_deps.DEFAULT_LEVEL})")
+    return out
+
+
+class StepCommand(NamedTuple):
+    """What to do for a step: `text` is a runnable command, or a prose note when `is_note` (nothing to run)."""
+
+    text: str
+    is_note: bool
+
+
+def inside(path: Path, root: Path) -> bool:
+    """True when `path`, symlinks resolved, lies inside `root` (also resolved); the one containment rule for the plans store."""
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def step_command(master: Path, step: plan_parse.Step, repo: str, plans_root: Path) -> StepCommand:
+    """The command (or note) for a master step; a sub-plan link resolving outside `plans_root` counts as unresolved."""
     link = step.sub_plan_link
     if (not link or link == "none") and (step.status or "").lower().startswith("done"):
-        return ["done and awaiting merge; nothing to start"]
+        return StepCommand("done and awaiting merge; nothing to start", True)
     if not link or link == "none":
-        return [f"/plan-creator step {step.n} of {master.stem} (repo {repo})"]
+        # A cross-repo master titles each step `<repo>: ...`; that repo, not the master's bucket, owns the sub-plan.
+        prefix = STEP_REPO_RE.match(step.title)
+        return StepCommand(f"/plan-creator step {step.n} of {master.stem} (repo {prefix.group(1) if prefix else repo})", False)
     found = plan_parse.resolve_link(master, link)
-    if found.path is None or not found.path.is_file():
-        return [f"sub-plan link `{link}` does not resolve; fix it in {master.name}"]
+    if found.path is None or not found.path.is_file() or not inside(found.path, plans_root):
+        return StepCommand(f"sub-plan link `{link}` does not resolve; fix it in {master.name}", True)
     sub = plan_parse.parse_plan(found.path)
+    # A cross-repo master (stronghold master, sub-repo phase) links sub-plans in another bucket: name theirs.
+    sub_repo = sub.frontmatter.get("repo") or repo
     if sub.finished is True:
-        return [f"sub-plan finished but not merged; push it: /git-push {repo}:{sub.frontmatter.get('branch') or step.branch}"]
-    return [f"/run-plan {repo}/{found.path.stem}"]
+        return StepCommand(f"sub-plan finished but not merged; push it: /git-push {sub_repo}:{sub.frontmatter.get('branch') or step.branch}", False)
+    return StepCommand(f"/run-plan {sub_repo}/{found.path.stem}", False)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Board: every open master step in one lane, from the shared resolver.
+
+LANES = ("ready", "in_flight", "waiting_on_you", "waiting_on_date", "waiting_on_step", "standalone", "broken")
+LANE_HEADINGS = {
+    "ready": "READY",
+    "in_flight": "IN FLIGHT",
+    "waiting_on_you": "WAITING ON YOU",
+    "waiting_on_date": "WAITING ON DATE",
+    "waiting_on_step": "WAITING ON ANOTHER STEP",
+    "standalone": "STANDALONE",
+    "broken": "BROKEN",
+}
+RECORD_LEVELS = ("deployed", "live-checked")
+IN_FLIGHT_RANKS = (plan_deps.RANKS["in-progress"], plan_deps.RANKS["done"])
+
+
+def plan_index(store: Store) -> list[plan_deps.IndexEntry]:
+    """Every plan file of the store as `(bucket, state, topic, path)`, dropping anything whose resolved path leaves `store.plans`."""
+    root = store.plans.resolve()
+    index: list[plan_deps.IndexEntry] = []
+    for bucket in store.buckets(None):
+        if not inside(store.plans / bucket, root):
+            continue
+        for state in STATES:
+            if not inside(store.plans / bucket / state, root):
+                continue
+            for topic in store.topics(bucket, state):
+                if not inside(topic, root):
+                    continue
+                for plan in Store.topic_markdown(topic):
+                    if inside(plan, root) and wf_frontmatter.parse(plan).get("type") not in NON_PLAN_TYPES:
+                        index.append((bucket, state, topic.name, plan))
+    return index
+
+
+def _label_key(label: str) -> tuple[int, str]:
+    digits = re.match(r"[0-9]+", label)
+    return (int(digits.group(0)) if digits else 0, label)
+
+
+def _step_value(label: str) -> int | str:
+    return int(label) if label.isdigit() else label
+
+
+def _entry_order(entry: dict) -> tuple[str, str, tuple[int, str]]:
+    return (entry["bucket"], entry["stem"], _label_key("" if entry["step"] is None else str(entry["step"])))
+
+
+_LEVEL_BY_RANK = {rank: level for level, rank in plan_deps.LEVEL_MIN.items()}
+
+
+def entry_id(entry: dict) -> str:
+    """The DOM id of a lane entry (the graph's `entry` field); the page derives the same string from kind, bucket, stem, step."""
+    raw = "-".join([entry["kind"], entry["bucket"], entry["stem"], "" if entry["step"] is None else str(entry["step"])])
+    return "e-" + re.sub(r"[^A-Za-z0-9_-]", "_", raw)
+
+
+def _node_id(key: plan_deps.StepKey, master: plan_deps.PlanKey) -> str:
+    """A step of the master is its label; a step of another plan is `<bucket>/<stem>#<label>`."""
+    return key[2] if (key[0], key[1]) == master else f"{key[0]}/{key[1]}#{key[2]}"
+
+
+def _node_order(bucket: str, stem: str):
+    """Sort key: the master's own steps by label first, then other plans' steps by bucket, stem, label."""
+
+    def order(key: plan_deps.StepKey) -> tuple[int, str, str, tuple[int, str]]:
+        own = (key[0], key[1]) == (bucket, stem)
+        return (0 if own else 1, "" if own else key[0], "" if own else key[1], _label_key(key[2]))
+
+    return order
+
+
+def _reduced(wanted: dict[tuple[plan_deps.StepKey, plan_deps.StepKey], int]) -> set[tuple[plan_deps.StepKey, plan_deps.StepKey]]:
+    """Level-aware transitive reduction: an edge is hidden only when another path implies at least its level.
+
+    A path implies the weakest level among its edges (widest path), so a merged-level chain never hides a
+    `deployed` edge. Bellman-Ford style relaxation terminates on cycles too (bounded by the node count).
+    """
+    nodes = {k for pair in wanted for k in pair}
+    hidden: set[tuple[plan_deps.StepKey, plan_deps.StepKey]] = set()
+    for (src, dst), rank in wanted.items():
+        best: dict[plan_deps.StepKey, int] = {src: max(plan_deps.LEVEL_MIN.values())}
+        for _ in range(len(nodes) + 1):
+            changed = False
+            for (u, v), w in wanted.items():
+                if (u, v) == (src, dst) or u not in best:
+                    continue
+                cand = min(best[u], w)
+                if cand > best.get(v, -1):
+                    best[v] = cand
+                    changed = True
+            if not changed:
+                break
+        if best.get(dst, -1) >= rank:
+            hidden.add((src, dst))
+    return hidden
+
+
+def _entry(kind: str, bucket: str, stem: str, title: str, step: int | str | None, step_title: str = "", **extra: object) -> dict:
+    entry: dict = {
+        "kind": kind,
+        "bucket": bucket,
+        "stem": stem,
+        "title": title,
+        "step": step,
+        "step_title": step_title,
+        "detail": [],
+        "command": None,
+        "level": None,
+        "unblocks": None,
+        "path": None,
+        "reason": None,
+    }
+    entry.update(extra)
+    return entry
+
+
+class _Board:
+    """One scan of the whole store: resolver results sorted into lanes, then filtered by bucket for listing only."""
+
+    def __init__(self, store: Store, today: datetime.date, bucket: str | None) -> None:
+        self.store = store
+        self.bucket = bucket
+        self.no_pr = set(store.ctx.cfg["fixed_buckets"].values())
+        self.index = plan_index(store)
+        self.res = plan_deps.Resolver(self.index, self.no_pr, today)
+
+    def rel(self, path: Path) -> str:
+        try:
+            return str(path.resolve().relative_to(self.store.root.resolve()))
+        except ValueError:
+            return str(path)
+
+    def listed(self, bucket: str) -> bool:
+        return self.bucket is None or bucket == self.bucket
+
+    def plan_title(self, bucket: str, stem: str, front: dict | None) -> str:
+        return str((front or {}).get("short_title") or stem)
+
+    # -- lane rules --------------------------------------------------------------------------------------------
+    def actionable(self, unmet: plan_deps.Unmet) -> bool:
+        """An unmet item the user can act on now: an outside event, or a deployed/live-checked level on a merged target."""
+        if unmet.dep.kind == "event":
+            return True
+        if unmet.dep.kind == "step" and unmet.needed_level in RECORD_LEVELS and unmet.target is not None:
+            found = self.res.lookup(*unmet.target)
+            return found is not None and found[2] >= plan_deps.RANKS["merged"]
+        return False
+
+    def lane_of(self, result: plan_deps.StepResult) -> str:
+        if result.state == "broken":
+            return "broken"
+        if result.rank in IN_FLIGHT_RANKS:
+            return "in_flight"
+        if result.state == "ready":
+            return "ready"
+        if result.unmet and all(self.actionable(u) for u in result.unmet):
+            return "waiting_on_you"
+        if result.unmet and all(u.dep.kind == "after" for u in result.unmet):
+            return "waiting_on_date"
+        return "waiting_on_step"
+
+    def unblocks(self) -> dict[plan_deps.StepKey, int]:
+        dependents: dict[plan_deps.StepKey, set[plan_deps.StepKey]] = {}
+        for dependent, deps in self.res.edges.items():
+            for dep in deps:
+                dependents.setdefault(dep, set()).add(dependent)
+        counts: dict[plan_deps.StepKey, int] = {}
+        for key in dependents:
+            seen: set[plan_deps.StepKey] = set()
+            todo = [key]
+            while todo:
+                for nxt in dependents.get(todo.pop(), ()):
+                    if nxt not in seen and nxt != key:
+                        seen.add(nxt)
+                        todo.append(nxt)
+            counts[key] = len(seen)
+        return counts
+
+    def target_name(self, result: plan_deps.StepResult, unmet: plan_deps.Unmet) -> str:
+        dep = unmet.dep
+        if dep.kind == "plan":
+            return f"{dep.bucket}/{dep.stem}"
+        bucket, stem, label = unmet.target or ("", "", "")
+        if (bucket, stem) == (result.bucket, result.stem):
+            return f"Step {label}"
+        return f"{bucket}/{stem} step {label}"
+
+    def unmet_line(self, result: plan_deps.StepResult, unmet: plan_deps.Unmet, ready: set[plan_deps.StepKey]) -> str:
+        dep = unmet.dep
+        if dep.kind == "event":
+            return f"event: {dep.text}"
+        if dep.kind == "after":
+            return f"after {dep.date} (UTC)"
+        name = self.target_name(result, unmet)
+        if dep.kind == "plan":
+            return f"{name} not finished"
+        line = f"{name} is {unmet.current_status}; needs {unmet.needed_level or plan_deps.DEFAULT_LEVEL}"
+        return line + (" (ready)" if unmet.target in ready else "")
+
+    def command(self, result: plan_deps.StepResult) -> tuple[str | None, list[str]]:
+        """`(command, detail)`: a note result goes into detail with a null command."""
+        found = self.res.lookup(result.bucket, result.stem, result.label)
+        if found is None:
+            return None, []
+        doc, step, _rank = found
+        repo = str(doc.frontmatter.get("repo") or result.bucket)
+        cmd = step_command(result.path, step, repo, self.store.plans)
+        return (None, [cmd.text]) if cmd.is_note else (cmd.text, [])
+
+    def step_entry(self, kind: str, result: plan_deps.StepResult, **extra: object) -> dict:
+        found = self.res.lookup(result.bucket, result.stem, result.label)
+        title = self.plan_title(result.bucket, result.stem, found[0].frontmatter if found else None)
+        return _entry(kind, result.bucket, result.stem, title, _step_value(result.label), result.title, **extra)
+
+    # -- build -------------------------------------------------------------------------------------------------
+    def build(self, generated_at: str) -> dict:
+        results = sorted(self.res.results, key=lambda r: (r.bucket, r.stem, _label_key(r.label)))
+        lane = {(r.bucket, r.stem, r.label): self.lane_of(r) for r in results}
+        ready = {key for key, name in lane.items() if name == "ready"}
+        counts = self.unblocks()
+        lanes: dict[str, list[dict]] = {name: [] for name in LANES}
+        step_entries: dict[str, list[dict]] = {name: [] for name in LANES}
+        for r in results:
+            key = (r.bucket, r.stem, r.label)
+            name = lane[key]
+            if name == "broken":
+                entry = self.step_entry("broken", r, path=self.rel(r.path), reason="; ".join(r.reasons))
+            elif name in ("ready", "in_flight"):
+                command, detail = self.command(r)
+                if name == "ready":
+                    detail = [f"unblocks {counts.get(key, 0)}", *detail]
+                entry = self.step_entry(name, r, detail=detail, command=command, unblocks=counts.get(key, 0) if name == "ready" else None)
+            else:
+                detail = [self.unmet_line(r, u, ready) for u in r.unmet]
+                if name == "waiting_on_you":
+                    events = any(u.dep.kind == "event" for u in r.unmet)
+                    levels = [u.needed_level for u in r.unmet if u.needed_level in RECORD_LEVELS]
+                    top = max(levels, key=plan_deps.LEVEL_ORDER.index) if levels else None
+                    entry = self.step_entry(
+                        "event" if events else "level", r, detail=detail, level=None if events else top, path=self.rel(r.path) if events else None
+                    )
+                else:
+                    kind = "date" if name == "waiting_on_date" else "step"
+                    entry = self.step_entry(kind, r, detail=detail)
+            step_entries[name].append(entry)
+        lanes["ready"] = sorted(step_entries["ready"], key=lambda e: (-e["unblocks"], e["bucket"], e["stem"], _label_key(str(e["step"]))))
+        for name in ("in_flight", "waiting_on_date", "waiting_on_step", "broken"):
+            lanes[name] = step_entries[name]
+        lanes["waiting_on_you"] = self.records(results, lane) + step_entries["waiting_on_you"]
+        manual, standalone = self.open_plans()
+        lanes["waiting_on_you"] += manual
+        lanes["standalone"] = standalone
+        record_targets = {(e["bucket"], e["stem"], str(e["step"])) for e in lanes["waiting_on_you"] if e["kind"] == "record"}
+        lanes = {name: [e for e in entries if self.listed(e["bucket"])] for name, entries in lanes.items()}
+        graphs = self.graphs(results, lane, ready, record_targets, lanes)
+        waiting = sum(1 for e in lanes["waiting_on_you"] if e["kind"] in ("event", "level")) + len(lanes["waiting_on_date"]) + len(lanes["waiting_on_step"])
+        summary = {"ready": len(lanes["ready"]), "in_flight": len(lanes["in_flight"]), "waiting": waiting, "broken": len(lanes["broken"])}
+        return {"generated_at": generated_at, "summary": summary, "lanes": lanes, "graphs": graphs}
+
+    # -- graphs ------------------------------------------------------------------------------------------------
+    def graphs(
+        self,
+        results: list[plan_deps.StepResult],
+        lane: dict[plan_deps.StepKey, str],
+        ready: set[plan_deps.StepKey],
+        record_targets: set[plan_deps.StepKey],
+        lanes: dict[str, list[dict]],
+    ) -> list[dict]:
+        """One dependency graph per open master with pending steps, for the masters of the listed bucket."""
+        entry_of: dict[plan_deps.StepKey, str] = {}
+        for name in LANES:
+            for e in lanes[name]:
+                if e["step"] is not None:
+                    entry_of.setdefault((e["bucket"], e["stem"], str(e["step"])), entry_id(e))
+        by_key = {(r.bucket, r.stem, r.label): r for r in results}
+        masters: dict[plan_deps.PlanKey, list[plan_deps.StepResult]] = {}
+        for r in results:
+            masters.setdefault((r.bucket, r.stem), []).append(r)
+        out: list[dict] = []
+        for (bucket, stem), steps in sorted(masters.items()):
+            if not self.listed(bucket):
+                continue
+            wanted: dict[tuple[plan_deps.StepKey, plan_deps.StepKey], int] = {}
+            for r in steps:
+                for dep in r.deps:
+                    target = self.dep_target(bucket, stem, dep)
+                    here = (r.bucket, r.stem, r.label)
+                    if target is None or target == here or self.res.lookup(*target) is None:
+                        continue
+                    rank = plan_deps.LEVEL_MIN[dep.level or plan_deps.DEFAULT_LEVEL]
+                    wanted[(target, here)] = max(rank, wanted.get((target, here), 0))
+            keys = {(r.bucket, r.stem, r.label) for r in steps} | {k for pair in wanted for k in pair}
+            doc = self.res.lookup(bucket, stem, steps[0].label)
+            title = self.plan_title(bucket, stem, doc[0].frontmatter if doc else None)
+            nodes = [self.graph_node(k, (bucket, stem), by_key, lane, ready, record_targets, entry_of) for k in sorted(keys, key=_node_order(bucket, stem))]
+            hidden = _reduced(wanted)
+            edges = [
+                {
+                    "from": _node_id(src, (bucket, stem)),
+                    "to": _node_id(dst, (bucket, stem)),
+                    "level": _LEVEL_BY_RANK[rank] if _LEVEL_BY_RANK[rank] in RECORD_LEVELS else None,
+                    "drawn": (src, dst) not in hidden,
+                }
+                for (src, dst), rank in sorted(wanted.items())
+            ]
+            out.append({"bucket": bucket, "stem": stem, "title": title, "nodes": nodes, "edges": edges})
+        return out
+
+    @staticmethod
+    def dep_target(bucket: str, stem: str, dep: plan_deps.Dep) -> plan_deps.StepKey | None:
+        if dep.kind != "step" or dep.label is None:
+            return None
+        if dep.bucket and dep.stem:
+            return (dep.bucket, dep.stem, dep.label)
+        return (bucket, stem, dep.label)
+
+    def graph_node(
+        self,
+        key: plan_deps.StepKey,
+        master: plan_deps.PlanKey,
+        by_key: dict[plan_deps.StepKey, plan_deps.StepResult],
+        lane: dict[plan_deps.StepKey, str],
+        ready: set[plan_deps.StepKey],
+        record_targets: set[plan_deps.StepKey],
+        entry_of: dict[plan_deps.StepKey, str],
+    ) -> dict:
+        bucket, stem, label = key
+        found = self.res.lookup(*key)
+        result = by_key.get(key)
+        doc = found[0] if found else None
+        step_title = result.title if result else (found[1].title if found else "")
+        status = plan_deps.status_word(result.status if result else (found[1].status if found else None))
+        rank = result.rank if result else (found[2] if found else 0)
+        name = lane.get(key)
+        if name in ("broken", "in_flight", "ready"):
+            state = name
+        elif name == "waiting_on_you" or key in record_targets:
+            state = "you"
+        elif rank >= plan_deps.RANKS["merged"]:
+            state = "done"
+        else:
+            state = "waiting"
+        unmet: list[str] = []
+        if result is not None:
+            unmet = list(result.reasons) if name == "broken" else [self.unmet_line(result, u, ready) for u in result.unmet]
+        external = (bucket, stem) != master
+        text = f"{label} {step_title}".strip()
+        plan_title = self.plan_title(bucket, stem, doc.frontmatter if doc else None)
+        return {
+            "id": _node_id(key, master),
+            "label": f"{plan_title} · {text}" if external else text,
+            "step": _step_value(label),
+            "title": step_title,
+            "state": state,
+            "status": status,
+            "external": external,
+            "bucket": bucket,
+            "stem": stem,
+            "unmet": unmet,
+            "entry": entry_of.get(key),
+        }
+
+    def records(self, results: list[plan_deps.StepResult], lane: dict[plan_deps.StepKey, str]) -> list[dict]:
+        """Lane 3(a): one entry per merged target a pending dependent needs at deployed/live-checked, at the highest level needed."""
+        needed: dict[plan_deps.StepKey, dict[plan_deps.StepKey, str]] = {}
+        for r in results:
+            if lane[(r.bucket, r.stem, r.label)] == "broken":
+                continue
+            for u in r.unmet:
+                if u.dep.kind != "step" or u.needed_level not in RECORD_LEVELS or u.target is None:
+                    continue
+                found = self.res.lookup(*u.target)
+                if found is None or not (plan_deps.RANKS["merged"] <= found[2] < plan_deps.LEVEL_MIN[u.needed_level or ""]):
+                    continue
+                dependent = (r.bucket, r.stem, r.label)
+                best = needed.setdefault(u.target, {}).get(dependent)
+                if best is None or plan_deps.LEVEL_ORDER.index(u.needed_level or "") > plan_deps.LEVEL_ORDER.index(best):
+                    needed[u.target][dependent] = u.needed_level or ""
+        out: list[dict] = []
+        for target in sorted(needed, key=lambda k: (k[0], k[1], _label_key(k[2]))):
+            found = self.res.lookup(*target)
+            if found is None:
+                continue
+            doc, step, _rank = found
+            by = needed[target]
+            top = max(by.values(), key=plan_deps.LEVEL_ORDER.index)
+            detail = [f"needed {level} by {dep[1]} step {dep[2]}" for dep, level in sorted(by.items(), key=lambda kv: (kv[0][0], kv[0][1], _label_key(kv[0][2])))]
+            command = f"make plan-step-status PLAN={target[0]}/{target[1]} STEP={target[2]} TO={top}"
+            title = self.plan_title(target[0], target[1], doc.frontmatter)
+            out.append(_entry("record", target[0], target[1], title, _step_value(target[2]), step.title, detail=detail, command=command, level=top))
+        return out
+
+    def open_plans(self) -> tuple[list[dict], list[dict]]:
+        """(manual post-merge entries for lane 3(c), standalone entries): both scan the open plans of the whole store."""
+        docs = []
+        linked: set[Path] = set()
+        for bucket, state, _topic, path in self.index:
+            if state != "open":
+                continue
+            doc = plan_parse.parse_plan(path)
+            reason = plan_parse.reconcile_skip_reason(doc, path)
+            steps: list[plan_parse.Step] = []
+            if reason is None:
+                try:
+                    lines = path.read_text(encoding="utf-8").splitlines()
+                except (OSError, UnicodeDecodeError):
+                    lines = []
+                steps = sorted([*doc.steps, *plan_deps.lettered_steps(lines)], key=lambda s: s.start)
+                for step in steps:
+                    if step.sub_plan_link and step.sub_plan_link != "none":
+                        found = plan_parse.resolve_link(path, step.sub_plan_link)
+                        if found.path is not None:
+                            linked.add(found.path.resolve())
+            docs.append((bucket, path, doc, reason, steps))
+        manual: list[dict] = []
+        standalone: list[dict] = []
+        for bucket, path, doc, reason, steps in docs:
+            title = self.plan_title(bucket, path.stem, doc.frontmatter)
+            if reason is None:
+                for step in steps:
+                    rank = plan_deps.status_rank(step.status, bucket in self.no_pr)
+                    count = sum(1 for b in step.boxes if b.state == "manual-post-merge")
+                    if plan_deps.RANKS["merged"] <= rank < plan_deps.MOVED_RANK and count:
+                        manual.append(self.manual_entry(bucket, path, title, _step_value(str(step.n)), step.title, count))
+            elif reason == "not-master" and not doc.legacy:
+                if doc.finished is True:
+                    count = sum(1 for s in doc.steps for b in s.boxes if b.state == "manual-post-merge")
+                    count += sum(1 for b in doc.stray_boxes if b.state == "manual-post-merge")
+                    if count:
+                        manual.append(self.manual_entry(bucket, path, title, None, "", count))
+                if doc.effective_type == "plan" and path.resolve() not in linked:
+                    repo = doc.frontmatter.get("repo") or bucket
+                    branch = doc.frontmatter.get("branch")
+                    if doc.finished is True:
+                        command = f"/git-push {repo}:{branch}" if branch else "/git-push"
+                    else:
+                        command = f"/run-plan {bucket}/{path.stem}"
+                    standalone.append(_entry("standalone", bucket, path.stem, title, None, command=command, path=self.rel(path)))
+        return sorted(manual, key=_entry_order), sorted(standalone, key=_entry_order)
+
+    def manual_entry(self, bucket: str, path: Path, title: str, step: int | str | None, step_title: str, count: int) -> dict:
+        noun = "box" if count == 1 else "boxes"
+        return _entry("manual", bucket, path.stem, title, step, step_title, detail=[f"{count} unticked (manual, post-merge) {noun}"], path=self.rel(path))
+
+
+def board_data(plans_dir: Path, today: datetime.date, bucket: str | None = None) -> dict:
+    """The board as plain data (summary + lanes); pure, no subprocess. `plans_dir` is scanned wherever it is named."""
+    store = Store(plans_dir.parent)
+    store.plans = plans_dir
+    return _board_of(store, today, bucket)
+
+
+def _board_of(store: Store, today: datetime.date, bucket: str | None) -> dict:
+    now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    return _Board(store, today, bucket).build(now)
+
+
+def render_board(data: dict) -> list[str]:
+    """The text board: the summary line first, then each non-empty lane as `HEADING (count)` and its entries."""
+    lanes = data["lanes"]
+    if not any(lanes[name] for name in LANES):
+        return ["Nothing open."]
+    s = data["summary"]
+    out = [f"READY {s['ready']} | IN FLIGHT {s['in_flight']} | WAITING {s['waiting']} | BROKEN {s['broken']}"]
+    for name in LANES:
+        entries = lanes[name]
+        if not entries:
+            continue
+        out += ["", f"{LANE_HEADINGS[name]} ({len(entries)})"]
+        for e in entries:
+            if e["kind"] == "broken":
+                out.append(f"  {e['path']}: step {e['step']}: {e['reason']}")
+                continue
+            head = f"  {e['bucket']}  {e['stem']}"
+            if e["step"] is not None:
+                head += f" step {e['step']} {e['step_title']}"
+            elif e["kind"] == "standalone" and e["title"] != e["stem"]:
+                head += f" {e['title']}"
+            out.append(head)
+            out += [f"    {line}" for line in e["detail"]]
+            if e["path"] and e["kind"] in ("event", "manual", "standalone"):
+                out.append(f"    {e['path']}")
+            if e["command"]:
+                out.append(f"    {e['command']}")
+    return out
+
+
+def cmd_board(store: Store, args: argparse.Namespace) -> int:
+    bucket = store.bucket_for(args.repo) if args.repo else None
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    print("\n".join(render_board(_board_of(store, today, bucket))))
+    return OK
 
 
 def cmd_next(store: Store, args: argparse.Namespace) -> int:
@@ -944,6 +1506,17 @@ def cmd_reconcile(store: Store, args: argparse.Namespace) -> int:
                 continue
             for plan in store.plan_files(topic):
                 rec.reconcile_master(plan)
+        # A master in another bucket (e.g. the stronghold's app-hosting-platform) can hold phases whose sub-plans live
+        # in this one; reconcile those masters too, or finishing the sub-plan never reaches them.
+        for other in store.buckets(None):
+            if other == bucket:
+                continue
+            for topic in store.topics(other, state):
+                if args.topic and topic.name != args.topic:
+                    continue
+                for plan in store.plan_files(topic):
+                    if rec.links_into(plan, bucket):
+                        rec.reconcile_master(plan)
     rec.flush()
     if args.merged and not args.dry_run and rec.lookups_ok:
         lines = next_actions(store, bucket, args.repo, args.topic)
@@ -990,6 +1563,8 @@ def build_parser() -> argparse.ArgumentParser:
     nxt = sub.add_parser("next")
     nxt.add_argument("repo")
     nxt.add_argument("topic", nargs="?")
+    board = sub.add_parser("board")
+    board.add_argument("repo", nargs="?")
     backfill = sub.add_parser("backfill")
     backfill.add_argument("--dry-run", action="store_true")
     backfill.add_argument("--only", choices=plan_backfill.RULES)
@@ -1007,6 +1582,7 @@ COMMANDS = {
     "sweep": cmd_sweep,
     "reconcile": cmd_reconcile,
     "next": cmd_next,
+    "board": cmd_board,
     "backfill": cmd_backfill,
     "review-topic": cmd_review_topic,
 }

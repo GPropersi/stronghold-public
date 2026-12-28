@@ -111,6 +111,8 @@ interactive approval *every time it runs*, dozens of times across N parts. So:
 
 ## Workflow
 
+Every ending of this skill (a STOP and report, a declined split, the finished split) goes to 6f for its result record, once the plan file is known.
+
 ### 1. Preconditions and provenance capture
 
 Everything that must be recorded **before** any branch is cut, because cutting destroys it. Every
@@ -318,6 +320,31 @@ when it prints nothing). R has no branch and no PR; Step 6d walks it after the l
 unread in the plan, and both surfaced later as production failures. Options: **accept** / **adjust the
 boundaries** (re-run 2b with the correction) / **abort**. **Never cut a branch before acceptance.**
 
+**Chain policy for 2d (once, as its own Bash call, before the question).** A stage chain may have launched
+this session. Ask it, with `<repo>` the `Plans bucket` value and `<plan-name>` the plan resolved in 1a:
+
+```
+~/code/.claude/scripts/stage-chain.sh policy <repo>/<plan-name>
+```
+
+Decide from the exit code and stdout only; on any error (timeout, signal, other exit code) run it once
+more before concluding. **Exit 0 with one JSON object whose `accept_split` is exactly `true`:** the chain
+accepts the parts and nobody is asked. Write the manifest (2e) with the line `accepted by chain` under
+the table and go on. **Ask exactly as today** (the `AskUserQuestion` above, unchanged) in every other
+case: exit 1 (a manual `/split-pr`), `accept_split` missing or not `true`, or an error after the retry.
+Even with exit 0 and `accept_split` true, **ask instead** in these two cases (never for the number of
+parts: the user approved every size on 2026-12-27, and a `split_max_parts` key from an older chain means nothing); a
+**failed sum check** (2c's file coverage, or the parts' file and line counts not adding up to the
+original diff, even after the planner retried); **boundaries changed after the
+first push** (a resumed run whose proposed parts differ from the manifest's rows that are already
+`pushed` or `merged`). Because nobody saw 2d, the chain's notice must carry what 2d would have shown:
+after the manifest is written, print one block with the parts list (merge order, files and lines), the
+number of staging deploys it causes (one per merged part), and R's manual rollout items (or `none`), and
+write the same three things into the hand-back text of the first part's PR. The chain sends the user a
+notice from part 1's `waiting-merge` record, so that record's `--reason` (5h-ui, 6f) is, for part 1 only,
+a short plain line (under 150 characters) of the form `<N> parts: <part names>; <N> staging deploys; manual
+rollout: <step numbers or none>`.
+
 **2e. Write the accepted split to `<plan-dir>/split/split-manifest.md`** with the Write tool — a
 durable record, because this skill spans N CI waits and N human merges and each `/loop` tick is a
 fresh, context-free prompt. One row per part, in merge order, with exactly this schema:
@@ -334,6 +361,9 @@ fresh, context-free prompt. One row per part, in merge order, with exactly this 
 - Below the table, add a `## Manual rollout` section listing R's items as `step N (plan line L): <first
   line of the item>`, or `none`. It is an index, not a second checklist: ticks go in the plan only.
   R never gets a table row, so the `status` resume logic is unchanged.
+- Add this line under the table, verbatim: `Every part, before its hand-back: 5h-ui judgment, screenshots,
+  waiting-merge record, record check (5h).` *Why:* the manifest is re-read after a compaction, the skill text
+  is not; a real 4-part split wrote part 1's record and forgot the other three, which stops a live chain.
 - Write each part's `<part>.paths` pathspec file into the **durable** `<plan-dir>/split/` folder —
   **not** `tmp/`, and not `/tmp/claude/` — so a resumed run can re-locate it after a fresh context
   starts. `pathspec-file-path` records that path.
@@ -452,7 +482,7 @@ does not persist in a subagent.
   with nothing chained or piped** (rule `ops: all`, so even a pipe is denied). The bot script needs **no**
   `dangerouslyDisableSandbox` — it is sandbox-excluded; only the `Bot identity: n/a` SSH fallback does. §4.
   If the gate is killed for low memory, poll `make -C ~/code wt-capacity REPO=<repo-dir>` until
-  `suites_ceiling` > 0 and relaunch it without asking (standing authorization, same rule as `/git-push` Step 7d).
+  `suites_ceiling` > 0 and relaunch it without asking (standing authorization, same rule as `/git-push` Step 7d), except exit 90 = too big alone (preempted again while running alone), which is a STOP.
 - **5d. Open the PR** with the part's scope in title and body, a link to the original PR, a
   `Split from #<original>` line, and a **`Plan-Steps:`** header carrying the manifest's `plan-steps`
   cell **verbatim** — a comma-separated list of step numbers, never a contiguous `A-B of N` range, and
@@ -484,7 +514,26 @@ does not persist in a subagent.
   `gh-log-fetch.sh`, which exists to survive the sandbox's `~/.cache/gh` denial — run it from `~/code`
   with a **mandatory** `--repo <Repo slug>`, prefixed `GH_TOKEN_GENERATOR=<token-generator>` only when
   the seam differs from the wrapper's own resolution order. §7.
-- **5h. Hand back to the user for the merge** — merging is the human's call; the skill resumes from the
+- **5h-ui. Judge each part's UI change before the hand-back (manual splits too).** Judge the part's
+  diff (`git diff origin/<default-branch>...HEAD` in the part worktree) with the one shared question in
+  `~/code/.claude/ui-change-check.md` (read it and the diff; judge by meaning, not file type), by one
+  read-only subagent (`model: sonnet`) that returns exactly `ui_change: yes|no|unsure` and `ui_reason:
+  <one plain sentence: what a person will or will not notice>`; a missing or malformed answer is
+  `unsure`, and `unsure` counts as `yes`. A reason that only names files, folders or languages is
+  malformed: ask once more, then use `unsure`. For
+  `yes` or `unsure`, capture desktop and mobile screenshots per `/git-push` Step 9b and send them per
+  Step 11 (`SendUserFile` first; when absent, print the `<plan-dir>/screenshots/` path instead) **before**
+  the hand-back. For `no` the status is `not-ui`. The user's own `/git-push` was the go-ahead for the
+  split, so no second wait is added. Then write the part's `waiting-merge` record (the command is in 6f's
+  per-part bullet), as its own Bash call, once the PR is open and green and its manifest row is `pushed`.
+  A part judged `yes` or `unsure` never gets this record without `captured` or `missing:<reason>` (the
+  writer refuses it). The record binds to the part branch and the PR head. A failed write changes
+  nothing else; no record means a chain stops, never that it continues.
+- **5h. Check the record, then hand back to the user for the merge.** With a plan file, first run
+  `~/code/.claude/scripts/stage-result.sh check <repo>/<plan-name> --stage split-pr --json` as its own Bash
+  call: the newest record must be `waiting-merge` for **this** part's PR number. If it is not, do 5h-ui now
+  and check once more; if it still is not, say so in one line and hand back anyway. Every part needs its
+  own record, not only the first. Merging is the human's call; the skill resumes from the
   manifest. Then **confirm the merge programmatically** (`pr-state.sh <repo-dir> <part-PR#>`, read its
   `VERDICT:` line; it also records the PR in the plans' `pr_done:`, which 5i's sync publishes. Fallback
   `git cherry origin/<default-branch> <part-branch>`) and only then write `merged` into
@@ -528,12 +577,18 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   so without it the reconcile finds no merged PR and leaves the master at "done — awaiting merge".
   Then close out the manifest and finish the plan's own bookkeeping, **when every plan step is verifiably
   done** (never assume): tick a "split the PR" to-do the plan carries (this split fulfils it), set
-  `finished: true` (only after 6d leaves no unticked, undeferred manual item), and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
-  **update the master plan** if the plan is a phase of one: run `make plan-reconcile REPO=<repo> MERGED=1`
-  (it ticks the step's boxes and writes `merged — PRs #A–#B (date, sha)`; a plan not yet `finished: true`
-  is skipped; exit 6 = a plan file was locked and skipped: non-fatal, rerun is safe). Fall back to disposition §3's manual `**Status:**` edit only if it cannot (also fix a stale
-  `**Status:**` on an earlier phase this one `Depends on` only if its merge is verifiable). Finally
-  **sync** via 1g's five-call sequence. §3-§4.
+  `finished: true` **in the plan's `## Status` section** (the line the lifecycle reads, never a new
+  frontmatter key; only after 6d leaves no unticked, undeferred manual item), and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
+  close the topic by which kind of plan it is:
+  - **A phase of a master plan:** run `make plan-reconcile REPO=<repo-dir> MERGED=1`
+    (it ticks the step's boxes and writes `merged — PRs #A–#B (date, sha)`; a plan not yet `finished: true`
+    is skipped; exit 6 = a plan file was locked and skipped: non-fatal, rerun is safe; a status already `deployed` or `live-checked` is kept, never rewritten back to `merged`). Fall back to disposition §3's manual `**Status:**` edit only if it cannot (also fix a stale
+    `**Status:**` on an earlier phase this one `Depends on` only if its merge is verifiable).
+  - **A standalone plan (no master):** `plan-reconcile` does not apply (it reports `no master step found`).
+    From `~/code` run `.claude/scripts/plan-lifecycle.sh complete <repo-dir> <topic>`, which verifies
+    `finished: true` and `git mv`s the topic to `completed/` (exit 3 = not finishable: read its reason).
+
+  Finally **sync** via 1g's five-call sequence. §3-§4.
 - **6d. Walk the manual rollout (R) before reporting the split done.** Rerun 2d's `grep` on the plan
   (it is the source of truth; the manifest's `## Manual rollout` section is only the index). Take the
   items in plan order:
@@ -545,12 +600,45 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   - **Tick the plan box only with evidence** (command output, a run URL, the user's confirmation),
     citing it on the item. This is the one plan-checkbox edit §3 allows. An item the user postpones
     becomes `- [~]` only with their agreement.
-  - Sync, then hand back with every item still open listed as `waiting on you: step N: <item>`.
+  - Sync, write the 6f result record, then hand back with every item still open listed as `waiting on you: step N: <item>`.
     The plan is not `finished: true` while any R item is unticked and not deferred.
 - **6e. Warn about the one-PR assumptions** when handing back: parts go strictly **one at a time** (one
   fixed-name topic `tmp/`, shared and wiped); `/pr-review` usually lands on a picker where **"Skip plan
   conformance"** is right, and flags every step missed if a plan *is* resolved; `/git-push`'s
   plan-`branch:` prompt gets **"push anyway and update `branch:`"**. Fix: a tracked companion. §5-§6.
+
+- **6f. Result record (after 6d's final sync, just before the hand-back text; also the one place every other ending of this skill is recorded).** The record is written after the sync so it also proves the sync finished. Manual runs write it too; it does nothing without a chain. Run it as its own Bash call, with `<repo>` the `Plans bucket` value and `<plan-name>` the basename of the plan file resolved in 1a. Write the one that matches how the run ended:
+  - **Every part merged and Step 6 finished with no manual-rollout item left waiting on the user:**
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result split-complete --plan <repo>/<plan-name> --reason "<one line: every part merged and closed out>" --open-items 0
+    ```
+
+  - **Step 6 finished but 6d left `<N>` items `waiting on you`** (a `split-complete` record cannot carry open items):
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result needs-user --plan <repo>/<plan-name> --reason "<one line: N manual rollout items wait on the user>" --open-items <N>
+    ```
+
+  - **The user declined the parts in 2d** (chose abort, or left the split unaccepted):
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result needs-user --plan <repo>/<plan-name> --reason "<one line: the user declined the proposed parts>"
+    ```
+
+  - **A part that is green and waits for its merge** (written by 5h-ui for every part, in manual splits too, never at the end of the skill; `<part>` is the manifest row's part and the row's `status` is already `pushed`):
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result waiting-merge --plan <repo>/<plan-name> --reason "<one line: part N of M is green and waits for the merge>" --pr <part-PR#> --part <part> --ui-change <yes|no|unsure> --ui-reason "<the one-line reason>" --screenshots "<captured|not-ui|missing:reason>"
+    ```
+
+  - **Any STOP and report** (a failed check, a red local gate, a sync SHA mismatch, the union invariant not holding, CI not green, a missing seam key) once the plan file is known:
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+    ```
+
+  A declined 6b branch-delete question is not an end of the split (the split is already complete) and changes nothing here. No record on a split with no plan file, on a STOP before 1a resolved the plan, and on the per-part hand-back for a merge in 5h (that `waiting-merge` record comes with the UI judgment in 5h-ui, not here); the absence of a record means a chain stops. Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example a manifest row not `merged`): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
 
 ## References
 

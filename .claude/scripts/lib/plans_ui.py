@@ -10,6 +10,9 @@ are held and reported separately). Fail closed: every path that is read must res
 plans_dir; names the detail URL could not address are skipped; internal frontmatter keys
 (github_issue_node_id, worktree) are never emitted.
 
+GET /api/board[?repo=<bucket>] serves plan_lifecycle.board_data (lanes, summary, one dependency graph per open
+master; pure, no subprocess; an unknown bucket or any other query is a 400).
+
 GET /api/activity serves plan_activity.build_feed (newest-first timeline; no query string accepted). The
 feed is read from the append-only plans/activity.jsonl once its .ready sidecar exists; plan_activity's fixed-argv
 read-only `git log` (single-flight, 20 s deadline, failures negative-cached) remains only on the not-ready/missing-log
@@ -22,6 +25,7 @@ The second half is the read-only HTTP layer (make_server / main): GET and HEAD o
 from __future__ import annotations
 
 import argparse
+import datetime
 import ipaddress
 import json
 import os
@@ -44,7 +48,7 @@ import plan_pr_link
 
 STATES = plan_parse.STATES
 NON_BRANCHES = plan_lifecycle.NON_BRANCHES
-DONE_WORDS = ("done", "merged", "moved")
+DONE_WORDS = ("done", "merged", "deployed", "live-checked", "moved")
 MASTER_KINDS = plan_naming.MASTER_KINDS
 _valid_segment = plan_naming.valid_segment
 _title = plan_naming.title
@@ -52,11 +56,7 @@ _kind = plan_naming.kind
 
 
 def _inside(path: Path, root: Path) -> bool:
-    try:
-        path.resolve().relative_to(root)
-    except (OSError, RuntimeError, ValueError):
-        return False
-    return True
+    return plan_lifecycle.inside(path, root)
 
 
 def _children(directory: Path) -> list[Path]:
@@ -470,6 +470,21 @@ def _detail_response(plans_dir: Path, rest: str) -> Response:
     return _json_response(detail)
 
 
+def _board_response(plans_dir: Path, query: str) -> Response:
+    """`/api/board[?repo=<bucket>]`: the lanes and graphs of `plan_lifecycle.board_data`; an unknown bucket is a 400."""
+    params = parse_qs(query, keep_blank_values=True)
+    if set(params) - {"repo"} or len(params.get("repo", [])) > 1:
+        return error_response(400, "bad query")
+    bucket = params["repo"][0] if "repo" in params else None
+    if bucket is not None:
+        root = plans_dir.resolve()
+        known = _valid_segment(bucket) and _is_dir(plans_dir / bucket) and _inside(plans_dir / bucket, root)
+        if not known:
+            return error_response(400, "bad repo")
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    return _json_response(plan_lifecycle.board_data(plans_dir, today, bucket))
+
+
 _WARNED_BAD_LINES: set = set()
 
 
@@ -504,6 +519,8 @@ def handle_get(plans_dir: Path, page_path: Path, target: str, log_path: Path | N
             feed = plan_activity.build_feed(plans_dir, log_path, stats)
             _warn_bad_lines(log_path, stats.get("bad", 0))
             return _json_response(feed)
+        if path == "/api/board":
+            return _board_response(plans_dir, query)
         if path.startswith(DETAIL_PREFIX):
             return _detail_response(plans_dir, path[len(DETAIL_PREFIX) :])
     except Exception:  # noqa: BLE001 - never leak a traceback to the client

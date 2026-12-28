@@ -2,6 +2,12 @@
 """Stamp a plan step's start or finish with the real clock time, safely.
 
 Usage: plan_mark.py <repo>/<plan> start|done <N>
+       plan_mark.py <repo>/<plan> deployed|live-checked <N|6b>
+
+`deployed`/`live-checked` rewrite step N's first Status word (a merged step becomes `deployed — PR #1 (…); deployed
+YYYY-MM-DD`), stamping the local date; N may be lettered (`6b`). They print `recorded …` (exit 0), `already …`
+(exit 0, no write, rank already at or above the verb) or exit 7 `not merged yet` (rank below merged, no write). No
+activity record is written: the dated suffix is the record. A numbered step never reads its lettered child's Status.
 
 Adds `**Started:** <ts>` / `**Done:** <ts>` (ISO-8601 local time with offset, seconds) to step N of the plan
 `$PLANS_DIR/<repo>/{open,completed}/<topic>/<plan>.md` (open/ wins; PLANS_DIR default <stronghold>/plans).
@@ -10,7 +16,7 @@ exclusive flock on $PLAN_MARK_LOCK (default /tmp/claude/plan-mark.lock, 10 s bou
 Stdout: `marked <verb> step N` or `already marked <verb> step N`, plus `; rolled up to <repo>/<master> step M` when
 `start` also wrote the master step (the sub-plan's `**Master plan:**` backref; retried on every `start`).
 Exit: 0 ok | 2 usage | 3 malformed existing stamp | 4 plan or step not found | 5 ambiguous plan name |
-6 lock timeout or lock/temp/chmod/replace OSError.
+6 lock timeout or lock/temp/chmod/replace OSError | 7 not merged yet (deployed/live-checked only; 3 does not apply).
 """
 
 from __future__ import annotations
@@ -20,12 +26,15 @@ import re
 import sys
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import plan_activity_log  # noqa: E402
+import plan_deps  # noqa: E402
 import plan_naming  # noqa: E402
 import plan_parse  # noqa: E402
+import wf_lint_base as base  # noqa: E402
 from plan_lock import (  # noqa: E402,F401  (re-exported: plan_mark.locked_rewrite, .LockError, ... stay valid)
     DEFAULT_LOCK,
     LOCK_ENV,
@@ -38,6 +47,7 @@ from plan_lock import (  # noqa: E402,F401  (re-exported: plan_mark.locked_rewri
 )
 
 VERBS = ("start", "done")
+RECORD_VERBS = ("deployed", "live-checked")
 LABELS = {"start": "Started", "done": "Done"}
 SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 FIELD_RES = (plan_parse.SUBPLAN_RE, plan_parse.BRANCH_RE, plan_parse.STATUS_RE)
@@ -79,9 +89,14 @@ def resolve_plan(plans_dir: Path, spec: str) -> Path:
     raise PlanNotFound(f"plan not found: {spec} (looked under {plans_dir}/{repo}/{{open,completed}}/<topic>/)")
 
 
-def _find_step(lines: list[str], n: int) -> tuple[int, int]:
-    """Return (heading index, end index exclusive) of step N, mirroring parse_plan's fence/Progress exclusions."""
+def _find_step(lines: list[str], n: int | str, lettered_aware: bool = False) -> tuple[int, int]:
+    """Return (heading index, end index exclusive) of step N, mirroring parse_plan's fence/Progress exclusions.
+
+    `n` is an int (numbered step) or a lettered label such as `6b` (ends at the next `###`). With `lettered_aware`, a
+    numbered step's range also ends at its first lettered heading, so a parent never reads its child's fields.
+    """
     _front, body_start = plan_parse._split_frontmatter(lines)
+    lettered_target = isinstance(n, str)
     fence: str | None = None
     section = ""
     start: int | None = None
@@ -99,13 +114,23 @@ def _find_step(lines: list[str], n: int) -> tuple[int, int]:
         if H2_RE.match(line):
             section = line[2:].strip().lower()
             boundary = True
-        elif section != "progress tracking" and plan_parse.STEP_PREFIX_RE.match(line):
-            found = plan_parse.STEP_RE.match(line)
-            if found:
+        elif section != "progress tracking":
+            if lettered_target:
+                if plan_parse.STEP_HEADING_RE.match(line):
+                    boundary = True
+                    found = plan_parse.LETTERED_STEP_RE.match(line)
+                    if start is None and found and found.group(1) == n:
+                        start = index
+                        continue
+            elif plan_parse.STEP_PREFIX_RE.match(line):
+                found = plan_parse.STEP_RE.match(line)
+                if found:
+                    boundary = True
+                    if start is None and int(found.group(1)) == n:
+                        start = index
+                        continue
+            elif lettered_aware and plan_parse.LETTERED_STEP_RE.match(line):
                 boundary = True
-                if start is None and int(found.group(1)) == n:
-                    start = index
-                    continue
         if boundary and start is not None:
             return start, index
     if start is None:
@@ -312,6 +337,53 @@ def _set_status(text: str, n: int, value: str) -> str:
     return "\n".join(lines)
 
 
+class NotMergedYet(ValueError):
+    """The step's status rank is below merged, so deployed/live-checked cannot be recorded."""
+
+
+class AlreadyRecorded(Exception):
+    """The step is already at or above the verb; the message is its current status word (`moved` included)."""
+
+
+def record_status(text: str, label: int | str, verb: str, no_pr: bool, today: str) -> str:
+    """Return text with step `label`'s first Status word replaced by `verb` and `; <verb> <today>` appended.
+
+    Raises AlreadyRecorded (the step is already at or above `verb`; nothing to write), PlanNotFound (no such step) and
+    NotMergedYet (rank below merged, or no Status line at all). A numbered step's range ends at its first lettered
+    heading, so a lettered child's Status is never read or rewritten through its parent.
+    """
+    lines = text.split("\n")
+    head, end = _find_step(lines, label, lettered_aware=True)
+    fence: str | None = None
+    status_at: int | None = None
+    for index in range(head + 1, end):
+        line = lines[index]
+        fenced = plan_parse.FENCE_RE.match(line)
+        if fence is not None:
+            if fenced and fenced.group(1)[0] == fence[0] and len(fenced.group(1)) >= len(fence):
+                fence = None
+            continue
+        if fenced:
+            fence = fenced.group(1)
+            continue
+        if plan_parse.STATUS_RE.match(line):
+            status_at = index
+            break
+    if status_at is None:
+        raise NotMergedYet(f"step {label} has no Status line")
+    value = plan_parse.STATUS_RE.match(lines[status_at]).group(1)  # type: ignore[union-attr]
+    rank = plan_deps.status_rank(value, no_pr)
+    if rank >= plan_deps.RANKS[verb]:
+        found = plan_deps.STATUS_WORD_RE.match(value.strip().lower())
+        raise AlreadyRecorded(found.group(0) if found else verb)
+    if rank < plan_deps.RANKS["merged"]:
+        raise NotMergedYet(f"step {label} is not merged yet (status: {value or 'empty'})")
+    word = plan_deps.STATUS_WORD_RE.match(value.lower())
+    rest = value[word.end():] if word else value  # rank >= merged means a status word matched
+    lines[status_at] = f"**Status:** {verb}{rest}; {verb} {today}"
+    return "\n".join(lines)
+
+
 def roll_up(sub_path: Path) -> str | None:
     """Copy the sub-plan's earliest `**Started:**` to its master step (and flip todo -> in-progress).
 
@@ -377,11 +449,116 @@ def _roll_up(sub_path: Path) -> tuple[str, Path, int] | None:
     return f"{master.parents[2].name}/{master.stem} step {outcome['step']}", master, int(str(outcome["step"]))
 
 
+def _record(path: Path, spec: str, verb: str, label: str) -> int:
+    """`deployed`/`live-checked`: rewrite the step's Status under the lock (exit 0, 4, 6, 7)."""
+    target: int | str = int(label) if label.isdigit() else label
+    root = default_plans_dir().parent
+    no_pr = path.parents[2].name in set(base.load_config(root)["fixed_buckets"].values())
+    today = datetime.now().date().isoformat()
+    try:
+        locked_rewrite(path, lambda text: record_status(text, target, verb, no_pr, today))
+    except AlreadyRecorded as err:
+        print(f"already {err} step {label} of {spec}")
+        return 0
+    except NotMergedYet as err:
+        print(f"plan-mark: not merged yet: {err}", file=sys.stderr)
+        return 7
+    except PlanNotFound as err:
+        print(f"plan-mark: {err} {path}", file=sys.stderr)
+        return 4
+    except FileNotFoundError as err:
+        print(f"plan-mark: plan vanished: {err}", file=sys.stderr)
+        return 4
+    except LockError as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 6
+    print(f"recorded {verb} step {label} of {spec}")
+    return 0
+
+
+class DependsRewrite(NamedTuple):
+    """One approved Depends-on change: `old` is the exact line the diff showed, or None for an insertion."""
+
+    label: str
+    old: str | None
+    new: str
+
+
+class DependsApply(NamedTuple):
+    applied: list[str]  # step labels written
+    skipped: list[tuple[str, str]]  # (step label, reason): left untouched, needs a second diff round
+
+
+def _depends_positions(lines: list[str], head: int, end: int) -> tuple[int | None, int | None]:
+    """(first `**Depends on:**` index, first `**Branch:**` index) inside lines[head:end], outside code fences."""
+    fence: str | None = None
+    depends = branch = None
+    for index in range(head, end):
+        line = lines[index]
+        fenced = plan_parse.FENCE_RE.match(line)
+        if fence is not None:
+            if fenced and fenced.group(1)[0] == fence[0] and len(fenced.group(1)) >= len(fence):
+                fence = None
+            continue
+        if fenced:
+            fence = fenced.group(1)
+            continue
+        if depends is None and line.startswith("**Depends on:**"):
+            depends = index
+        elif branch is None and line.startswith("**Branch:**"):
+            branch = index
+    return depends, branch
+
+
+def apply_depends_rewrites(path: Path, rewrites: list[DependsRewrite]) -> DependsApply:
+    """Apply approved Depends-on rewrites under the plan-mark lock; never overwrite a line that changed since the diff.
+
+    The file is re-read under the lock. A rewrite with `old` is applied only when the step's current Depends-on line
+    still equals `old` exactly. An insertion (`old` None) is applied only when the step still has no Depends-on line,
+    directly after its Branch line. Anything else is skipped and reported (a master with a skip needs a second diff
+    round). When nothing applies the file is left byte-identical. Lettered labels (`6b`) are supported.
+    """
+    result = DependsApply([], [])
+
+    def rewrite(text: str) -> str | None:
+        lines = text.split("\n")
+        for item in rewrites:
+            label = item.label
+            try:
+                head, end = _find_step(lines, int(label) if label.isdigit() else label, lettered_aware=True)
+            except PlanNotFound:
+                result.skipped.append((label, "step not found"))
+                continue
+            depends, branch = _depends_positions(lines, head, end)
+            if item.old is None:
+                if depends is not None:
+                    result.skipped.append((label, "a Depends-on line appeared since the diff"))
+                elif branch is None:
+                    result.skipped.append((label, "no Branch line to insert after"))
+                else:
+                    lines[branch + 1 : branch + 1] = ["", item.new]
+                    result.applied.append(label)
+            elif depends is None:
+                result.skipped.append((label, "the Depends-on line is gone"))
+            elif lines[depends] != item.old:
+                result.skipped.append((label, "the Depends-on line changed since the diff"))
+            else:
+                lines[depends] = item.new
+                result.applied.append(label)
+        return "\n".join(lines) if result.applied else None
+
+    locked_rewrite(path, rewrite)
+    return result
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 4 or argv[2] not in VERBS or not re.fullmatch(r"[0-9]+", argv[3]):
+    if len(argv) != 4 or argv[2] not in (*VERBS, *RECORD_VERBS):
         print(__doc__, file=sys.stderr)
         return 2
-    spec, verb, n = argv[1], argv[2], int(argv[3])
+    if not re.fullmatch(r"[0-9]+[a-z]?" if argv[2] in RECORD_VERBS else r"[0-9]+", argv[3]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    spec, verb = argv[1], argv[2]
     try:
         path = resolve_plan(default_plans_dir(), spec)
     except ValueError as err:
@@ -395,6 +572,9 @@ def main(argv: list[str]) -> int:
     except PlanNotFound as err:
         print(f"plan-mark: {err}", file=sys.stderr)
         return 4
+    if verb in RECORD_VERBS:
+        return _record(path, spec, verb, argv[3])
+    n = int(argv[3])
     ts = now_stamp()
     try:
         changed = locked_rewrite(path, lambda text: stamp_step(text, n, verb, ts))

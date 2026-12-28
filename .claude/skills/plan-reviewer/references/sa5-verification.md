@@ -4,6 +4,8 @@
 
 **Stack protocols:** Verification is expressed in terms of the working repo's **Commands** table (`## Claude Config` → Commands: Integration tests / UI tests / JS-unit tests / Build / Lint-format). Use those command names when phrasing layer-match and final-suite checks — do NOT hardcode any specific task-runner target. Read the repo's `## Claude Config` → **Stack**; if it intersects a `references/stack/<tag>.md` file's tags, also read that file's **SA#5** section for stack-specific test checks (built-target rules, mock-factory shape verification, login-fixture redundancy, rename-step runtime coverage, route-path spec verification). The checklist below is the stack-neutral core.
 
+**Checks only CI can make:** a box or `Must be true:` item that can only be proven by the PR's own CI run must be `- [ ] (post-merge) [ci: <exact CI step name>] text`, with the name equal to the workflow step's `name:`. Anything else is a `major` finding: the push waits for the finished plan and the plan waits for the push.
+
 **What to read:** The plan's verification commands, test files referenced in the plan, the repo's test-runner config (available markers/tags and targets — from the **Commands** table and the config file it points to), and — when the plan defines any explicit header dict, login fixture, or test-client helper for test code — the definition of that helper to verify the plan's setup is not redundant with what the fixture already provides automatically (stack file SA#5 section covers the framework-specific instances).
 
 **Review checklist:**

@@ -8,7 +8,8 @@
 #
 #   <dir>           a checkout under the stronghold root (e.g. ~/code/app-main or one of its
 #                   .claude/worktrees/<slug>); must contain a Makefile
-#   <make-target>   test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check (anything else is refused)
+#   <make-target>   test, test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check, or any
+#                   target with a `-`-separated word test|tests|e2e|integration|check|lint (anything else is refused)
 #   VAR=value       make variables only (m=unit, n=4, f=tests/x.py, args=...); flags are refused
 #   --expect-branch exit 3 BEFORE running when `git -C <dir>` is not on that branch (worktree discipline)
 #   --keep          keep the full output file even when the run passes (default: kept only on failure)
@@ -22,8 +23,9 @@
 # Runs unsandboxed (declared in sandbox.excludedCommands) so docker-backed targets work; the target
 # allowlist, the VAR=value-only argument rule and the stronghold-root jail keep that narrow.
 #
-# Env (test seams): RUN_SUITE_OUT_DIR (output dir), RUN_SUITE_ROOT (jail root, default: the stronghold)
-# Exit: make's exit code | 2 usage/refused | 3 branch mismatch
+# Env (test seams): RUN_SUITE_OUT_DIR (output dir), RUN_SUITE_ROOT (jail root, default: the stronghold),
+#   RUN_SUITE_MEM_NEED (hostq --mem-need for queued test targets, default 2G)
+# Exit: make's exit code (75 = still queued; 90 = too big alone, a host-pressure STOP) | 2 usage/refused | 3 branch mismatch
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -73,8 +75,10 @@ target="$2"
 shift 2
 
 # Fail closed: only these verification targets may run through this unsandboxed wrapper.
-if ! printf '%s' "$target" | grep -Eq '^(test-[A-Za-z0-9_-]+|lint[A-Za-z0-9_-]*|format-check|typecheck|vite-build[A-Za-z0-9_-]*|audit[A-Za-z0-9_-]*|scripts-test|scripts-check)$'; then
-  die "refusing make target '$target' (allowed: test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check)"
+# The second pattern is block-uncapped-heavy.sh's heavy class, so every target the hook denies bare has a route here.
+if ! printf '%s' "$target" | grep -Eq '^(test|test-[A-Za-z0-9_-]+|lint[A-Za-z0-9_-]*|format-check|typecheck|vite-build[A-Za-z0-9_-]*|audit[A-Za-z0-9_-]*|scripts-test|scripts-check)$' \
+  && ! printf '%s' "$target" | grep -Eq '^([A-Za-z0-9_]+-)*(test|tests|e2e|integration|check|lint)(-[A-Za-z0-9_]+)*$'; then
+  die "refusing make target '$target' (allowed: test, test-*, lint*, format-check, typecheck, vite-build*, audit*, scripts-test, scripts-check, *-test|tests|e2e|integration|check|lint-*)"
 fi
 for arg in "$@"; do
   printf '%s' "$arg" | grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=' || die "refusing argument '$arg' (only VAR=value make variables are allowed)"
@@ -101,23 +105,29 @@ slug="$(basename "$dir" | tr -c 'A-Za-z0-9\n._-' '-')"
 out="$OUT_DIR/suite-$slug-$target-$(date +%s)-$$.txt"
 
 start="$(date +%s)"
-# test-* targets are the heavy ones: queue them host-wide (hostq.sh) so they wait for a slot instead of
-# piling onto a loaded host. RUN_SUITE_HOSTQ="" disables. Exit 75 = still queued when the wait ran out.
+# Test-class targets (a `-`-separated word test, tests, e2e or integration) are the heavy ones: queue them
+# host-wide (hostq.sh) so they wait for a slot and 2G of headroom instead of piling onto a loaded host.
+# RUN_SUITE_HOSTQ="" disables. Exit 75 = still queued when the wait ran out.
 queue=()
 hostq_bin="${RUN_SUITE_HOSTQ-$(dirname "${BASH_SOURCE[0]}")/hostq.sh}"
-case "$target" in
-  test-*)
-    if [ -n "$hostq_bin" ] && [ -x "$hostq_bin" ]; then
-      queue=("$hostq_bin" run --label "run-suite $slug $target" --weight 1 --)
-    fi
-    ;;
-esac
+if printf '%s' "$target" | grep -Eq '^([A-Za-z0-9_]+-)*(test|tests|e2e|integration)(-[A-Za-z0-9_]+)*$' \
+  && [ -n "$hostq_bin" ] && [ -x "$hostq_bin" ]; then
+  queue=("$hostq_bin" run --label "run-suite $slug $target" --weight 1 --mem-need "${RUN_SUITE_MEM_NEED:-2G}" --)
+fi
+# Non-test targets (lint, build, typecheck) run under a hard memory cap (capped.sh, which also queues them in
+# hostq inline); test targets are capped by hostq.
+# RUN_SUITE_CAPPED="" disables. capped.sh --check fails when no systemd user manager exists, then they run uncapped.
+capped_bin="${RUN_SUITE_CAPPED-$(dirname "${BASH_SOURCE[0]}")/capped.sh}"
+if [ "${#queue[@]}" -eq 0 ] && [ -n "$capped_bin" ] && [ -x "$capped_bin" ] && "$capped_bin" --check; then
+  queue=("$capped_bin" --)
+fi
 ${queue[@]+"${queue[@]}"} make -C "$dir" "$target" "$@" >"$out" 2>&1
 rc=$?
 secs=$(($(date +%s) - start))
 
 lines="$(wc -l <"$out" | tr -d ' ')"
-if [ "$rc" -eq 0 ]; then verdict="PASS"; elif [ "$rc" -eq 75 ]; then verdict="NOT RUN, still queued (not a failure)"; else verdict="FAIL"; fi
+if [ "$rc" -eq 0 ]; then verdict="PASS"; elif [ "$rc" -eq 75 ]; then verdict="NOT RUN, still queued (not a failure)"
+elif [ "$rc" -eq 90 ]; then verdict="STOPPED, too big alone (host memory pressure; not a test failure, do not rerun blindly)"; else verdict="FAIL"; fi
 
 echo "run-suite: make -C $dir $target $*"
 echo "result: $verdict (exit $rc) in ${secs}s"

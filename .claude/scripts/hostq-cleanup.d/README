@@ -1,0 +1,14 @@
+hostq cleanup steps. `hostq.sh cleanup [--dry-run]` runs the executable regular files in this directory
+named NN-* (two digits, a dash, anything) in C-locale order. Anything else is skipped and logged: this README,
+dotfiles, *~ and *.bak backups, non-executable files, directories.
+
+Step contract:
+  * $1 is `--dry-run` in a dry run: report what would happen, delete and stop nothing.
+  * HOSTQ_CLEANUP_LOG is the cleanup log path. Step stdout and stderr are already copied into it, each line
+    prefixed `step=<name>`; a step normally just prints.
+  * The last stdout line may be `summary deleted=<n> freed_kib=<n>`; it goes on the `cleanup` event, not the log.
+  * The runner kills a step (and its process group) after HOSTQ_CLEANUP_STEP_TIMEOUT s, or the remaining total
+    budget when that is smaller, so a step must be safe to repeat after a kill.
+  * rc 0 = ok, nonzero = failed (the run goes on with the next step), 3 = refused (a root guard said no).
+  * fds 8 and 9 are closed for the step; fd 7 (the cleanup lock) stays open, so a step that leaves a background
+    child behind keeps blocking a second run until that child is gone.

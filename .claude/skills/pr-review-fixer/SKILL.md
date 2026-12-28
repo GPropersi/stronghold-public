@@ -1,6 +1,6 @@
 ---
 name: pr-review-fixer
-description: Read the current branch's GitHub PR review comments, group them by root cause, fix with parallel subagents, commit and push; also monitors CI runs and investigates failures, looping until the push review passes. Use to address PR review comments, fix PR feedback, or resolve change requests.
+description: Read the current branch's GitHub PR review comments, group them by root cause, fix with parallel subagents, commit and push; also monitors CI runs and investigates failures, looping until the push review passes. Use to address PR review comments, fix PR feedback, or resolve change requests. With `--ci` it instead fixes a PR's failed checks and merge conflicts (references/ci-mode.md).
 ---
 
 # PR Review Fixer
@@ -20,6 +20,10 @@ This skill is repo-agnostic. Every repo-specific value comes from the **working 
 - **Container runtime** — the repo's **Container runtime** (used when a test/build command needs the containerized stack).
 
 If a key is missing, degrade gracefully: fall back to the ambient value (e.g. `gh` auto-detecting the repo from the current checkout) and note the assumption rather than erroring.
+
+## CI mode (`--ci`)
+
+When the arguments contain `--ci` (`/pr-review-fixer --ci <repo-dir>:<branch> --plan <repo>/<plan-name>`), read `references/ci-mode.md` and follow only that file: it fixes a PR's failed checks and merge conflicts, pushes through `/git-push --no-record --plan`, writes one result record and ends, and Steps 1-7 below do not run. Without `--ci`, ignore this section: the comment workflow below behaves exactly as written, and nothing in CI mode applies to it.
 
 ## Workflow
 
@@ -308,8 +312,9 @@ Steps:
    It prints the failing jobs, tests, assertion lines and result line (<= 150 lines), then
    "raw log: <path>". Fill the failures file below from the summary; open the raw log path only
    if the summary is insufficient. For a failing UI job, also download its failure artifacts
-   (screenshots, DOM, console/network logs, failure.json) and cite them:
-   .claude/scripts/gh-log-fetch.sh run download <RUN_ID> --repo <Repo slug> --name ui-failure-artifacts-<marker> --dir /tmp/claude/ci-artifacts/<RUN_ID>
+   (screenshots, DOM, console/network logs, failure.json) and cite them (`-1of1` for a
+   single-shard leg; list the run's artifacts to find the exact name):
+   .claude/scripts/gh-log-fetch.sh run download <RUN_ID> --repo <Repo slug> --name ui-failure-artifacts-<marker>-<i>of<n> --dir /tmp/claude/ci-artifacts/<RUN_ID>
 3. Get a timestamp: date '+%Y-%m-%d %H:%M' (separate Bash call).
 4. WRITE the failures file at <reviews-dir>/ci-failures-<branch>.md using the Write tool (NEVER heredoc / cat-redirect):
 

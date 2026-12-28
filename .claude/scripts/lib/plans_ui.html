@@ -124,6 +124,53 @@ button.sechead[aria-expanded="true"] .chev{transform:rotate(45deg)}
 .ev-meta .was{font-weight:600}
 .ev-meta .was-done{color:var(--ok)}
 #activity button.showolder{margin-top:1rem;width:100%;justify-content:center}
+#board.stale{opacity:.5}
+#board h2 button.sechead::before{content:"\25BE";display:inline-block;transition:transform .15s}
+#board h2 button.sechead[aria-expanded=false]::before{transform:rotate(-90deg)}
+#board h2{justify-content:flex-start}
+#board h2 button.sechead{min-height:2.75rem;display:inline-flex;align-items:center;gap:.4rem;font-weight:inherit}
+#board h2 button.sechead .chev{display:none}
+.bcard{background:var(--panel);border:1px solid var(--rule);border-radius:var(--radius);margin-bottom:.5rem;padding:.5rem 1rem .75rem}
+.bcard[hidden]{display:none}
+.s-ready{color:var(--hold);background:var(--hold-bg);border-color:var(--hold)}
+.s-flight{color:var(--open);border-color:var(--open)}
+.s-you{color:var(--defer);background:var(--defer-bg);border-color:var(--defer)}
+.s-wait{color:var(--muted);border-color:var(--rule)}
+.s-done{color:var(--ok);background:var(--ok-bg);border-color:var(--ok)}
+.s-broken{color:var(--danger);background:var(--danger-bg);border-color:var(--danger)}
+.bcounts{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.25rem}
+.bcounts .pill{font-size:.8rem;padding:.1rem .6rem;white-space:nowrap}
+h3.bname{font-size:inherit;margin:0;display:flex;flex-wrap:wrap;gap:.25rem .5rem;align-items:center;font-weight:600}
+.graphwrap{overflow-x:auto;max-width:100%;margin-top:.5rem;border-top:1px solid var(--rule);padding-top:.5rem}
+.graphwrap:focus-visible{outline:2px solid var(--open);outline-offset:2px}
+svg.g{display:block}
+svg.g text{font:12px system-ui,sans-serif;fill:var(--ink)}
+svg.g .sub{fill:var(--muted);font-size:11px}
+svg.g .edge{fill:none;stroke:var(--muted);stroke-width:1.5}
+svg.g .edge.lvl{stroke:var(--defer);stroke-dasharray:5 3}
+svg.g .arrow{fill:none;stroke:var(--muted);stroke-width:1.5}
+svg.g .arrow.lvl{stroke:var(--defer)}
+svg.g g[role=button]{cursor:pointer}
+svg.g g[role=button]:focus-visible{outline:2px solid var(--open);outline-offset:2px}
+svg.g g[role=button]:focus-visible rect{stroke-width:3}
+svg.g .n-done{stroke:var(--ok)}svg.g .n-in_flight{stroke:var(--open)}svg.g .n-ready{stroke:var(--hold)}svg.g .n-you{stroke:var(--defer)}svg.g .n-waiting{stroke:var(--muted)}svg.g .n-broken{stroke:var(--danger)}
+svg.g .t-done{fill:var(--ok)}svg.g .t-in_flight{fill:var(--open)}svg.g .t-ready{fill:var(--hold)}svg.g .t-you{fill:var(--defer)}svg.g .t-waiting{fill:var(--muted)}svg.g .t-broken{fill:var(--danger)}
+svg.g rect.node{fill:var(--panel)}
+ul.lane{list-style:none;margin:0;padding:0}
+ul.lane li{padding:.5rem 0;border-bottom:1px solid var(--rule)}
+ul.lane li:last-child{border-bottom:0}
+ul.lane li.hl{outline:2px solid var(--hold);outline-offset:2px;border-radius:var(--radius)}
+ul.lane li:focus-visible{outline:2px solid var(--open);outline-offset:2px;border-radius:var(--radius)}
+ul.lane li .mark{display:none;font-size:.75rem;color:var(--hold);font-weight:600}
+ul.lane li.hl .mark{display:inline}
+.cmdrow{display:flex;flex-wrap:wrap;align-items:center;gap:.4rem;margin-top:.2rem}
+.cmd{color:var(--muted)}
+button.copy{font-size:.8rem;min-width:2.75rem;padding:0 .75rem}
+.why{display:block;margin-top:.15rem;font-size:.875rem;color:var(--muted)}
+.legend{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0 0;font-size:.8rem}
+ul.glist{margin:.5rem 0 0;padding-left:1.1rem;font-size:.875rem}
+ul.glist li{margin:.1rem 0}
+@media (prefers-reduced-motion:reduce){#board h2 button.sechead::before{transition:none}}
 header{position:relative}
 #menu{display:none}
 button.icon{padding:0;width:2.75rem;justify-content:center}
@@ -188,7 +235,7 @@ main{padding:.5rem .75rem}
   <h1 id="ttl">Plans</h1>
   <button id="ftog" type="button" aria-expanded="true" aria-controls="pillbar" hidden><span>Filters</span><span id="fbadge" class="badge" hidden></span><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
   <div class="ctl">
-    <label class="tog filt" id="viewlab"><span class="k">View</span> <select id="view"><option value="plans">Plans</option><option value="activity">Activity</option></select><span class="caret" aria-hidden="true"></span></label>
+    <label class="tog filt" id="viewlab"><span class="k">View</span> <select id="view"><option value="plans">Plans</option><option value="activity">Activity</option><option value="board">Board</option></select><span class="caret" aria-hidden="true"></span></label>
     <label class="tog" id="repolab"><span class="k">Repo</span> <select id="repo"><option value="">All repos</option></select></label>
     <label class="tog" id="kindlab"><span class="k">Type</span> <select id="kind"><option value="">All types</option><option value="master">Master</option><option value="plan">Plan</option></select></label>
     <label class="tog filt" id="planslab" hidden><span class="k">Plans</span> <select id="fplans" aria-describedby="planshelp" title="Events from plans that were open when the event happened. Without git history this means plans open now."><option value="all">All plans</option><option value="open">Open at the time</option></select><span class="caret" aria-hidden="true"></span></label>
@@ -218,9 +265,11 @@ main{padding:.5rem .75rem}
     <button id="trepo" class="dtoggle" type="button" aria-expanded="false" aria-controls="drepos"></button>
     <div id="drepos" hidden></div>
     <div class="dsep"></div>
-    <div class="dhead">Type</div>
-    <div id="dkinds"></div>
-    <div class="dsep"></div>
+    <div id="dtype">
+      <div class="dhead">Type</div>
+      <div id="dkinds"></div>
+      <div class="dsep"></div>
+    </div>
     <div id="drange">
       <button id="tdate" class="dtoggle" type="button" aria-expanded="true" aria-controls="dbody"></button>
       <div id="dbody" role="group" aria-label="Date range">
@@ -246,6 +295,8 @@ main{padding:.5rem .75rem}
   </div>
   <div id="list"></div>
   <div id="activity" hidden></div>
+  <div id="board" hidden></div>
+  <div id="copystatus" class="sr" role="status" aria-live="polite"></div>
 </main>
 <script>
 (function(){
@@ -253,7 +304,7 @@ main{padding:.5rem .75rem}
 var ST_KEY='plans.status',RP_KEY='plans.repo',TH_KEY='plans.theme',VIEW_KEY='plans.view';
 var STATUSES=["all","open","started","notstarted","completed"];
 var KINDS=["master","plan"];
-var DONE_WORDS=['done','merged','moved'];
+var DONE_WORDS=['done','merged','deployed','live-checked','moved'];
 var HELD_LABEL={'done':'Done','open':'Open','post-merge':'Post-merge','manual-post-merge':'Manual post-merge','deferred':'Deferred'};
 var BOX_CLASS={'done':'done','open':'','post-merge':'pm','manual-post-merge':'pm','deferred':'df'};
 
@@ -337,8 +388,10 @@ var fromTimer=null,toTimer=null,fromPending='',toPending='';
 statusEl.value=statusFilter;
 var STATUS_LABELS=[['all','All'],['open','Open'],['started','Started'],['notstarted','Not started'],['completed','Completed']];
 var KIND_LABELS=[['master','Master'],['plan','Plan']];
-var VIEW_LABELS=[['plans','Plans'],['activity','Activity']];
-var view=store(VIEW_KEY)==='activity'?'activity':'plans';
+var VIEW_LABELS=[['plans','Plans'],['activity','Activity'],['board','Board']];
+function normView(v){return v==='activity'||v==='board'?v:'plans'}
+function viewName(v){return v==='activity'?'Activity':v==='board'?'Board':'Plans'}
+var view=normView(store(VIEW_KEY));
 function fpill(pid,text,pressed,fn){
   var b=el('button','fpill',text);
   b.type='button';
@@ -353,6 +406,12 @@ function paintPillbar(){
   var fid=ae&&ae.dataset&&bar.contains(ae)?ae.dataset.pid:null;
   var kids=VIEW_LABELS.map(function(it){return fpill('view:'+it[0],it[1],view===it[0],function(){setView(it[0])})});
   kids.push(sepEl());
+  if(view==='board'){
+    bar.replaceChildren.apply(bar,kids.slice(0,-1));
+    if(fid){var bf=bar.querySelector('[data-pid="'+fid+'"]');if(bf){bf.focus()}}
+    paintFade();
+    return;
+  }
   if(view==='plans'){
     STATUS_LABELS.forEach(function(it){kids.push(fpill('status:'+it[0],it[1],statusFilter===it[0],function(){setStatus(it[0])}))});
     kids.push(sepEl());
@@ -406,7 +465,9 @@ function wide(){return !!(window.matchMedia&&window.matchMedia('(min-width:641px
 function focusOwner(sel){(wide()?sel:menuBtn).focus()}
 /* Plans keeps its loader path; Activity re-filters the cached events with no refetch. */
 function applyView(){
-  if(view==='activity'){actShown=ACT_PAGE;syncRepoOptions();renderActivity()}else{loadList('toggle')}
+  if(view==='activity'){actShown=ACT_PAGE;syncRepoOptions();renderActivity()}
+  else if(view==='board'){syncRepoOptions();loadBoard('toggle')}
+  else{loadList('toggle')}
 }
 function setRepo(v){
   repoFilter=v;save(RP_KEY,v);repoEl.value=v;
@@ -447,16 +508,17 @@ function flushDates(){
   if(fromTimer!==null){clearDateTimer('from');setFrom(fromPending)}
   if(toTimer!==null){clearDateTimer('to');setTo(toPending)}
 }
-function viewLoader(v){return v==='activity'?loadActivity:loadList}
+function viewLoader(v){return v==='activity'?loadActivity:v==='board'?loadBoard:loadList}
 /* Switching views paints the destination from its cache and fetches only when it never loaded or last failed. */
 function setView(v,fromDrawer){
-  v=v==='activity'?'activity':'plans';
+  v=normView(v);
   flushDates();
+  clearCopy();
   view=v;save(VIEW_KEY,v);
   paintView();
   if(fromDrawer){setDrawer(false,true)}
   var s=viewState[v];
-  if((!s.ok||s.err)&&!s.pending){viewLoader(v)('switch')}
+  if((!s.ok||s.err||(v==='board'&&boardRepo!==repoFilter))&&!s.pending){viewLoader(v)('switch')}
 }
 /* Filters toggle (phone, Activity only). Focus leaves a pill or chip that is about to be hidden before the bar is
    rebuilt or hidden, so it lands on #ftog instead of dropping to body. */
@@ -477,11 +539,12 @@ ftogEl.addEventListener('click',function(){
   ftogEl.focus();
 });
 function paintView(){
-  var act=view==='activity';
-  viewEl.value=view;$('viewlab').classList.toggle('on',act);
-  $('statuslab').hidden=act;
+  var act=view==='activity',brd=view==='board';
+  viewEl.value=view;$('viewlab').classList.toggle('on',view!=='plans');
+  $('statuslab').hidden=act||brd;
+  $('kindlab').hidden=brd;$('dtype').hidden=brd;
   $('planslab').hidden=!act;$('stepslab').hidden=!act;$('rangeg').hidden=!act;
-  listEl.hidden=act;activityEl.hidden=!act;
+  listEl.hidden=act||brd;activityEl.hidden=!act;boardEl.hidden=!brd;
   $('flightn').hidden=act;
   paintBar();
   $('drange').hidden=!act;
@@ -491,7 +554,7 @@ function paintView(){
   paintKindUi();
   paintStamp();
   paintBanner();
-  if(act){renderActivity()}else{chipsEl.hidden=false;paintPlansCounts()}
+  if(act){renderActivity()}else if(brd){chipsEl.hidden=false;renderBoard()}else{chipsEl.hidden=false;paintPlansCounts()}
 }
 function setStatus(v){
   statusFilter=v;statusEl.value=v;paintFilter();save(ST_KEY,v);
@@ -501,7 +564,7 @@ kindEl.addEventListener('change',function(){setKind(kindEl.value)});
 var chipsKey=null,dviews=$('dviews');
 function chipNodes(){
   var kids=[];
-  if(kindFilter){
+  if(kindFilter&&view!=='board'){
     var c=el('button','chip','Type: '+kindFilter+' ×');
     c.type='button';
     c.setAttribute('aria-label','Clear type filter: '+kindFilter);
@@ -533,7 +596,7 @@ function chipNodes(){
 /* In-place updates (never rebuilds the static drawer date inputs or collapses a section): filter badge, drawer
    section summaries and the From-after-To line. */
 function paintDrawerFilters(){
-  var n=(repoFilter?1:0)+(kindFilter?1:0)+(plansFilter!=='all'?1:0)+(stepFilter!=='all'?1:0)+(fromFilter||toFilter?1:0);
+  var n=view==='board'?(repoFilter?1:0):(repoFilter?1:0)+(kindFilter?1:0)+(plansFilter!=='all'?1:0)+(stepFilter!=='all'?1:0)+(fromFilter||toFilter?1:0);
   fbadgeEl.hidden=n===0;
   if(fbadgeEl.textContent!==String(n)){fbadgeEl.textContent=String(n)}
   var lab=n?'Filters, '+n+' active':'Filters';
@@ -545,7 +608,7 @@ function paintDrawerFilters(){
     else if(i.hasAttribute('aria-describedby')){i.removeAttribute('aria-describedby')}
   });
   var range=fromFilter&&toFilter?fromFilter+' – '+toFilter:fromFilter?'from '+fromFilter:toFilter?'until '+toFilter:'Any date';
-  setText($('tview'),'View · '+(view==='activity'?'Activity':'Plans'));
+  setText($('tview'),'View · '+viewName(view));
   setText($('trepo'),'Repo · '+(repoFilter||'All repos'));
   setText($('tdate'),'Date range · '+range+(bad?' (From is after To)':''));
 }
@@ -579,11 +642,11 @@ function paintKindUi(){
   }
 }
 var firstLoadDone=false;
-var viewState={plans:{ok:false,err:null,pending:false},activity:{ok:false,err:null,pending:false}};
+var viewState={plans:{ok:false,err:null,pending:false},activity:{ok:false,err:null,pending:false},board:{ok:false,err:null,pending:false}};
 var plansRepos=[],activityRepos=[];
 var plansCountsText='',plansFlightText='';
-var stamps={plans:'',activity:''};
-var activityEl=$('activity'),noteEl=$('note'),viewEl=$('view');
+var stamps={plans:'',activity:'',board:''};
+var activityEl=$('activity'),boardEl=$('board'),noteEl=$('note'),viewEl=$('view');
 viewEl.value=view;
 paintKindUi();
 var listSeq=0,listCtl=null;
@@ -617,7 +680,7 @@ async function fetchJson(url,signal){
 function errText(e){return e instanceof ApiError?e.message:'Unexpected error.'}
 
 /* ---------- banner / status ---------- */
-var BANNER_PREFIX={plans:'Could not load plans. ',activity:'Could not load activity. '};
+var BANNER_PREFIX={plans:'Could not load plans. ',activity:'Could not load activity. ',board:'Could not load board. '};
 /* Shows the active view's remembered failure (or hides the banner); retry calls that view's loader. */
 function paintBanner(){
   var e=viewState[view].err;
@@ -1026,7 +1089,7 @@ function syncRepoOptions(){
     });
   }
   repoEl.value=repoFilter;
-  $('ttl').textContent=(view==='activity'?'Activity':'Plans')+(repoFilter?' · '+repoFilter:'');
+  $('ttl').textContent=viewName(view)+(repoFilter?' · '+repoFilter:'');
   var dkey=names.join('|')+'#'+repoFilter;
   if(drawerKey!==dkey){
     drawerKey=dkey;
@@ -1264,6 +1327,7 @@ async function loadList(trigger){
   firstLoadDone=true;
   stampUpdated('plans');
   if(view==='activity'&&repoFilter!==repoBefore){renderActivity()}
+  if(view==='board'&&repoFilter!==repoBefore){loadBoard('toggle')}
   gen++;
   detailCache.clear();
   cards.forEach(function(rec){if(rec.open){loadDetail(rec,'refresh')}});
@@ -1479,6 +1543,354 @@ async function loadActivity(trigger){
   }
 }
 
+/* ---------- board ---------- */
+var LANE_DEFS=[['ready','Ready'],['in_flight','In flight'],['waiting_on_you','Waiting on you'],['waiting_on_date','Waiting on a date'],['waiting_on_step','Waiting on a step'],['standalone','Standalone'],['broken','Broken']];
+var KIND_PILL={ready:'s-ready',in_flight:'s-flight',record:'s-you',event:'s-you',level:'s-you',manual:'s-you',date:'s-wait',step:'s-wait',standalone:'s-wait',broken:'s-broken'};
+var STATE_CLS={done:'s-done',in_flight:'s-flight',ready:'s-ready',you:'s-you',waiting:'s-wait',broken:'s-broken'};
+var STATE_WORD={done:'done',in_flight:'in flight',ready:'ready',you:'waiting on you',waiting:'waiting',broken:'broken'};
+var NODE_W=150,NODE_H=46,NODE_GX=24,NODE_GY=40;
+var boardData=null,boardRepo='',boardSeq=0,boardCtl=null,hlId='',copyTimer=null,copyBtn=null;
+var boardLanes=new Map();    /* lane -> {name,h2,btn,card,ul,items: Map id -> {li,sig}} */
+var boardGraphs=new Map();   /* bucket/stem -> {card,h3,wrap,list,sig} */
+var boardLoadingEl=el('div','empty','Loading board…');
+var boardEmptyEl=el('div','empty');
+var boardCountsEl=el('div','bcounts');
+boardCountsEl.setAttribute('role','group');boardCountsEl.setAttribute('aria-label','Board counts');
+var boardCountPills={};
+[['ready','Ready','s-ready'],['in_flight','In flight','s-flight'],['waiting','Waiting','s-wait'],['broken','Broken','s-broken']].forEach(function(c){
+  var p=el('span','pill '+c[2]);boardCountPills[c[0]]={node:p,label:c[1]};boardCountsEl.appendChild(p);
+});
+var graphHeadEl=el('h2',null,'Graph');
+var legendEl=el('div','legend');
+[['s-done','done'],['s-flight','in flight'],['s-ready','ready'],['s-you','waiting on you'],['s-wait','waiting'],['s-broken','broken']].forEach(function(l){legendEl.appendChild(el('span','pill '+l[0],l[1]))});
+legendEl.appendChild(el('span','muted','Dashed edge: needs deployed or live-checked. Dashed box: a step of another plan. Boxes with a lane entry are buttons, other-plan boxes included; done boxes and other-plan boxes without an entry show status only.'));
+var SVG_NS='http://www.w3.org/2000/svg';
+function svgEl(tag,attrs,text){
+  var n=document.createElementNS(SVG_NS,tag);
+  Object.keys(attrs).forEach(function(k){n.setAttribute(k,String(attrs[k]))});
+  if(text!=null){n.textContent=text}
+  return n;
+}
+function clip(s,n){s=String(s);return s.length>n?s.slice(0,n-1)+'…':s}
+/* Same string as plan_lifecycle.entry_id: graph nodes name their lane entry by it. */
+function entryId(e){return 'e-'+[e.kind,e.bucket,e.stem,e.step==null?'':e.step].join('-').replace(/[^A-Za-z0-9_-]/gu,'_')}
+function say(t){$('copystatus').textContent=t}
+function clearCopy(){
+  if(copyTimer!==null){clearTimeout(copyTimer);copyTimer=null}
+  if(copyBtn){copyBtn.textContent='Copy';copyBtn=null}
+  say('');
+}
+function doCopy(btn){
+  var t=btn.getAttribute('data-cmd');
+  clearCopy();
+  function ok(){
+    copyBtn=btn;btn.textContent='Copied';say('Copied: '+t);
+    copyTimer=setTimeout(function(){copyTimer=null;if(copyBtn===btn){btn.textContent='Copy';copyBtn=null}},2000);
+  }
+  function bad(){
+    var span=btn.parentNode.querySelector('.cmd'),r=document.createRange(),s=window.getSelection();
+    r.selectNodeContents(span);s.removeAllRanges();s.addRange(r);
+    say('Copy not available; command selected');
+  }
+  if(navigator.clipboard&&navigator.clipboard.writeText){navigator.clipboard.writeText(t).then(ok,bad)}else{bad()}
+}
+function entryPillText(e){
+  if(e.kind==='ready'){return 'unblocks '+e.unblocks}
+  if(e.kind==='record'){return 'record '+e.level}
+  if(e.kind==='level'){return 'needs '+e.level}
+  return {in_flight:'in flight',event:'event',manual:'manual',date:'waiting on date',step:'waiting',standalone:'standalone',broken:'broken'}[e.kind]||e.kind;
+}
+function entryLi(e,id){
+  var li=el('li');li.id=id;li.tabIndex=-1;
+  li.appendChild(el('span','pill '+(KIND_PILL[e.kind]||'s-wait'),entryPillText(e)));
+  li.appendChild(document.createTextNode(' '));
+  li.appendChild(el('b',null,e.bucket));
+  li.appendChild(document.createTextNode(' · '+e.title+(e.step!=null?' · Step '+e.step+(e.step_title?' '+e.step_title:''):'')+' '));
+  li.appendChild(el('span','mark','◀ from graph'));
+  var detail=e.kind==='ready'?(e.detail||[]).slice(1):(e.detail||[]);
+  detail.forEach(function(line){li.appendChild(el('span','why',line))});
+  if(e.kind==='broken'&&e.reason){li.appendChild(el('span','why',e.reason))}
+  if(e.path&&(e.kind==='event'||e.kind==='manual'||e.kind==='standalone'||e.kind==='broken')){li.appendChild(el('span','why mono',e.path))}
+  if(e.command){
+    var row=el('span','cmdrow');
+    row.appendChild(el('span','cmd mono',e.command));
+    var b=el('button','copy','Copy');
+    b.type='button';b.setAttribute('data-cmd',e.command);b.setAttribute('aria-label','Copy command: '+e.command);
+    row.appendChild(b);li.appendChild(row);
+  }
+  return li;
+}
+function setLane(r,open,persist){
+  r.card.hidden=!open;r.btn.setAttribute('aria-expanded',open?'true':'false');
+  if(persist!==false){save('plans.col.board.'+r.name,open?'0':'1')}
+}
+function laneRec(name){
+  var r=boardLanes.get(name);
+  if(r){return r}
+  r={name:name,h2:el('h2'),btn:el('button','sechead'),card:el('div','bcard'),ul:el('ul','lane'),items:new Map()};
+  r.btn.type='button';r.btn.setAttribute('aria-controls','lane-'+name);
+  r.card.id='lane-'+name;r.card.appendChild(r.ul);r.h2.appendChild(r.btn);
+  setLane(r,store('plans.col.board.'+name)!=='1',false);
+  r.btn.addEventListener('click',function(){setLane(r,r.card.hidden)});
+  boardLanes.set(name,r);
+  return r;
+}
+function clearHl(){
+  hlId='';
+  Array.prototype.forEach.call(boardEl.querySelectorAll('li.hl'),function(x){x.classList.remove('hl')});
+}
+function goEntry(id){
+  var li=document.getElementById(id);
+  if(!li||!boardEl.contains(li)){return}
+  var card=li.closest('.bcard'),r=card?boardLanes.get(card.id.slice(5)):null;
+  if(r&&r.card.hidden){setLane(r,true)}
+  clearHl();hlId=id;li.classList.add('hl');
+  var reduce=!!(window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  li.scrollIntoView({block:'center',behavior:reduce?'auto':'smooth'});
+  li.focus({preventScroll:true});
+}
+/* Layered top-down layout: row = 1 + deepest dependency row, other-plan steps in row 0, visited guard for cycles. */
+function graphSvg(g,ids){
+  var nodes=g.nodes||[],by={},row={},busy={};
+  nodes.forEach(function(n){by[n.id]=n});
+  var edges=(g.edges||[]).filter(function(e){return by[e.from]&&by[e.to]});
+  function depth(id){
+    if(row[id]!=null){return row[id]}
+    if(by[id].external){row[id]=0;return 0}
+    if(busy[id]){return 0}
+    busy[id]=1;
+    var d=0;
+    edges.forEach(function(e){if(e.to===id){d=Math.max(d,depth(e.from)+1)}});
+    busy[id]=0;row[id]=d;return d;
+  }
+  nodes.forEach(function(n){depth(n.id)});
+  var rows=[],maxRow=0;
+  nodes.forEach(function(n){maxRow=Math.max(maxRow,row[n.id])});
+  for(var ri=0;ri<=maxRow;ri++){rows.push([])}
+  nodes.forEach(function(n){rows[row[n.id]].push(n)});
+  var wide=Math.max.apply(null,rows.map(function(r){return r.length}).concat([1]));
+  var base=wide*(NODE_W+NODE_GX)+NODE_GX,height=rows.length*(NODE_H+NODE_GY)+NODE_GY-10,pos={};
+  /* An edge spanning more than one row runs through a channel to the right of every node instead of behind the boxes between. */
+  var longEdges=edges.filter(function(e){return e.drawn&&row[e.to]-row[e.from]>1}),chan={};
+  longEdges.forEach(function(e,i){chan[e.from+'>'+e.to]=base+i*8});
+  var width=base+(longEdges.length?longEdges.length*8+8:0);
+  rows.forEach(function(r,i){
+    var off=(base-r.length*(NODE_W+NODE_GX)+NODE_GX)/2;
+    r.forEach(function(n,j){pos[n.id]={x:off+j*(NODE_W+NODE_GX),y:NODE_GY/2+i*(NODE_H+NODE_GY)}});
+  });
+  var root=svgEl('svg',{'class':'g',role:'group','aria-label':'Dependency graph nodes for '+g.title,width:width,height:height,viewBox:'0 0 '+width+' '+height});
+  edges.forEach(function(e){
+    if(!e.drawn){return}
+    var a=pos[e.from],b=pos[e.to],x1=a.x+NODE_W/2,y1=a.y+NODE_H,x2=b.x+NODE_W/2,y2=b.y,m=(y1+y2)/2,lv=e.level?' lvl':'';
+    var cx=chan[e.from+'>'+e.to],d;
+    if(cx!=null){
+      var g1=y1+NODE_GY/2-4,g2=y2-NODE_GY/2+4;
+      d='M'+x1+' '+y1+' L'+x1+' '+g1+' L'+cx+' '+g1+' L'+cx+' '+g2+' L'+x2+' '+g2+' L'+x2+' '+(y2-6);
+    }else{d='M'+x1+' '+y1+' C'+x1+' '+m+' '+x2+' '+m+' '+x2+' '+(y2-6)}
+    root.appendChild(svgEl('path',{'class':'edge'+lv,d:d}));
+    root.appendChild(svgEl('path',{'class':'arrow'+lv,d:'M'+(x2-4)+' '+(y2-8)+' L'+x2+' '+y2+' L'+(x2+4)+' '+(y2-8)}));
+  });
+  nodes.forEach(function(n){
+    var p=pos[n.id],st=STATE_WORD[n.state]?n.state:'waiting',btn=!!n.entry&&ids.has(n.entry);
+    var label=n.label+', '+STATE_WORD[st]+', status '+n.status+(n.external?', step of another plan':'')+((n.unmet||[]).length?'. '+n.unmet.join('; '):'')+(btn?'. Go to its entry.':'');
+    var tip=[n.label+' — '+STATE_WORD[st]+' · '+n.status].concat(n.unmet||[]).join('\n');
+    var node=svgEl('g',btn?{tabindex:'0',role:'button','data-entry':n.entry,'data-node':n.id,'aria-label':label}:{});
+    node.appendChild(svgEl('title',{},tip));
+    var box={'class':'node n-'+st,x:p.x,y:p.y,width:NODE_W,height:NODE_H,rx:8,'stroke-width':st==='ready'?2.5:1.5};
+    if(n.external){box['stroke-dasharray']='4 3'}
+    node.appendChild(svgEl('rect',box));
+    node.appendChild(svgEl('text',{x:p.x+10,y:p.y+19},clip(n.label,21)));
+    node.appendChild(svgEl('text',{'class':'sub t-'+st,x:p.x+10,y:p.y+36},clip(STATE_WORD[st]+' · '+n.status,22)));
+    root.appendChild(node);
+  });
+  return root;
+}
+function graphList(g,list){
+  var kids=(g.nodes||[]).map(function(n){
+    var li=el('li',null,n.label+' — '+(STATE_WORD[n.state]||n.state)+' · '+n.status);
+    (n.unmet||[]).forEach(function(u){li.appendChild(document.createElement('br'));li.appendChild(document.createTextNode(u))});
+    return li;
+  });
+  list.replaceChildren.apply(list,kids);
+}
+function graphRec(key,g){
+  var rec=boardGraphs.get(key);
+  if(rec){return rec}
+  rec={card:el('div','bcard'),h3:el('h3','bname'),wrap:el('div','graphwrap'),list:el('ul','glist'),sig:''};
+  rec.wrap.tabIndex=0;rec.wrap.setAttribute('role','region');
+  rec.card.appendChild(rec.h3);rec.card.appendChild(rec.wrap);rec.card.appendChild(rec.list);
+  boardGraphs.set(key,rec);
+  return rec;
+}
+function boardFocusKey(ae){
+  if(!ae||!boardEl.contains(ae)){return null}
+  if(ae.matches('button.copy')){return 'c:'+ae.closest('li').id}
+  if(ae.matches('li')){return 'l:'+ae.id}
+  if(ae.matches('button.sechead')){return 'h:'+ae.getAttribute('aria-controls')}
+  if(ae.matches('g[role=button]')){return 'g:'+ae.getAttribute('data-entry')+'|'+ae.getAttribute('data-node')}
+  if(ae.matches('.graphwrap')){return 'w:'+ae.getAttribute('aria-label')}
+  return 'x';
+}
+function boardFocusTarget(fk){
+  var k=fk.slice(2),f=null;
+  if(fk.charAt(0)==='c'){var li=document.getElementById(k);f=li&&boardEl.contains(li)?li.querySelector('button.copy'):null}
+  else if(fk.charAt(0)==='l'){f=document.getElementById(k);if(f&&!boardEl.contains(f)){f=null}}
+  else if(fk.charAt(0)==='h'){f=boardEl.querySelector('button.sechead[aria-controls="'+k+'"]')}
+  else if(fk.charAt(0)==='g'){f=Array.prototype.filter.call(boardEl.querySelectorAll('svg.g g[role=button]'),function(g){return g.getAttribute('data-entry')+'|'+g.getAttribute('data-node')===k})[0]||null}
+  else if(fk.charAt(0)==='w'){f=Array.prototype.filter.call(boardEl.querySelectorAll('.graphwrap'),function(w){return w.getAttribute('aria-label')===k})[0]||null}
+  return f;
+}
+function paintBoardCounts(s){
+  var t={ready:s.ready,in_flight:s.in_flight,waiting:s.waiting,broken:s.broken};
+  Object.keys(boardCountPills).forEach(function(k){setText(boardCountPills[k].node,boardCountPills[k].label+' '+t[k])});
+  countsEl.textContent=s.ready+' ready · '+s.waiting+' waiting'+(s.broken?' · '+s.broken+' broken':'');
+  $('flightn').textContent=s.in_flight+' in flight';
+}
+function renderBoard(){
+  if(view!=='board'){return}
+  var d=boardData,nodes=[];
+  if(!d){
+    countsEl.textContent='';$('flightn').textContent='';
+    if(viewState.board.pending){nodes.push(boardLoadingEl)}
+    syncChildren(boardEl,nodes);
+    return;
+  }
+  var fk=boardFocusKey(document.activeElement),sy=window.scrollY;
+  var lanes=d.lanes||{},graphs=d.graphs||[],ids=new Set(),used=new Set(),any=false;
+  var laneEntries={};
+  LANE_DEFS.forEach(function(def){
+    laneEntries[def[0]]=(lanes[def[0]]||[]).map(function(e){
+      var id=entryId(e),n=1,base=id;
+      while(used.has(id)){n++;id=base+'-'+n}
+      used.add(id);ids.add(id);any=true;
+      return {e:e,id:id};
+    });
+  });
+  if(!any&&!graphs.length){
+    countsEl.textContent='';$('flightn').textContent='';
+    boardEmptyEl.replaceChildren(document.createTextNode(repoFilter?'Nothing open in '+repoFilter+'. ':'Nothing open.'));
+    if(repoFilter){
+      var cb=el('button','chip','Repo: '+repoFilter+' ×');
+      cb.type='button';cb.setAttribute('aria-label','Clear repo filter: '+repoFilter);
+      cb.addEventListener('click',function(){setRepo('');focusOwner(repoEl)});
+      boardEmptyEl.appendChild(cb);
+    }
+    nodes.push(boardEmptyEl);
+  }else{
+    paintBoardCounts(d.summary||{ready:0,in_flight:0,waiting:0,broken:0});
+    nodes.push(boardCountsEl);
+    LANE_DEFS.forEach(function(def){
+      var list=laneEntries[def[0]];
+      if(!list.length){return}
+      var r=laneRec(def[0]),next=new Map();
+      setText(r.btn,def[1]+' ('+list.length+')');
+      var lis=list.map(function(it){
+        var sig=JSON.stringify(it.e),rec=r.items.get(it.id);
+        if(!rec||rec.sig!==sig){
+          rec={li:entryLi(it.e,it.id),sig:sig};
+          if(it.id===hlId){rec.li.classList.add('hl')}
+        }
+        next.set(it.id,rec);
+        return rec.li;
+      });
+      r.items=next;
+      syncChildren(r.ul,lis);
+      nodes.push(r.h2,r.card);
+    });
+    if(graphs.length){
+      nodes.push(graphHeadEl);
+      var gkeys=new Set();
+      graphs.forEach(function(g){
+        var key=g.bucket+'/'+g.stem;
+        gkeys.add(key);
+        var rec=graphRec(key,g);
+        var sig=JSON.stringify(g)+'|'+(g.nodes||[]).map(function(n){return n.entry&&ids.has(n.entry)?1:0}).join('');
+        if(rec.sig!==sig){
+          rec.sig=sig;
+          rec.h3.replaceChildren(document.createTextNode(g.title+' '),el('span','muted mono',g.bucket+' / '+g.stem));
+          rec.wrap.setAttribute('aria-label','Dependency graph for '+g.title+', scrollable');
+          rec.list.setAttribute('aria-label',g.title+' steps and what each waits for');
+          var sl=rec.wrap.scrollLeft;
+          rec.wrap.replaceChildren(graphSvg(g,ids));
+          rec.wrap.scrollLeft=sl;
+          graphList(g,rec.list);
+        }
+        nodes.push(rec.card);
+      });
+      boardGraphs.forEach(function(rec,key){if(!gkeys.has(key)){boardGraphs.delete(key)}});
+      nodes.push(legendEl);
+    }
+  }
+  boardLanes.forEach(function(r,name){if(!laneEntries[name]||!laneEntries[name].length){r.items=new Map()}});
+  syncChildren(boardEl,nodes);
+  if(fk&&!(document.activeElement&&boardEl.contains(document.activeElement))){
+    var f=boardFocusTarget(fk);
+    (f||refreshBtn).focus({preventScroll:!!f});
+  }
+  if(Math.abs(window.scrollY-sy)>1){window.scrollTo(0,sy)}
+}
+async function loadBoard(trigger){
+  if(boardCtl){boardCtl.abort()}
+  var ctl=new AbortController();boardCtl=ctl;
+  var id=++boardSeq,vs=viewState.board,sent=repoFilter;
+  clearCopy();
+  vs.pending=true;
+  /* A cached board belongs to the repo it was loaded for; another repo's lanes are never shown as stale. */
+  if(boardData&&boardRepo!==sent){boardData=null}
+  if(view==='board'){
+    boardEl.setAttribute('aria-busy','true');
+    if(boardData){boardEl.classList.add('stale')}else{renderBoard()}
+  }
+  function fail(msg){
+    vs.err=msg;vs.pending=false;
+    boardEl.removeAttribute('aria-busy');boardEl.classList.toggle('stale',!!boardData);
+    if(view==='board'){paintBanner();if(!boardData){renderBoard()}}
+  }
+  var data;
+  try{
+    data=await fetchJson('/api/board'+(sent?'?repo='+encodeURIComponent(sent):''),ctl.signal);
+    if(!data||typeof data.lanes!=='object'||!data.lanes||typeof data.summary!=='object'||!data.summary){throw new ApiError('The response was not a board.')}
+  }catch(e){
+    if(ctl.signal.aborted||id!==boardSeq){return}
+    if(e instanceof ApiError&&e.status===400&&sent&&repoFilter===sent){
+      /* A stored repo the board does not know: drop it and load once without it, so Retry never re-sends a bad repo. */
+      repoFilter='';save(RP_KEY,'');repoEl.value='';
+      vs.pending=false;
+      paintKindUi();syncRepoOptions();
+      loadBoard(trigger);
+      return;
+    }
+    fail(errText(e));
+    return;
+  }
+  if(id!==boardSeq){return}
+  var active=document.activeElement;
+  var moveFocus=trigger==='retry'&&view==='board'&&(active===retryBtn||active===document.body||!active);
+  boardData=data;boardRepo=sent;
+  vs.ok=true;vs.err=null;vs.pending=false;
+  boardEl.removeAttribute('aria-busy');boardEl.classList.remove('stale');
+  stampUpdated('board');
+  if(view==='board'){
+    paintBanner();
+    try{renderBoard()}catch(e){fail('The board could not be displayed.');return}
+    if(moveFocus){refreshBtn.focus()}
+  }
+}
+/* Clicks and keys anywhere clear the graph highlight first (capture), then a node activation sets it again. */
+document.addEventListener('click',clearHl,true);
+document.addEventListener('keydown',clearHl,true);
+boardEl.addEventListener('click',function(ev){
+  var g=ev.target.closest?ev.target.closest('svg.g g[role=button]'):null;
+  if(g){goEntry(g.getAttribute('data-entry'));return}
+  var c=ev.target.closest?ev.target.closest('button.copy'):null;
+  if(c){doCopy(c)}
+});
+boardEl.addEventListener('keydown',function(ev){
+  if(ev.key!=='Enter'&&ev.key!==' '){return}
+  var g=ev.target.closest?ev.target.closest('svg.g g[role=button]'):null;
+  if(g){ev.preventDefault();goEntry(g.getAttribute('data-entry'))}
+});
+
 /* ---------- wiring ---------- */
 statusEl.addEventListener('change',function(){
   statusFilter=statusEl.value;
@@ -1496,6 +1908,7 @@ refreshBtn.addEventListener('click',function(){viewLoader(view)('refresh')});
 retryBtn.addEventListener('click',function(){viewLoader(view)('retry')});
 loadList('first');
 loadActivity('first');
+if(view==='board'){loadBoard('first')}
 paintView();
 })();
 </script>

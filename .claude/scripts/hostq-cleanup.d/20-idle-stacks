@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# hostq cleanup step 20: stop (never remove) the containers of test stacks idle for over an hour, via the
+# stack reaper (the hourly cron keeps its own 6 h rule). --dry-run passes through as $1.
+set -uo pipefail
+here="$(dirname "$(readlink -f "$0")")"
+if [ "${HOSTQ_NO_UNIT:-}" = 1 ]; then
+  # fail closed in test mode: a missing override must never fall back to the real reaper
+  if [ -z "${HOSTQ_CLEANUP_REAPER:-}" ]; then
+    msg="$(date -u +%FT%TZ) epoch=$(date +%s) step=20-idle-stacks refused reason=override-missing var=HOSTQ_CLEANUP_REAPER"
+    if [ -n "${HOSTQ_CLEANUP_LOG:-}" ]; then printf '%s\n' "$msg" >>"$HOSTQ_CLEANUP_LOG"; else printf '%s\n' "$msg" >&2; fi
+    exit 3
+  fi
+  reaper="$HOSTQ_CLEANUP_REAPER"
+else
+  reaper="${HOSTQ_CLEANUP_REAPER:-$here/../stack-reap.sh}"
+fi
+exec "$reaper" --min-idle-hours 1 "$@"
