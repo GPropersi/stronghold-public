@@ -70,8 +70,8 @@ Same five artifacts, so 1f's and `disposition.md` §2's `test -s` checks hold un
   part 1, the way `/git-push` Step 2d would; then wire `Part of` / `Closes` as normal.
 - **6a:** skip: there is no original PR to cross-link or close. Each part body already links the
   siblings and the push review.
-- **6b:** the original branch was never pushed. Archive re-check and your own `AskUserQuestion` still
-  gate the local `git branch -D`; skip the remote `refs/heads` DELETE unless
+- **6b:** the original branch was never pushed. The same safety gate (`disposition.md` §2b:
+  delete without asking when every check holds, else ask) covers the local `git branch -D`; skip the remote `refs/heads` DELETE unless
   `git ls-remote --heads origin <branch>` shows the ref.
 - **6c:** do not skip it. A pre-PR plan has no pushed branch, so `split_into:` is the only way
   `make plan-reconcile MERGED=1` can find the merged PRs (master-plan phases only; a standalone plan

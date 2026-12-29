@@ -346,6 +346,14 @@ def load_config() -> dict:
     value = data.get("park_after_seconds")
     if stage_chain.is_int(value) and stage_chain.PARK_AFTER_MIN <= value <= stage_chain.PARK_AFTER:
         config["park_after_seconds"] = value
+    # windows: lenient like the key above (not in CONFIG_KEYS): only the integer 1 turns windows on; any other value
+    # leaves them off and never makes the config invalid. A present value that is neither 0 nor 1 sets `windows_bad`
+    # so the pass can log one `window-config` event. Readers use `config.get("windows") == 1`.
+    if "windows" in data:
+        value = data["windows"]
+        config["windows"] = 1 if stage_chain.is_int(value) and value == 1 else 0
+        if not (stage_chain.is_int(value) and value in (0, 1)):
+            config["windows_bad"] = True
     return config
 
 

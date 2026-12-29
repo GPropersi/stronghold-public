@@ -2,7 +2,9 @@
 """Command line of stage-chain.sh: start, list, pause, resume and cancel a stage chain (stdlib only).
 
     stage_chain_cli.py start <repo>/<plan> [--from STAGE] [--check | --practice]
-    stage_chain_cli.py ls [--json] | show REF | cancel REF | resume REF      (REF: chain id or <repo>/<plan>)
+    stage_chain_cli.py plan <repo>/<plan> --request <file> [--check]
+    stage_chain_cli.py ls [--json | --masters [--json]] | show REF | cancel REF | resume REF
+                                           (REF: chain id, <repo>/<plan>, or for a master run its m-... id or <repo>/<master>)
     stage_chain_cli.py off [--stop] | on | mode | live [--confirm] | observe
     stage_chain_cli.py policy <repo>/<plan> [--session ID]
     stage_chain_cli.py tick
@@ -30,6 +32,7 @@ from pathlib import Path
 LIB_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB_DIR))
 
+import plan_deps  # noqa: E402
 import plan_parse  # noqa: E402
 import push_gate  # noqa: E402
 import stage_chain  # noqa: E402
@@ -39,8 +42,16 @@ import stage_chain_pr  # noqa: E402
 import stage_chain_sessions  # noqa: E402
 import stage_chain_steps  # noqa: E402
 import stage_chain_store as store  # noqa: E402
+import stage_chain_text  # noqa: E402
+import stage_chain_windows as cw  # noqa: E402
 import stage_chain_world as world  # noqa: E402
 import stage_result  # noqa: E402
+from stage_chain_text import (  # noqa: E402,F401  (moved; same names)
+    age,
+    master_next_action,
+    next_action,
+    unconfirmed_launch,
+)
 
 OK, DENIED, USAGE = 0, 1, 2
 NO_PLAN, ACTIVE_CHAIN, OFF_PRESENT, NO_ALERTS, OBSERVE_MODE, STARTED, CHAIN_CALLER, NO_RECORD = 3, 10, 11, 12, 13, 14, 15, 16
@@ -70,7 +81,8 @@ CI_STEPS_MAX, CI_STEP_NAME_MAX = 5, 100  # how many `[ci: ...]` steps of a plan 
 RESOLVE_TRIES, RESOLVE_PAUSE = 3, 1.0  # looks for a launched session in the list before leaving it to the next tick
 CRASH_EXIT = 99
 # The named steps of a launch, in order. STAGE_CHAIN_CRASH_AFTER=<step> (test seam) exits the process right after one.
-CRASH_STEPS = ("intent-saved", "off-read", "launched", "id-saved", "listed", "confirmed")
+# `master-cancelled`: the cancel of a master run wrote the run and not yet its chain (`cancel_master`).
+CRASH_STEPS = ("intent-saved", "off-read", "launched", "id-saved", "listed", "confirmed", "master-cancelled")
 PARK_CRASH_STEPS = ("park-checked", "park-stopped")  # the same seam, inside a park: before the stop and right after it
 
 
@@ -110,8 +122,8 @@ def check_record(plan_arg: str, stage: str) -> dict:
                                                 "record": None}
 
 
-def open_plan(plan_arg: str) -> tuple[Path, object] | str:
-    """(plan path, parsed plan) for an open plan that parses, or why not."""
+def open_plan(plan_arg: str, completed_ok: bool = False) -> tuple[Path, object] | str:
+    """(plan path, parsed plan) for an open plan that parses, or why not. `completed_ok` also takes a completed one."""
     try:
         bucket, name = stage_result.split_plan_arg(plan_arg)
         path = stage_result.find_plan(bucket, name)
@@ -119,7 +131,7 @@ def open_plan(plan_arg: str) -> tuple[Path, object] | str:
         return str(exc)
     if path is None:
         return f"plan not found: {plan_arg}"
-    if path.parent.parent.name != "open":
+    if path.parent.parent.name != "open" and not completed_ok:
         return f"{plan_arg} is not an open plan"
     try:
         doc = plan_parse.parse_plan(path)
@@ -323,23 +335,32 @@ def needed_record(plan_arg: str, from_stage: str) -> str | None:
 
 
 def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_pass: bool = False,
-                 parent: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None) -> None:
+                 parent: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None,
+                 request: str | None = None) -> None:
     """Raise Refusal with the plan's exit code for the first failing precondition (not the observe-mode one).
 
     `masters_pass` is the one caller that is not the user: the masters pass creating a step's chain. It skips only
     `require_user` and, for a plan-creator chain (whose plan does not exist yet), `open_plan`, which the step check
-    (`stage_chain_steps`, on the chain's `parent`) replaces. Every other precondition is evaluated as for a typed start."""
+    (`stage_chain_steps`, on the chain's `parent`) replaces. Every other precondition is evaluated as for a typed start.
+
+    `request` (the `plan` command: a plan-creator chain made from a request file, not from a master run) skips only the
+    "master run only" refusal and `open_plan`, which the step check on the request replaces. It is the user's own
+    start, so `require_user` and every other precondition still run."""
     first = from_stage == stage_chain.FIRST_STAGE
-    if first and not masters_pass:
+    if first and not masters_pass and request is None:
         raise Refusal(USAGE, "a chain starts at plan-creator only from a master run (make chain-start PLAN=<repo>/<master>)")
     doc = None
     if first:
         bucket, name = stage_result.split_plan_arg(plan_arg)
-        answer = stage_chain_steps.check_chain(step_gate, {"repo": bucket, "plan": name, "parent": parent})
+        asked: dict = {"repo": bucket, "plan": name, "parent": parent}
+        if request is not None:
+            asked["request"] = request
+        answer = stage_chain_steps.check_chain(step_gate, asked)
         if not stage_chain.step_startable(answer):
-            raise Refusal(NO_PLAN, stage_chain.step_notice({"repo": bucket, "plan": name}, answer)[0])
+            raise Refusal(NO_PLAN, stage_chain.step_notice(asked, answer)[0])
     else:
-        found = open_plan(plan_arg)
+        # a finished build moves its plan to completed/, so the stages after it start from there (with a current record)
+        found = open_plan(plan_arg, completed_ok=from_stage in ("git-push", "split-pr"))
         if isinstance(found, str):
             raise Refusal(NO_PLAN, found)
         _path, doc = found
@@ -360,39 +381,51 @@ def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_
         raise Refusal(NO_RECORD, problem)
 
 
+DEFAULT_FROM = "plan-reviewer"
+MASTER_REFUSED = {
+    "orchestrator": "an orchestrator master is run by its own orchestrator, not by master chaining",
+    "legacy": "a legacy master has no steps a master run can follow",
+}
+
+
 def cmd_start(args: argparse.Namespace) -> int:
-    if args.from_stage == stage_chain.FIRST_STAGE:
+    explicit_from = getattr(args, "from_stage", None)
+    from_stage = explicit_from or DEFAULT_FROM
+    if from_stage == stage_chain.FIRST_STAGE:
         return fail(USAGE, "--from plan-creator is not accepted: a master's steps start there by themselves; "
                            "start the master with make chain-start PLAN=<repo>/<master>")
-    if args.from_stage not in stage_chain.START_STAGES:
+    if from_stage not in stage_chain.START_STAGES:
         return fail(USAGE, f"--from must be one of {', '.join(stage_chain.START_STAGES)}")
     try:
         stage_result.split_plan_arg(args.plan)
     except stage_result.Usage as exc:
         return fail(USAGE, str(exc))
+    found = open_plan(args.plan)
+    if not isinstance(found, str) and plan_parse.reconcile_skip_reason(found[1], found[0]) != "not-master":
+        return start_master(args, found, explicit_from)
     try:
         if args.check:
-            start_checks(args.plan, args.from_stage, load_all())
+            start_checks(args.plan, from_stage, load_all())
             if store.read_mode() != "live":
                 raise Refusal(OBSERVE_MODE, "mode is observe: a start would proceed but nothing would launch")
-            say(f"would start {args.plan} from {args.from_stage}")
+            say(f"would start {args.plan} from {from_stage}")
             return OK
         with store.locked():
-            start_checks(args.plan, args.from_stage, load_all())
+            start_checks(args.plan, from_stage, load_all())
             bucket, name = stage_result.split_plan_arg(args.plan)
             stamp = store.now()
             shadow = store.read_mode() != "live"
             if args.practice and not shadow:  # read once, under the lock: going live can never make this a real chain
                 raise Refusal(USAGE, "mode is live: --practice starts shadow chains only; nothing started")
-            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, args.from_stage, shadow, stamp)
+            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, from_stage, shadow, stamp)
             store.save_chain(chain)
             store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": args.plan,
-                                  "from": args.from_stage, "shadow": shadow}])
+                                  "from": from_stage, "shadow": shadow}])
     except Refusal as exc:
         return fail(exc.code, str(exc))
     except store.LockBusy as exc:
         return fail(LOCK_BUSY, str(exc))
-    say(f"chain {chain['chain_id']} started for {args.plan} from {args.from_stage}")
+    say(f"chain {chain['chain_id']} started for {args.plan} from {from_stage}")
     if shadow:
         say("mode is observe: this is a shadow chain. Nothing will launch; run the stages by hand and the chain "
             "logs what it would have launched.")
@@ -401,22 +434,174 @@ def cmd_start(args: argparse.Namespace) -> int:
     return OK
 
 
+# ----------------------------------------------------------------------------- plan X from a request file
+
+def plan_request_checks(plan_arg: str, request_arg: str) -> tuple[str, str, str]:
+    """(bucket, plan name, request path) for a `plan` start, or a Refusal for what the arguments themselves get wrong:
+    a plan name ending `-master`, a request that is not an absolute plain path of the form
+    `<plans>/<bucket>/open/<topic>/research/request.md`. The request file itself is read by the step check."""
+    try:
+        bucket, name = stage_result.split_plan_arg(plan_arg)
+    except stage_result.Usage as exc:
+        raise Refusal(USAGE, str(exc)) from exc
+    if name.endswith("-master"):
+        raise Refusal(USAGE, f"{plan_arg} ends in -master: a master plan is started with /master-plan-creator")
+    if "\n" in plan_arg:
+        raise Refusal(USAGE, "the plan name must be one plain line")
+    problems = stage_chain.request_problems({"repo": bucket, "request": request_arg})
+    if problems:
+        raise Refusal(USAGE, f"--request: {problems[0]} (expected <plans>/{bucket}/open/<topic>/research/request.md)")
+    return bucket, name, request_arg
+
+
+def plan_started_lines(chain: dict) -> list[str]:
+    """What `plan` prints after a start: the chain, and where to watch it (the window's name when windows are on)."""
+    lines = [f"chain {chain['chain_id']} started for {chain['repo']}/{chain['plan']}: a planning session starts within "
+             "about a minute, from the request file; it asks its own questions"]
+    try:
+        windows_on = store.load_config().get("windows") == 1
+    except store.StoreError:
+        windows_on = False
+    if windows_on:
+        key = f"{chain['repo']}/{chain['plan']}"
+        name = cw.build_names([{"key": key, "name": chain["plan"], "attention": False}], {})[key]
+        lines.append(f"its window is named {name} (make plan-window PLAN={key} opens it)")
+    else:
+        lines.append(f"watch it with: make chain-show PLAN={chain['repo']}/{chain['plan']}")
+    return lines
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    """`plan <repo>/<name> --request <file> [--check]`: a chain that starts at plan-creator from a request file (not a
+    master run). It keeps every precondition of `start` (user only, kill switch, no active chain, alerts proven, live
+    mode) and gives the session no extra permission: the branch question is still asked in the new session."""
+    try:
+        bucket, name, request = plan_request_checks(args.plan, args.request)
+        plan_arg = f"{bucket}/{name}"
+        if args.check:
+            start_checks(plan_arg, stage_chain.FIRST_STAGE, load_all(), request=request)
+            if store.read_mode() != "live":
+                raise Refusal(OBSERVE_MODE, "mode is observe: a planning session would not be launched")
+            say(f"would start planning {plan_arg} from {request}")
+            return OK
+        with store.locked():
+            chains = load_all()
+            start_checks(plan_arg, stage_chain.FIRST_STAGE, chains, request=request)
+            sharing = [c for c in chains if c.get("request") == request and c.get("state") in stage_chain.ACTIVE]
+            if sharing:
+                raise Refusal(ACTIVE_CHAIN, f"chain {sharing[0].get('chain_id')} still plans from {request}: write this "
+                                            "request to a different topic or wait for that chain to finish")
+            if store.read_mode() != "live":
+                raise Refusal(OBSERVE_MODE, "mode is observe: a planning session would not be launched; nothing started")
+            stamp = store.now()
+            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, stage_chain.FIRST_STAGE, False, stamp,
+                                          request=request)
+            store.save_chain(chain)
+            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": plan_arg,
+                                  "from": stage_chain.FIRST_STAGE, "shadow": False, "request": True}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    for line in plan_started_lines(chain):
+        say(line)
+    return OK
+
+
+# ----------------------------------------------------------------------------- start of a master run
+
+def read_runs() -> tuple[list[dict], str]:
+    """(every master run, a text naming the files that cannot be read, or ""). An unreadable directory is a refusal."""
+    try:
+        runs, bad = masters.load_runs()
+    except store.StoreError as exc:
+        raise Refusal(BAD_STATE, str(exc)) from exc
+    return runs, ("unreadable master run file(s): " + ", ".join(f"{n} ({why})" for n, why in bad[:5])) if bad else ""
+
+
+def load_runs_lenient() -> list[dict]:
+    """Every master run; the files that cannot be read are named on stderr."""
+    runs, unreadable = read_runs()
+    if unreadable:
+        print("stage-chain: " + unreadable, file=sys.stderr)
+    return runs
+
+
+def load_runs_strict() -> list[dict]:
+    """Every master run, or a refusal when any file cannot be read (a start must see every run)."""
+    runs, unreadable = read_runs()
+    if unreadable:
+        raise Refusal(BAD_STATE, unreadable)
+    return runs
+
+
+def master_start_checks(plan_arg: str, chains: list[dict], runs: list[dict]) -> None:
+    """Raise Refusal with the exit code of the first failing precondition of a master run: the user only, the kill
+    switch, no unfinished run and no active chain for the master, alerts proven (the order of `start_checks`)."""
+    require_user()
+    if store.read_off() is not False:
+        raise Refusal(OFF_PRESENT, "the kill switch OFF exists or cannot be checked (make chain-on clears it)")
+    bucket, name = stage_result.split_plan_arg(plan_arg)
+    for run in runs:
+        if (run["repo"], run["plan"]) == (bucket, name) and masters.is_unfinished(run):
+            raise Refusal(ACTIVE_CHAIN, f"master run {run['master_id']} is active for {plan_arg} ({run['state']})")
+    for chain in chains:
+        if (chain["repo"], chain["plan"]) == (bucket, name) and store.is_active(chain):
+            raise Refusal(ACTIVE_CHAIN, f"chain {chain['chain_id']} is active for {plan_arg} ({chain['state']})")
+    if not store.alerts_proven(store.now()):
+        raise Refusal(NO_ALERTS, "no test alert was delivered in the last 30 days (make chain-ping)")
+
+
+def master_step_started(doc: object) -> bool:
+    """True when any step of the master is past `todo` (an unknown or empty status counts as not started)."""
+    return plan_started(doc) or any(plan_deps.status_rank(step.status, False) > 0
+                                    for step in doc.steps)  # type: ignore[attr-defined]
+
+
+def start_master(args: argparse.Namespace, found: tuple[Path, object], explicit_from: str | None) -> int:
+    """`start` on a master plan: write a master run (the masters pass creates every chain). Nothing launches here."""
+    path, doc = found
+    reason = plan_parse.reconcile_skip_reason(doc, path)
+    if reason in MASTER_REFUSED:
+        return fail(USAGE, f"{args.plan} is not started as a master run: {MASTER_REFUSED[reason]}")
+    if explicit_from is not None:
+        return fail(USAGE, "--from is not accepted for a master plan: its steps start where they belong; "
+                           f"run make chain-start PLAN={args.plan} without FROM")
+    bucket, name = stage_result.split_plan_arg(args.plan)
+    try:
+        if args.check:
+            master_start_checks(args.plan, load_all(), load_runs_strict())
+            if store.read_mode() != "live":
+                raise Refusal(OBSERVE_MODE, "mode is observe: a start would proceed but nothing would launch")
+            say(f"would start a master run for {args.plan}")
+            return OK
+        with store.locked():
+            master_start_checks(args.plan, load_all(), load_runs_strict())
+            stamp = store.now()
+            reviewed = needed_record(args.plan, "run-plan") is None or master_step_started(doc)
+            run = masters.new_run(masters.new_master_id(stamp), bucket, name, path.parent.name, stamp,
+                                  practice=bool(args.practice), reviewed=reviewed)
+            masters.save_run(run)
+            store.append_events([{"ts": stamp, "event": "master-start", "master_id": run["master_id"], "plan": args.plan,
+                                  "state": run["state"], "practice": run["practice"], "mode": store.read_mode()}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    say(f"master run {run['master_id']} started for {args.plan} ({run['state']})")
+    if run["practice"]:
+        say("practice run: the masters pass only logs what it would do; no chain is created and no plan file changes.")
+    elif store.read_mode() != "live":
+        say("mode is observe: this master run only logs what it would do. Nothing is created until make chain-live.")
+    else:
+        say("The masters pass takes it from here, one step at a time. You only merge and answer; "
+            f"stop it with make chain-cancel PLAN={args.plan}.")
+    return OK
+
+
 # ----------------------------------------------------------------------------- list, show, cancel
-
-def age(seconds: int) -> str:
-    seconds = max(0, seconds)
-    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
-        if seconds >= size:
-            return f"{seconds // size}{unit}"
-    return f"{seconds}s"
-
-
-def unconfirmed_launch(chain: dict) -> bool:
-    """A launch was decided and never confirmed: a session may be running that the chain cannot name or adopt."""
-    intent = chain.get("intent")
-    return isinstance(intent, dict) and intent.get("phase") in ("launching", "launched") \
-        and chain.get("state") not in stage_chain.TERMINAL
-
 
 def intent_advice(chain: dict) -> str:
     """What to do about an unconfirmed launch: `chain-resume` is refused (it could start a second session for the
@@ -429,59 +614,120 @@ def intent_advice(chain: dict) -> str:
             f"make chain-cancel PLAN={chain['chain_id']}; (3) start again: make chain-start PLAN={chain['repo']}/{chain['plan']}")
 
 
-def next_action(chain: dict) -> str:
-    state, link = chain["state"], chain["link"]
-    if unconfirmed_launch(chain):
-        return "launch never confirmed: check claude agents, cancel, then start again (make chain-resume is refused)"
-    table = {
-        "starting": f"launch {chain['from_stage']} on the next tick",
-        "running": f"wait for the {link} record",
-        "waiting-user": "answer the waiting question",
-        "usage-limited": "wait for the usage limit to reset",
-        "waiting-ui-push": "run /git-push yourself",
-        "waiting-merge": f"merge PR {chain.get('pr')}",
-        "waiting-capacity": "launch when memory frees",
-        "needs-user": f"decide, then {stage_chain.resume_command(chain)}",
-        "blocked": f"fix the cause, then {stage_chain.resume_command(chain)}",
-        "parked": f"{stage_chain.resume_command(chain)} when ready",
-    }
-    text = table.get(state, "-")
-    if chain["link"] in ("plan-reviewer", "run-plan") and chain.get("reason") in (
-            f"{chain['link']} reported blocked", f"{chain['link']} needs a decision"):
-        text = f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"
-    return text + (" (shadow: would launch only)" if chain["shadow"] and text != "-" else "")
-
-
 def last_session_name(chain: dict) -> str:
     return next((s.get("name") for s in reversed(chain["sessions"]) if s.get("name")), "-") or "-"
 
 
+def find_run(ref: str, runs: list[dict]) -> dict | None:
+    """The master run a ref names: its id (`m-...`), or `<repo>/<master>` (the unfinished run, else the newest). None
+    when the ref names no run, so the chain lookup goes on as before; a master id that matches no run is a refusal."""
+    if CHAIN_ID.match(ref):
+        return None
+    if stage_chain.MASTER_ID.match(ref):
+        found = next((run for run in runs if run["master_id"] == ref), None)
+        if found is None:
+            raise Refusal(NO_CHAIN, f"no master run {ref}")
+        return found
+    try:
+        bucket, name = stage_result.split_plan_arg(ref)
+    except stage_result.Usage:
+        return None
+    matching = [run for run in runs if (run["repo"], run["plan"]) == (bucket, name)]
+    live = [run for run in matching if masters.is_unfinished(run)]
+    return max(live or matching, key=lambda r: (r["created_at"], r["master_id"])) if matching else None
+
+
+def refuse_review_only(chain: dict) -> None:
+    """A review-only chain belongs to its master run: no command acts on it directly."""
+    if chain.get("review_only") is not True:
+        return
+    parent = chain.get("parent")
+    owner = parent.get("master_id") if isinstance(parent, dict) else None
+    named = f"master run {owner}" if owner else "its master run"
+    raise Refusal(USAGE, f"chain {chain['chain_id']} is the review of a master plan and is not handled directly: "
+                         f"use {named} (make chain-show/chain-cancel/chain-resume PLAN={owner or '<repo>/<master>'})")
+
+
+def step_total(run: dict) -> str:
+    return stage_chain_text.step_total(run)
+
+
+def master_row(run: dict, stamp: int) -> tuple[str, ...]:
+    where = stage_chain_text.master_where(run)
+    waiting = where + (f": {run['reason']}" if run["reason"] else "")
+    return (run["master_id"], f"{run['repo']}/{run['plan']}", run["state"], age(stamp - run["state_since"]), waiting[:60], "-",
+            master_next_action(run))
+
+
 def cmd_ls(args: argparse.Namespace) -> int:
+    only_runs = getattr(args, "masters", False)
     try:
         chains = load_all(lenient=True)
+        runs = load_runs_lenient() if only_runs or not args.json else []  # `ls --json` never reads the masters
     except Refusal as exc:
         return fail(exc.code, str(exc))
     stamp = store.now()
+    if only_runs and args.json:
+        say(json.dumps(runs, sort_keys=True))
+        return OK
     if args.json:
         say(json.dumps(chains, sort_keys=True))
         return OK
-    if not chains:
-        say("no chains")
+    if only_runs:
+        chains = []
+    if not chains and not runs:
+        say("no master runs" if only_runs else "no chains")
         return OK
     rows = [("ID", "PLAN", "STATE", "AGE", "WAITING", "SESSION", "NEXT")]
-    for chain in sorted(chains, key=lambda c: (c["created_at"], c["chain_id"])):
-        rows.append((chain["chain_id"], f"{chain['repo']}/{chain['plan']}", chain["state"],
-                     age(stamp - chain["state_since"]), (chain["reason"] or "-")[:60], last_session_name(chain),
-                     next_action(chain)))
+    listed = [(run["created_at"], run["master_id"], master_row(run, stamp)) for run in runs]
+    for chain in chains:
+        listed.append((chain["created_at"], chain["chain_id"],
+                       (chain["chain_id"], f"{chain['repo']}/{chain['plan']}", chain["state"],
+                        age(stamp - chain["state_since"]), (chain["reason"] or "-")[:60], last_session_name(chain),
+                        next_action(chain))))
+    rows += [row for _created, _id, row in sorted(listed, key=lambda item: item[:2])]
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     for row in rows:
         say("  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip())
     return OK
 
 
+def show_master(run: dict, chains: list[dict]) -> int:
+    """The run, every step of its master with its state and chain, and the run's last 10 events."""
+    say(masters.dumps(run).rstrip())
+    by_id = {chain["chain_id"]: chain for chain in chains}
+    current = by_id.get(run["chain_id"] or "")
+    say(f"current chain: {current['chain_id']} ({current['state']})" if current else "current chain: none")
+    found = open_plan(f"{run['repo']}/{run['plan']}")
+    say("steps:" if not isinstance(found, str) else f"steps: unavailable ({found})")
+    for item in [] if isinstance(found, str) else found[1].steps:
+        ids = run["chains"].get(str(item.n), [])
+        names = ", ".join(f"{cid} ({by_id[cid]['state'] if cid in by_id else 'missing'})" for cid in ids) or "no chain"
+        say(f"  {item.n}. {item.title} [{item.status or 'todo'}] {names}")
+    lines: list[str] = []
+    unreadable = False
+    try:
+        for line in (store.state_dir() / "events.jsonl").read_text().splitlines():
+            if f'"master_id": "{run["master_id"]}"' in line:
+                lines.append(line)
+    except FileNotFoundError:
+        pass
+    except OSError:
+        unreadable = True
+    say("recent events:" if lines else "events log unreadable" if unreadable else "no events logged")
+    for line in lines[-10:]:
+        say("  " + line)
+    return OK
+
+
 def cmd_show(args: argparse.Namespace) -> int:
     try:
-        chain = pick_chain(args.ref, load_all(lenient=True))
+        chains = load_all(lenient=True)
+        run = find_run(args.ref, load_runs_lenient())
+        if run is not None:
+            return show_master(run, chains)
+        chain = pick_chain(args.ref, chains)
+        refuse_review_only(chain)
     except Refusal as exc:
         return fail(exc.code, str(exc))
     say(stage_chain.dumps(chain).rstrip())
@@ -498,23 +744,51 @@ def cmd_show(args: argparse.Namespace) -> int:
     return OK
 
 
-def cmd_cancel(args: argparse.Namespace) -> int:
-    try:
-        with store.locked():
-            chain = pick_chain(args.ref, load_all(lenient=True))
-            if chain["state"] in stage_chain.TERMINAL:
-                return fail(NOTHING, f"chain {chain['chain_id']} is already {chain['state']}")
-            stamp = store.now()
-            was = chain["state"]
-            chain.update(state="cancelled", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
-                         reason="cancelled by the user", held_state=None)
-            store.save_chain(chain)
-            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "cancel", "from": was}])
-    except Refusal as exc:
-        return fail(exc.code, str(exc))
-    except store.LockBusy as exc:
-        return fail(LOCK_BUSY, str(exc))
-    say(f"chain {chain['chain_id']} cancelled")
+def mark_cancelled(chain: dict, stamp: int) -> str:
+    """The chain as the user's cancel leaves it (changed in place); returns its state before."""
+    was = chain["state"]
+    chain.update(state="cancelled", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
+                 reason="cancelled by the user", held_state=None)
+    return was
+
+
+def chains_to_cancel(run: dict, chains: list[dict]) -> list[dict]:
+    """The active chains of a run's current step (or of its master review) that its cancel also cancels: found by the
+    run's own id and by `parent`, so a chain saved before a crash recorded it is found too. A chain that waits for the
+    user's merge is left alone."""
+    wanted = {run["chain_id"]} if run["chain_id"] else set()
+    wanted.update(chain["chain_id"] for chain in masters.chains_for_run(chains, run["master_id"], run["step"]))
+    if run["step"] is None or run["state"] == "reviewing":
+        wanted.update(chain["chain_id"] for chain in masters.chains_for_run(chains, run["master_id"], None))
+    return [chain for chain in chains if chain["chain_id"] in wanted and store.is_active(chain)
+            and chain["state"] != "waiting-merge"]
+
+
+def cancel_master(run: dict, chains: list[dict]) -> tuple[dict, list[dict]]:
+    """Cancel a master run, then its current chain, under the caller's lock. The run is written first: a crash between
+    the two (`master-cancelled`) leaves a live chain the user can cancel and a cancelled run, never a notice that the
+    user cancelled the step."""
+    if run["state"] in masters.TERMINAL:
+        raise Refusal(NOTHING, f"master run {run['master_id']} is already {run['state']}")
+    stamp = store.now()
+    was = run["state"]
+    run.update(state="cancelled", state_since=stamp, updated_at=max(stamp, run["updated_at"]), reason="cancelled by the user",
+               notice_owed=False)
+    masters.save_run(run)
+    store.append_events([{"ts": stamp, "event": "master-cancel", "master_id": run["master_id"], "from": was}])
+    crash_point("master-cancelled")
+    stopped = []
+    for chain in chains_to_cancel(run, chains):
+        previous = mark_cancelled(chain, stamp)
+        store.save_chain(chain)
+        store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "cancel", "from": previous,
+                              "master_id": run["master_id"]}])
+        stopped.append(chain)
+    return run, stopped
+
+
+def report_cancelled_chain(chain: dict) -> None:
+    """What the user is told after a chain was cancelled: the sessions it started are not stopped."""
     live = [s.get("short_id") or s.get("session_id") for s in chain["sessions"] if s.get("short_id") or s.get("session_id")]
     intent = chain.get("intent")
     if isinstance(intent, dict) and intent.get("phase") in ("launching", "launched"):
@@ -525,6 +799,40 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     if live:
         say("sessions this chain started are not stopped; stop any still running with: claude stop <id>  ("
             + ", ".join(str(item) for item in live) + ")")
+
+
+def cmd_cancel(args: argparse.Namespace) -> int:
+    try:
+        with store.locked():
+            chains = load_all(lenient=True)
+            run = find_run(args.ref, load_runs_lenient())
+            if run is not None:
+                require_user()
+                run, stopped = cancel_master(run, chains)
+            else:
+                chain = pick_chain(args.ref, chains)
+                refuse_review_only(chain)
+                if chain["state"] in stage_chain.TERMINAL:
+                    return fail(NOTHING, f"chain {chain['chain_id']} is already {chain['state']}")
+                stamp = store.now()
+                was = mark_cancelled(chain, stamp)
+                store.save_chain(chain)
+                store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "cancel", "from": was}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    if run is not None:
+        say(f"master run {run['master_id']} cancelled: no further step starts"
+            + (f"; chain {', '.join(c['chain_id'] for c in stopped)} cancelled too" if stopped else "")
+            + ("; no chain was running (a PR that waits for your merge is left alone)" if not stopped else ""))
+        for chain in stopped:
+            report_cancelled_chain(chain)
+        return OK
+    say(f"chain {chain['chain_id']} cancelled")
+    report_cancelled_chain(chain)
     return OK
 
 
@@ -562,18 +870,42 @@ def launch_prompt(chain: dict, stage: str, records: dict | None, record_id: str 
 def plan_creator_prompt(chain: dict) -> str:
     """`/plan-creator step <N> of <master> (repo <dir>) <plan>.md`: what `make plan-next` prints for the step, then the
     name of the plan file to write, all on one line. Every part must be a plain argument, else nothing starts."""
+    if chain.get("request") is not None:
+        return request_prompt(chain)
     parent = chain.get("parent")
     if stage_chain.parent_problems(parent, False):
         raise stage_chain_sessions.LaunchRefused("the chain has no usable step to plan")
-    if chain["repo"] == "stronghold":
-        repo_dir: str | None = "stronghold"
-    else:
-        found = stage_result.find_repo_dir(chain["repo"])
-        repo_dir = found[0] if found else None
+    repo_dir = bucket_repo_dir(chain["repo"])
     parts = (parent["step"], parent["master"], repo_dir, f"{chain['plan']}.md")
     if not all(isinstance(part, str) and SAFE_ARG.match(part) for part in parts):
         raise stage_chain_sessions.LaunchRefused("the step, master, repo or plan name is not a plain argument")
     return f"/plan-creator step {parts[0]} of {parts[1]} (repo {parts[2]}) {parts[3]}"
+
+
+def bucket_repo_dir(bucket: str) -> str | None:
+    """The repo directory a plan-creator session is told to work in: `stronghold` for the stronghold bucket, else the
+    directory whose `Plans bucket` seam names the bucket; None when there is none."""
+    if bucket == "stronghold":
+        return "stronghold"
+    found = stage_result.find_repo_dir(bucket)
+    return found[0] if found else None
+
+
+def request_prompt(chain: dict) -> str:
+    """`/plan-creator (repo <dir>) <repo>/<plan>.md from the request in <path> in topic <topic>`. The request text never
+    enters the prompt: only the path of the file, which the session reads itself. Raises LaunchRefused when the chain's
+    request is not well formed or the bucket has no repo directory (nothing starts: the session would have to guess)."""
+    if stage_chain.request_problems(chain) or chain.get("parent") is not None:
+        raise stage_chain_sessions.LaunchRefused("the chain has no usable request to plan from")
+    repo_dir = bucket_repo_dir(chain["repo"])
+    if repo_dir is None:
+        raise stage_chain_sessions.LaunchRefused("no repo directory for the bucket")
+    request = chain["request"]
+    topic = request.split("/")[-3]
+    plan_file = f"{chain['repo']}/{chain['plan']}.md"
+    if not all(SAFE_ARG.match(part) for part in (repo_dir, plan_file, topic)) or not SAFE_PATH.match(request):
+        raise stage_chain_sessions.LaunchRefused("the repo, plan, topic or request path is not a plain argument")
+    return f"/plan-creator (repo {repo_dir}) {plan_file} from the request in {request} in topic {topic}"
 
 
 SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+\.md$")
@@ -1135,6 +1467,60 @@ def busy_in_own_session(chain: dict, listing: list[dict] | None) -> str | None:
     return last["session_id"][:8] if busy else None
 
 
+def sub_plan_state(path: Path, parsed: plan_parse.Step) -> tuple[str | None, bool, bool]:
+    """(sub-plan file stem, started, reviewed) of a master step. A sub-plan that is completed or cannot be read counts
+    as started: the master run then never starts a second chain for it."""
+    link = parsed.sub_plan_link
+    if not link or link.strip().lower() == "none":
+        return None, False, False
+    resolved = plan_parse.resolve_link(path, link)
+    if resolved.path is None:
+        return None, False, False
+    stem, bucket = resolved.path.stem, resolved.path.parent.parent.parent.name
+    arg = f"{bucket}/{stem}"
+    found = open_plan(arg)
+    started = True if isinstance(found, str) else plan_started(found[1])
+    return stem, started, needed_record(arg, "run-plan") is None
+
+
+def run_step_started(run: dict) -> bool | None:
+    """Has the run's current step been started (a rank above 0, or a started sub-plan)? A run with no step is the
+    master's own review: not started. None when the step cannot be read: a resume then releases no chain."""
+    label = run["step"]
+    if label is None:
+        return False
+    try:
+        path = stage_result.find_plan(run["repo"], run["plan"])
+        found = stage_chain_steps.RealStepGate.resolver().lookup(run["repo"], run["plan"], label)
+        if path is None or found is None:
+            return None
+        _doc, parsed, rank = found
+        return True if rank != 0 else sub_plan_state(path, parsed)[1]
+    except Exception as exc:  # noqa: BLE001 - an unreadable master reads as "unknown", never as "not started"
+        print(f"stage-chain: could not read step {label} of {run['repo']}/{run['plan']}: {type(exc).__name__}: "
+              f"{stage_result.mask(str(exc))[:200]}", file=sys.stderr)
+        return None
+
+
+def resume_master(run: dict, chains: list[dict]) -> int:
+    """`resume` on a master run, under the caller's lock (the user only is checked by the caller). Only a run in
+    `needs-user` is resumed; the rules of what it releases are `masters.resume_run`."""
+    if run["state"] != "needs-user":
+        return fail(NOTHING, f"master run {run['master_id']} is {run['state']}: nothing to resume")
+    stamp = store.now()
+    started = run_step_started(run)
+    new = masters.resume_run(run, stamp, started, {chain["chain_id"]: chain["state"] for chain in chains})
+    masters.save_run(new)
+    store.append_events([{"ts": stamp, "event": "master-resume", "master_id": run["master_id"], "step": run["step"],
+                          "step_started": started, "released": sorted(set(new["released"]) - set(run["released"]))}])
+    allowed = set(new["released"]) != set(run["released"])
+    say(f"master run {run['master_id']} resumed ({new['state']}): "
+        + ("one more chain may be created for the current step" if allowed else
+           "no extra chain: start the step's chain yourself if it needs one, the run adopts it by name"
+           if started else "the cause is checked again on the next masters pass"))
+    return OK
+
+
 def cmd_resume(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None,
                step_gate: stage_chain_steps.StepGate | None = None) -> int:
     adapter = adapter or stage_chain_sessions.RealSessions()
@@ -1142,7 +1528,11 @@ def cmd_resume(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions 
         with store.locked():
             require_user(adapter)  # inside the lock: a launcher holds it until the new session's id is saved
             chains = load_all()
+            run = find_run(args.ref, load_runs_lenient())
+            if run is not None:
+                return resume_master(run, chains)
             chain = pick_chain(args.ref, chains)
+            refuse_review_only(chain)
             if unconfirmed_launch(chain):
                 return fail(NOTHING, intent_advice(chain))
             stamp = store.now()
@@ -1794,10 +2184,15 @@ def cron_log_path() -> Path:
     return Path(os.environ.get("HOSTQ_DIR") or Path.home() / ".local" / "state" / "hostq") / "stage-chain-tick-cron.log"
 
 
-def rotate_cron_log() -> None:
+def masters_cron_log_path() -> Path:
+    """The file the masters cron line appends the pass's stderr to (host_guard.py `STATE`)."""
+    return cron_log_path().with_name("masters-cron.log" if stage_result.test_mode() else "stage-chain-masters-cron.log")
+
+
+def rotate_cron_log(path: Path | None = None) -> None:
     """Keep the cron log from growing for ever: past 2 MB it moves to `.1` (one old copy). The cron shell opens the
     file anew every run, so a rename between runs is safe. Never raises."""
-    path = cron_log_path()
+    path = path or cron_log_path()
     with contextlib.suppress(OSError):
         if path.stat().st_size >= CRON_LOG_MAX:
             os.replace(path, path.with_name(path.name + ".1"))
@@ -1805,17 +2200,19 @@ def rotate_cron_log() -> None:
 
 def cmd_tick(_args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None,
              sender: alerts.Sender | None = None, pr_reader: stage_chain_pr.PrReader | None = None,
-             step_gate: stage_chain_steps.StepGate | None = None) -> int:
+             step_gate: stage_chain_steps.StepGate | None = None, windows: cw.Windows | None = None) -> int:
     """One pass over every chain that is not over. A tick that finds the lock held exits 17: the earlier tick is still
     working. The whole tick, alert round included, ends after its budget (90 s): see `arm_watchdog`. With no chain in
-    a non-final state it never runs `claude` or `gh`, but still sends alerts, prunes and writes the heartbeat."""
+    a non-final state it never runs `claude` or `gh`, but still sends alerts, prunes and writes the heartbeat. The plan
+    windows pass runs last (see `run_windows`); the real tmux adapter is built only when the config key `windows` is 1."""
     adapter = adapter or stage_chain_sessions.RealSessions()
     sender = sender or alerts.RealSender()
+    windows = windows if windows is not None else windows_if_on()
     budget = tick_budget()
     deadline = time.monotonic() + budget
     armed = arm_watchdog(budget)
     try:
-        return _tick(adapter, sender, deadline, budget, pr_reader, step_gate)
+        return _tick(adapter, sender, deadline, budget, pr_reader, step_gate, windows)
     finally:
         if armed:
             disarm_watchdog()
@@ -1956,21 +2353,27 @@ def _apply_polls(run: TickRun, answers: dict[str, dict | None]) -> None:
                               "chains": [c["chain_id"] for c, _ in run.deferred]}])
 
 
+CLOSE_QUIET = {"done": stage_chain.CLOSE_AFTER, "blocked": stage_chain.CLOSE_AFTER,
+               "working": stage_chain.CLOSE_AFTER_WORKING}
+
+
 def _close_one(run: TickRun, chain: dict, sid: str, entry: dict | None) -> dict:
-    """Close one session whose stage is over. Only a listed background session that is `done` or `blocked`, `idle`, not
-    waiting and silent for CLOSE_AFTER is stopped; anything unknown leaves it open. `blocked` is Claude's own label for
-    a last turn that left something open: with the stage over it is out of date, and a real pending question shows as
-    `waiting`, not `idle`. Returns the chain to go on with."""
+    """Close one session whose stage is over. Only a listed background session that is `done`, `blocked` or `working`,
+    `idle`, not waiting and silent for its `CLOSE_QUIET` time is stopped; anything unknown leaves it open. `blocked` is
+    Claude's own label for a last turn that left something open: with the stage over it is out of date, and a real
+    pending question shows as `waiting`, not `idle`. `working` can stay on an idle session for hours after its last turn
+    (2026-12-28: four of them filled the session limit); it may also mean a background job, hence the longer silence.
+    Returns the chain to go on with."""
     gone = entry is None or entry.get("state") == "stopped" or (entry.get("state") == "done" and entry.get("pid") is None)
     if not gone:
         assert entry is not None
-        if entry.get("kind") != "background" or entry.get("state") not in ("done", "blocked") \
-                or entry.get("status") != "idle" \
+        quiet_needed = CLOSE_QUIET.get(entry.get("state"))
+        if entry.get("kind") != "background" or quiet_needed is None or entry.get("status") != "idle" \
                 or entry.get("waitingFor"):
             return chain
         quiet_since = run.adapter.progress_at(sid)
         if isinstance(quiet_since, bool) or not isinstance(quiet_since, (int, float)) \
-                or store.now() - quiet_since < stage_chain.CLOSE_AFTER:
+                or store.now() - quiet_since < quiet_needed:
             return chain  # the user may be talking to it
         if launch_allowed():
             return chain  # chaining was switched off meanwhile: every session is left alone
@@ -2009,9 +2412,25 @@ def _close_finished(run: TickRun) -> None:
         return  # already reported by the passes before this one
 
 
+def windows_if_on() -> cw.Windows | None:
+    """The real tmux adapter when the config key `windows` is 1, else None (no tmux process is ever started). Read before
+    any chain; a config that cannot be read leaves windows off."""
+    try:
+        return cw.RealWindows() if store.load_config().get("windows") == 1 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run_windows(deadline: float, stamp: int, windows: cw.Windows | None) -> None:
+    """The plan windows pass, after the alert round. It reads its own config and chains (`run.config` is empty after a
+    refused tick), never raises and never changes a chain or the tick's exit code. `windows` None still lets it log a bad
+    `windows` config value once."""
+    cw.windows_pass(deadline, stamp, windows)
+
+
 def _tick(adapter: stage_chain_sessions.Sessions, sender: alerts.Sender, deadline: float, budget: float,
           pr_reader: stage_chain_pr.PrReader | None = None,
-          step_gate: stage_chain_steps.StepGate | None = None) -> int:
+          step_gate: stage_chain_steps.StepGate | None = None, windows: cw.Windows | None = None) -> int:
     stamp = store.now()
     run = TickRun(adapter, deadline, budget, stamp, pr_reader, step_gate)
     try:
@@ -2024,6 +2443,7 @@ def _tick(adapter: stage_chain_sessions.Sessions, sender: alerts.Sender, deadlin
         code = refusal_exit(exc, stamp)
         if run.alert_chains is not False:
             run_alerts(run.alert_chains, stamp, sender)
+        run_windows(deadline, stamp, windows)  # also after a refused tick (an unreadable chain file), never after the two below
         return code
     except store.LockBusy as exc:
         return fail(LOCK_BUSY, str(exc))
@@ -2031,6 +2451,7 @@ def _tick(adapter: stage_chain_sessions.Sessions, sender: alerts.Sender, deadlin
         return fail(BAD_STATE, str(exc))
     # the alert round runs after the state lock is released: a slow Discord never holds up user commands or the next tick
     run_alerts(run.alert_chains, stamp, sender)
+    run_windows(deadline, stamp, windows)
     return OK
 
 
@@ -2126,7 +2547,42 @@ def cmd_deadman(_args: argparse.Namespace, sender: alerts.Sender | None = None) 
     return ALERT_FAILED
 
 
-def status_report(stamp: int | None = None) -> dict:
+def masters_flags(stamp: int) -> list[dict]:
+    """The masters pass in `status`: a warning only while an unfinished master run exists and the pass has not completed
+    for 15 minutes (a host with no run needs no pass). Unreadable run files warn too: their notices cannot be checked."""
+    try:
+        runs, bad = masters.load_runs()
+    except store.StoreError:
+        return [{"level": "warn", "text": "the master run directory cannot be read; make chain-ls"}]
+    flags = []
+    if bad:
+        flags.append({"level": "warn", "text": f"{len(bad)} master run file(s) unreadable; make chain-ls"})
+    beat = store.read_heartbeat(masters.HEARTBEAT_FILE)
+    if masters.heartbeat_stale(runs, beat, stamp):
+        last = "never ran" if beat is None else f"last ran {alerts.format_age(max(stamp - beat, 0))} ago"
+        flags.append({"level": "warn", "text": f"a master run is waiting and the masters pass {last}; "
+                                               "check crontab -l (stage-chain.sh masters) and its log"})
+    return flags
+
+
+def windows_flags(stamp: int, windows: cw.Windows | None = None) -> list[dict]:
+    """One warning when the window passes have failed for over 30 minutes with `windows` = 1 while tmux is running (a tmux
+    that is down explains itself). Read-only; a missing or unreadable `windows-failing` counts as not failing."""
+    try:
+        if store.load_config().get("windows") != 1:
+            return []
+        since = cw.failing_since()
+        if since is None or stamp - since <= cw.FAILING_WARN_AFTER:
+            return []
+        if not (windows or cw.RealWindows()).alive():
+            return []
+    except Exception:  # noqa: BLE001 - a status line must never fail the status
+        return []
+    return [{"level": "warn", "text": f"stage-chain plan windows have failed for {alerts.format_age(stamp - since)} "
+                                      "while tmux is running; see window-error in the events log"}]
+
+
+def status_report(stamp: int | None = None, windows: cw.Windows | None = None) -> dict:
     """What `make doctor` and `make host-health` show: watcher age, mode, OFF, parked and shadow chains, undelivered
     alerts, each as a level (warn|info) plus a line. Read-only, no lock."""
     stamp = store.now() if stamp is None else stamp
@@ -2177,6 +2633,8 @@ def status_report(stamp: int | None = None) -> dict:
         flags.append({"level": "info", "text": f"{len(shadow)} shadow chain(s) (observe mode: nothing is launched for them)"})
     if bad:
         flags.append({"level": "warn", "text": f"{len(bad)} stage-chain state file(s) unreadable; nothing launches"})
+    flags += masters_flags(stamp)
+    flags += windows_flags(stamp, windows)
     if undelivered or failing:
         flags.append({"level": "warn", "text": f"{undelivered} stage-chain alert(s) not delivered yet"
                                                + (f", {failing} failed send(s) in a row; check the webhook file" if failing else "")})
@@ -2192,6 +2650,21 @@ def cmd_status(args: argparse.Namespace) -> int:
         for flag in report["flags"]:
             say(f"{flag['level']:<5} {flag['text']}")
     return DENIED if any(f["level"] == "warn" for f in report["flags"]) else OK
+
+
+def cmd_window_open(args: argparse.Namespace, win: cw.Windows | None = None) -> int:
+    """Open (or adopt) the tmux window of the plan or master run REF names, or the overview (`plans`), now. A user
+    command: refused inside a chain session (15); an explicit request, so it ignores OFF and observe mode but needs the
+    config key `windows` to be 1. Exit 21: nothing opened, with one plain line saying why."""
+    try:
+        require_user()
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    ok, message = cw.open_now(args.ref, win)
+    if not ok:
+        return fail(NOTHING, message)
+    say(message)
+    return OK
 
 
 def cmd_env_names(_args: argparse.Namespace) -> int:
@@ -2378,6 +2851,14 @@ def step_grants(chain: dict, entry: dict) -> dict:
             "parent": {key: parent[key] for key in ("master_repo", "master", "step")}}
 
 
+def push_grants(chain: dict, entry: dict) -> dict:
+    """The commit whose screenshots the user approved, for the chain's `/git-push` session only."""
+    head = chain.get("ui_approved_head")
+    if entry.get("stage") != "git-push" or not isinstance(head, str) or not stage_result.SHA_RE.match(head):
+        return {}
+    return {"ui_approved_head": head}
+
+
 def cmd_policy(args: argparse.Namespace) -> int:
     """Exit 0 and the saved authorizations only for a session this plan's active chain launched or resumed."""
     session = args.session if args.session is not None else os.environ.get(SESSION_ENV, "")
@@ -2401,7 +2882,7 @@ def cmd_policy(args: argparse.Namespace) -> int:
                 if entry.get("stage") == "pr-review-fixer" and (
                         entry is not chain["sessions"][-1] or chain["state"] not in FIXER_POLICY_STATES):
                     continue  # an earlier round's session, or one that outlived its round: never granted again
-                say(json.dumps({**chain["authorizations"], **step_grants(chain, entry),
+                say(json.dumps({**chain["authorizations"], **step_grants(chain, entry), **push_grants(chain, entry),
                                 "chain_id": chain["chain_id"], "plan": f"{bucket}/{name}",
                                 "stage": entry.get("stage"), "round": chain["round"]}, sort_keys=True))
                 return OK
@@ -2415,12 +2896,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     start = sub.add_parser("start")
     start.add_argument("plan")
-    start.add_argument("--from", dest="from_stage", default="plan-reviewer")
+    start.add_argument("--from", dest="from_stage", default=None, help=f"default {DEFAULT_FROM}; refused for a master plan")
     how = start.add_mutually_exclusive_group()
     how.add_argument("--check", action="store_true")
     how.add_argument("--practice", action="store_true", help="start a shadow chain only; refused when mode is live")
+    plan_cmd = sub.add_parser("plan")
+    plan_cmd.add_argument("plan")
+    plan_cmd.add_argument("--request", required=True)
+    plan_cmd.add_argument("--check", action="store_true")
     listing = sub.add_parser("ls")
     listing.add_argument("--json", action="store_true")
+    listing.add_argument("--masters", action="store_true", help="master runs only (with --json: the array of runs)")
     for name in ("show", "cancel", "resume"):
         sub.add_parser(name).add_argument("ref")
     sub.choices["resume"].add_argument("--confirm", action="store_true")
@@ -2434,6 +2920,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("tick")
     sub.add_parser("deadman")
     sub.add_parser("env-names")
+    sub.add_parser("window-open").add_argument("ref")
     status = sub.add_parser("status")
     status.add_argument("--json", action="store_true")
     sub.add_parser("test-alert")
@@ -2443,10 +2930,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-COMMANDS = {"start": cmd_start, "ls": cmd_ls, "show": cmd_show, "cancel": cmd_cancel, "resume": cmd_resume,
+COMMANDS = {"start": cmd_start, "plan": cmd_plan, "ls": cmd_ls, "show": cmd_show, "cancel": cmd_cancel, "resume": cmd_resume,
             "off": cmd_off, "on": cmd_on, "mode": cmd_mode, "live": cmd_live, "observe": cmd_observe,
             "policy": cmd_policy, "tick": cmd_tick, "test-alert": cmd_test_alert, "deadman": cmd_deadman,
-            "status": cmd_status, "env-names": cmd_env_names}
+            "status": cmd_status, "env-names": cmd_env_names, "window-open": cmd_window_open}
 
 
 def main(argv: list[str]) -> int:

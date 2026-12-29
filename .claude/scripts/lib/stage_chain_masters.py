@@ -16,8 +16,9 @@ minus 15 s) and is not started when that is under 30 s; a chain is not created w
 A skipped call is a delay, never a counted attempt.
 
 Crash points (`STAGE_CHAIN_CRASH_AFTER`): `master-chain-saved` (chain saved, run not yet: the next pass adopts the
-chain by its `parent`) and `master-reconciled` (reconcile returned, result not yet saved: the next pass reconciles
-again, which is safe and costs no second chain).
+chain by its `parent`) and `master-reconciled` (reconcile returned, result not yet saved: if the step then reads
+merged the run advances without having set `sync_pending`, and the plans sweeper commits what reconcile wrote; if it
+still reads unmerged the next pass reconciles again, which costs no second chain).
 """
 
 from __future__ import annotations
@@ -52,7 +53,7 @@ LOCK_WAIT = 5.0  # the state lock, per read or save
 ROUNDS = 3  # reconcile, then sync, then the decision that follows both
 MASTER_CRASH_STEPS = ("master-chain-saved", "master-reconciled")  # a separate set: cli.CRASH_STEPS is a launch pin
 SCRIPTS = Path(__file__).resolve().parent.parent
-FIRST_STAGE_REVIEW = "plan-reviewer"
+REVIEW_STAGE = cli.DEFAULT_FROM  # where the master's own review chain starts
 
 
 def log(text: str) -> None:
@@ -176,7 +177,8 @@ class RealMasterReader(MasterReader):
             resolver = stage_chain_steps.RealStepGate.resolver()
             index = plan_lifecycle.plan_index(self.store())
         except Exception as exc:  # noqa: BLE001 - the pass logs it per run and carries on with the next
-            raise MasterUnreadable(f"{run['repo']}/{run['plan']} cannot be read ({type(exc).__name__})") from exc
+            raise MasterUnreadable(f"{run['repo']}/{run['plan']} cannot be read ({type(exc).__name__}: "
+                                   f"{stage_result.mask(str(exc))[:200]})") from exc
         results = {item.label: item for item in resolver.results if (item.bucket, item.stem) == (run["repo"], run["plan"])}
         steps = []
         for label in step_label_numbers(path, doc):
@@ -211,27 +213,11 @@ class RealMasterReader(MasterReader):
     def view_step(self, path: Path, run: dict, label: str, found: tuple, result: plan_deps.StepResult | None,
                   resolver: plan_deps.Resolver) -> dict:
         _doc, parsed, rank = found
-        sub_plan, started, reviewed = self.sub_plan_state(path, parsed)
+        sub_plan, started, reviewed = cli.sub_plan_state(path, parsed)
         return {"label": label, "title": parsed.title, "branch": parsed.branch, "sub_plan": sub_plan, "sub_started": started,
                 "sub_reviewed": reviewed, "rank": rank, "state": result.state if result else None,
                 "status": (parsed.status or "todo")[:60], "reasons": list(result.reasons) if result else [],
                 "waits": [self.wait_of(item) for item in result.unmet] if result else []}
-
-    @staticmethod
-    def sub_plan_state(path: Path, parsed: plan_parse.Step) -> tuple[str | None, bool, bool]:
-        """(sub-plan file stem, started, reviewed). A sub-plan that is completed or cannot be read counts as started:
-        the master run then never starts a second chain for it."""
-        link = parsed.sub_plan_link
-        if not link or link.strip().lower() == "none":
-            return None, False, False
-        resolved = plan_parse.resolve_link(path, link)
-        if resolved.path is None:
-            return None, False, False
-        stem, bucket = resolved.path.stem, resolved.path.parent.parent.parent.name
-        arg = f"{bucket}/{stem}"
-        found = cli.open_plan(arg)
-        started = True if isinstance(found, str) else cli.plan_started(found[1])
-        return stem, started, cli.needed_record(arg, "run-plan") is None
 
     @staticmethod
     def wait_of(unmet: plan_deps.Unmet) -> dict:
@@ -348,7 +334,7 @@ class RealChainStarter(ChainStarter):
         except cli.Refusal as exc:
             return self.named(exc.code, str(exc), bucket, plan, chains)
         except Exception as exc:  # noqa: BLE001 - an unexpected failure is a refusal, never a start
-            return {"code": "UNCHECKED", "text": f"the start check failed ({type(exc).__name__})"}
+            return {"code": "UNCHECKED", "text": f"the start check failed ({type(exc).__name__}: {stage_result.mask(str(exc))[:200]})"}
         return None
 
     @staticmethod
@@ -434,7 +420,7 @@ class MastersPass:
             return
         if bad:
             log("unreadable master run files: " + ", ".join(f"{name} ({why})" for name, why in bad))
-        for run in self.rotate([item for item in runs if master.is_unfinished(item)]):
+        for run in self.rotate([item for item in runs if master.needs_visit(item)]):
             try:
                 self.process(run["master_id"])
             except Exception as exc:  # noqa: BLE001 - one run's failure never stops the others
@@ -442,6 +428,8 @@ class MastersPass:
                 log(f"run {run['master_id']} failed: {text}")
                 store.append_events_quietly([{"ts": self.clock.wall(), "event": "master-pass-failed",
                                               "master": run["master_id"], "error": stage_result.mask(text)}])
+        cli.rotate_cron_log(cli.masters_cron_log_path())
+        log(f"pass done: {len(runs)} run(s), {self.clock.wall() - stamp:.1f}s")
         store.write_heartbeat(max(stamp, self.clock.wall()), master.HEARTBEAT_FILE)
 
     def rotate(self, runs: list[dict]) -> list[dict]:
@@ -469,7 +457,7 @@ class MastersPass:
 
     def process(self, master_id: str) -> None:
         snap = self.snapshot(master_id)
-        if snap is None or not master.is_unfinished(snap.run):
+        if snap is None or not master.needs_visit(snap.run):
             return
         self.remember(master_id)
         if snap.off is not False:
@@ -565,7 +553,7 @@ class MastersPass:
         if parsed is None:
             return {}
         if not run.get("reviewed"):
-            key, bucket, plan, stage, parent = "review", run["repo"], run["plan"], FIRST_STAGE_REVIEW, None
+            key, bucket, plan, stage, parent = "review", run["repo"], run["plan"], REVIEW_STAGE, None
         else:
             ready = [item for item in parsed.steps if item.rank < master.MERGED and item.state == "ready" and item.rank == 0]
             if not ready:
@@ -594,7 +582,7 @@ class MastersPass:
                     store.append_events_quietly([{"ts": self.clock.wall(), "event": "master-decision-dropped", "master": run["master_id"]}])
                     return
                 for action in creates:
-                    self.save_new_chain(snap, action)
+                    self.save_new_chain(action)
                     cli.crash_point("master-chain-saved")  # chain on disk, run not yet: the next pass adopts it by parent
                 if changed:
                     master.save_run(new_run)
@@ -617,7 +605,7 @@ class MastersPass:
             return True
         return bool(creates) and (store.read_mode() != "live" or active_names(chains) != active_names(snap.chains))
 
-    def save_new_chain(self, snap: Snapshot, action: dict) -> None:
+    def save_new_chain(self, action: dict) -> None:
         stamp = self.clock.wall()
         chain = stage_chain.new_chain(action["chain_id"], action["repo"], action["plan"], action["from_stage"], False, stamp,
                                       parent=action["parent"], review_only=bool(action["review_only"]))

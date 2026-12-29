@@ -79,7 +79,7 @@ TOP_TYPES = {
 EVIDENCE_TYPES = {
     "github_issue": (int, str, type(None)), "outcome": str, "passes": int, "user_accepted": bool,
     "ui_change": str, "ui_reason": str, "screenshots": str, "pr": int, "part": str, "handoff": str,
-    "wait": str, "round": int, "rerun_of": str, "signature": str, "final_review": str,
+    "wait": str, "round": int, "rerun_of": str, "signature": str, "final_review": str, "ui_approved": bool,
 }
 
 
@@ -511,6 +511,8 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
         gaps.append("evidence.ui_reason is not one non-empty line")
     if shots is not None and not (shots in ("captured", "not-ui") or (shots.startswith("missing:") and one_line(shots[8:]))):
         gaps.append("evidence.screenshots is not captured, not-ui or missing:<reason>")
+    if evidence.get("ui_approved") is True and shots != "captured":
+        gaps.append("evidence.ui_approved needs captured screenshots")
     if change in ("yes", "unsure") and "screenshots" in required and shots in (None, "not-ui"):
         gaps.append(f"evidence.ui_change is {change} but there are no screenshots")
     if evidence.get("outcome") == NOTHING_TO_FIX:
@@ -817,6 +819,9 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
                 evidence["ui_change"] = args.ui_change
             if args.ui_reason is not None and one_line(args.ui_reason):
                 evidence["ui_reason"] = args.ui_reason.strip()
+                if args.ui_change in ("yes", "unsure") and not problems:
+                    require_ui_approval(args, bind)
+                    evidence.update({"screenshots": "captured", "ui_approved": True})
 
     elif stage == "git-push" and result == "pr-opened":
         evidence["pr"] = args.pr
@@ -907,6 +912,21 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             problems += nothing_to_fix_problems(args, bind, head, repo_path, over)
 
     return evidence, problems, over
+
+
+def require_ui_approval(args: argparse.Namespace, bind: Binding) -> None:
+    """A sub-repo build that changes the UI is ready only once the user approved screenshots of the real app. Refused
+    without a record (not downgraded), so the same session can still take them, ask, and run the command again."""
+    since = head_commit_time(bind.repo_path, bind.head) if bind.head else None
+    if args.screenshots == "captured" and since is not None and fresh_screenshots(bind.plan_path.parent, since):
+        missing = "" if args.ui_approved else "the user has not approved the screenshots"
+    else:
+        missing = f"no screenshot of the built app under {bind.plan_path.parent}/screenshots/ is newer than the last commit"
+    if missing:
+        raise Usage(f"nothing was recorded: this branch changes the UI and {missing}. Run the real app locally (seed data "
+                    "and use the dev identity when there is no test login), capture it 1280px and 420px wide, send the "
+                    "images to the user, ask them to approve, then run this again with --screenshots captured "
+                    "--ui-approved. If the app cannot be run, write --result blocked with the reason")
 
 
 def nothing_to_fix_problems(args: argparse.Namespace, bind: Binding, head: str | None, repo_path: Path,
@@ -1007,6 +1027,8 @@ def validate_write_args(args: argparse.Namespace) -> None:
         raise Usage("--outcome must be clean or capped")
     if args.outcome == NOTHING_TO_FIX and (args.stage, args.result) != ("pr-review-fixer", "needs-user"):
         raise Usage("--outcome nothing-to-fix is only for a pr-review-fixer needs-user record")
+    if args.ui_approved and (args.stage, args.result) != ("run-plan", "ready"):
+        raise Usage("--ui-approved is only for a run-plan ready record")
     if args.wait is not None:
         if args.wait != "ui-push" or (args.stage, args.result) != ("git-push", "needs-user"):
             raise Usage("--wait ui-push is only for a git-push needs-user record")
@@ -1279,6 +1301,8 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--ui-change", dest="ui_change")
     write.add_argument("--ui-reason", dest="ui_reason")
     write.add_argument("--screenshots")
+    write.add_argument("--ui-approved", dest="ui_approved", action="store_true",
+                       help="the user approved the screenshots of the built app in this session")
     check = sub.add_parser("check", help="validate the newest record of a stage")
     check.add_argument("plan")
     check.add_argument("--stage", required=True)

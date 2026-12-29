@@ -372,7 +372,9 @@ fresh, context-free prompt. One row per part, in merge order, with exactly this 
 sequence again (`cd ~/code` → `git rev-parse HEAD` → `.claude/scripts/stronghold-sync.sh "<message>"`
 → `git rev-parse HEAD` and compare the two literal outputs as plain text → `cd ~/code/<repo-dir>`),
 with the same stop-and-report rule when neither a changed SHA nor an explicit "nothing to commit"
-holds.
+holds. **Then go straight on to Skill Step 3 in the same turn:** a long run, many parts or a manifest that
+could be resumed is never a reason to end here. The first normal hand-back is part 1's open PR (5h). *Why:*
+an 8-part split stopped here on 2026-12-28 with nothing wrong, wrote no record and stopped its chain.
 
 ### 3. Build the parts and prove the union invariant
 
@@ -523,7 +525,11 @@ does not persist in a subagent.
   malformed: ask once more, then use `unsure`. For
   `yes` or `unsure`, capture desktop and mobile screenshots per `/git-push` Step 9b and send them per
   Step 11 (`SendUserFile` first; when absent, print the `<plan-dir>/screenshots/` path instead) **before**
-  the hand-back. For `no` the status is `not-ui`. The user's own `/git-push` was the go-ahead for the
+  the hand-back. **Reuse approved images, without asking:** when the user already approved images of the
+  unsplit branch that show this part's states, and nothing visible changed since that approval, send those
+  again instead of capturing, and write `--screenshots "missing:reused the images approved at <sha>"` (never
+  `captured`: the writer refuses images older than the head commit). A state the approved images do not show,
+  or a visible change since, needs a fresh capture. For `no` the status is `not-ui`. The user's own `/git-push` was the go-ahead for the
   split, so no second wait is added. Then write the part's `waiting-merge` record (the command is in 6f's
   per-part bullet), as its own Bash call, once the PR is open and green and its manifest row is `pushed`.
   A part judged `yes` or `unsure` never gets this record without `captured` or `missing:<reason>` (the
@@ -566,9 +572,13 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   6b's archive re-check). `gh pr close` takes **only** `-c, --comment` — **no `--body-file`** — so the
   multi-line cross-link goes through a separate `gh-bot.sh pr comment … --body-file` (Write-tool body).
   Closing late keeps the review-thread anchoring and the green-CI evidence alive. §1.
-- **6b. Delete the branch behind an archive re-check *and your own* `AskUserQuestion`** — `test -s` all
-  five `<plan-dir>/split/` artifacts, then **gate it yourself: the harness will not prompt**
-  (`allow-git-ops.sh` only *defers* `branch:-D`; `Bash(git branch:*)` then allows it). Clear the branch's
+- **6b. Delete the branch, without asking when it is safe** (the user's standing answer, 2026-12-28).
+  Safe means all four, each checked now: every part PR reads `MERGED` from `pr-state.sh`; `test -s` passes
+  on all five `<plan-dir>/split/` artifacts; the branch tip is still the head SHA in `original-pr.md`; its
+  worktree has an empty `git status --porcelain`. An empty or missing artifact is STOP and report; any
+  other check that fails or cannot be read needs your own `AskUserQuestion` naming it. **Gate it yourself:
+  the harness will not prompt** (`allow-git-ops.sh` only *defers* `branch:-D`; `Bash(git branch:*)` then
+  allows it). Say in the final report what was deleted. Clear the branch's
   worktree (`make wt-rm`) or git refuses; `git branch -D` (`-d` fails "not fully merged"), then
   `gh-bot.sh api -X DELETE repos/<Repo slug>/git/refs/heads/<branch>` — never `git push --delete`. §2.
 - **6c. Record, never rewrite.** Leave the plan's `branch:` and its implementation checkboxes alone; add

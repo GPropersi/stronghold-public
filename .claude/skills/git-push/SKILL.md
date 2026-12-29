@@ -482,7 +482,7 @@ Rationale: `/git-push` mutates code (mechanical fixes in Step 6, design-decision
 
 Decide from the exit code and stderr only; on any error (timeout, signal, other exit code) run it once more before concluding:
 
-- **Exit 0 with one JSON object on stdout:** `chain-launched`. Its keys `ui_push_refusal`, `accept_split` and `capacity_wait` each count only when exactly `true`; a missing or other value means "ask as today" for that case.
+- **Exit 0 with one JSON object on stdout:** `chain-launched`. Its keys `ui_push_refusal`, `accept_split` and `capacity_wait` each count only when exactly `true`; a missing or other value means "ask as today" for that case. `ui_approved_head`, when present, is the commit whose screenshots the user already approved (Step 7d-ii).
 - **Exit 1 with no output at all** (stderr empty; ignore only the Bash tool's own "Exit code 1" notice, which is not the script's output; any other line from the script is not this case): `typed` (the user ran this). Every question and step stays exactly as written here; nothing is stopped and nothing new is asked.
 - **Anything else** (exit 1 with a `stage-chain:` line on stderr, which means a chain session whose authority was withdrawn or whose state cannot be read; any other exit code; empty or invalid JSON; a missing script): `chain-unclear`. It may be a chain session whose authority was withdrawn (the user turned chaining off or cancelled the chain), so it never pushes or splits on its own: Step 7d-ii asks the "Chain check" question once, before any push or split, UI work or not.
 
@@ -517,7 +517,10 @@ Review fixes may have changed the diff, so judge the final one now with the shar
 
 **UI stop** (for `chain-launched` and `typed`). When the answer is `yes` or `unsure` **and no open PR exists for the branch** (a branch whose PR exists is exempt: that is a CI fix):
 
-- `chain-launched`: **no push, no split, no Steps 7e, 8, 9 or 9b** (this holds whatever any policy key says: no key ever allows pushing UI work). Run Step 10 (sync), then Step 10b's `ui-push` record, then print: *"This branch changes how the software looks or works, so I did not push it. Run `/git-push <repo-dir>:<branch>` yourself to review the screenshots and push."* with the judgment and reason. Nothing is asked.
+- `chain-launched`: the user must have approved screenshots of what is pushed.
+  1. **Already approved?** Yes when `ui_approved_head` is an ancestor of or equal to `HEAD` (`git merge-base --is-ancestor <ui_approved_head> HEAD`) and `git diff <ui_approved_head> HEAD` is empty or changes nothing a person sees (one more read-only judgment of that diff with the shared file; `unsure` counts as `yes`). Then continue to Step 7e, asking nothing.
+  2. **Otherwise ask here.** Capture the built feature as Step 9b says, send the images with `SendUserFile` (`/run-plan` Step 5's UI approval has the full recipe), say in plain language what differs from what was approved, and ask with `AskUserQuestion` (`header: "UI approval"`): **Approve and push** or **Change something**. On an approval continue to Step 7e. On a change: make it through a fix subagent, commit, rerun Step 7d's gate and start this step again.
+  3. **No approval** (the question is dismissed, or the app cannot be captured): **no push, no split, no Steps 7e, 8, 9 or 9b**. Run Step 10 (sync), then Step 10b's `ui-push` record, then say in one line why nothing was pushed and that `/git-push <repo-dir>:<branch>` pushes it.
 - `typed`: never stopped. Continue to Step 7e.
 - `chain-unclear`: **asked once, before any push or split, whatever the UI answer or PR state** (the other rules of this list about the UI answer do not apply to it). Ask with `AskUserQuestion` (`header: "Chain check"`): "I could not confirm that you ran this push yourself: it may belong to a chain that was turned off or cancelled. The branch (changes the UI / does not change the UI: <ui_reason>). Push it?" with **Stop, nothing is pushed (Recommended)** and **Push, I typed this**. No answer or a dismissed question pushes nothing: treat it as Stop. On **Push, I typed this** the run is `typed` for the rest of the run and no second question is asked. On Stop: run Step 10 (sync), then write Step 10b's record (the `ui-push` record when the answer is `yes` or `unsure`, no open PR exists and the PR state is not `unknown`, otherwise the plain `needs-user` record with the reason "chain authority could not be confirmed"), print one line saying nothing was pushed and that `/git-push <repo-dir>:<branch>` can be run again, and stop (no 7e, 8, 9 or 9b).
 
@@ -724,7 +727,7 @@ Output:
 
 ### 9b. UI Verification Screenshots (capture only; orchestrator level)
 
-Run this step only when Step 7d-ii's answer is `yes` or `unsure` (the shared question in `~/code/.claude/ui-change-check.md`, judged by meaning, including admin-only pages). When it is `no`, skip it: the record passes `--screenshots not-ui`.
+Images Step 7d-ii captured in this run, or `/run-plan`'s when they are newer than the head commit, are reused, not taken again. Run this step only when Step 7d-ii's answer is `yes` or `unsure` (the shared question in `~/code/.claude/ui-change-check.md`, judged by meaning, including admin-only pages). When it is `no`, skip it: the record passes `--screenshots not-ui`.
 
 Capture the **implemented, built feature** with Playwright MCP, at **both a desktop viewport (1280px wide) and a mobile viewport (420px wide), always** — never desktop only, even when the feature is not mobile-specific:
 - The Step 7d gate's UI suite already brought up the built stack for `<worktree>`; read its URL from the repo's **App URL** key (a worktree's port comes from the repo's stack-info command). If the stack is down, bring it up with the repo's built-UI start command; if it cannot be brought up, say so in the final report rather than skipping silently.

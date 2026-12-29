@@ -7,7 +7,8 @@ this gate. The answer (`step_ok` in the observations) is a dict:
 
     {"ok": True}                                     the master is open and parses, the step is `ready` with rank 0
                                                      (nothing started), and no plan has the chain's name
-    {"ok": False, "kind": K, "reason": text}         K is `plan-exists`, `master` or `step`; `unchecked` when the check
+    {"ok": False, "kind": K, "reason": text}         K is `plan-exists`, `master`, `step` or `request` (the request file
+                                                     of a `plan` start: gone, too big, a link or blank); `unchecked` when the check
                                                      itself failed (anything unexpected is a no, never a yes)
 
 `StepGate.check` reads local files only (the master, the plan store), never GitHub, and never raises. `FakeStepGate` is
@@ -17,6 +18,8 @@ step, so a step the user planned by hand reads as `plan-exists` (the notice then
 
 from __future__ import annotations
 
+import os
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,20 +36,71 @@ import stage_result  # noqa: E402
 OK_ANSWER = {"ok": True}
 
 
+REQUEST_MAX = 20000  # bytes a request file may hold
+
+
 def refusal(kind: str, reason: str) -> dict:
     return {"ok": False, "kind": kind, "reason": " ".join(str(reason).split())[:200]}
 
 
+def request_problem(repo: str, request: object) -> str | None:
+    """None when `request` is a usable request file of the bucket `repo`, else why not: the file
+    `<plans>/<repo>/open/<topic>/research/request.md` (the path resolved through `stage_result.plans_dir()`), no link
+    anywhere on the way down, a regular, non-blank `.md` of at most REQUEST_MAX bytes. Reads local files only."""
+    if not isinstance(request, str) or not stage_chain.REQUEST_PATH.match(request):
+        return "the request is not a plain path"
+    path = Path(request)
+    if len(path.parts) < 5 or path.parts[-1] != "request.md" or path.parts[-2] != "research" or path.parts[-4] != "open":
+        return "the request is not under open/<topic>/research/request.md"
+    expected = stage_result.plans_dir() / repo / "open" / path.parts[-3] / "research" / "request.md"
+    if path != expected:
+        return "the request is not in this bucket's plans folder"
+    walk = stage_result.plans_dir()
+    info = None
+    for part in expected.relative_to(walk).parts:
+        walk = walk / part
+        try:
+            info = os.lstat(walk)
+        except FileNotFoundError:
+            return "the request file is gone"
+        except OSError as exc:
+            return f"the request file cannot be read ({type(exc).__name__})"
+        if stat.S_ISLNK(info.st_mode):
+            return "the request file is, or sits behind, a link"
+    if info is None or not stat.S_ISREG(info.st_mode):
+        return "the request is not a regular file"
+    if info.st_size > REQUEST_MAX:
+        return f"the request file is over {REQUEST_MAX:,} bytes"
+    try:
+        fd = os.open(expected, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return "the request is not a regular file"
+            data = handle.read(REQUEST_MAX + 1)
+    except OSError as exc:
+        return f"the request file cannot be read ({type(exc).__name__})"
+    if len(data) > REQUEST_MAX:
+        return f"the request file is over {REQUEST_MAX:,} bytes"
+    if not data.strip():
+        return "the request file is empty"
+    return None
+
+
 class StepGate:
-    def check(self, repo: str, plan: str, parent: object) -> dict:
+    def check(self, repo: str, plan: str, parent: object, request: str | None = None) -> dict:
         raise NotImplementedError
 
 
 def check_chain(gate: StepGate | None, chain: dict) -> dict:
-    """The step answer for a chain (its repo, plan and parent). A gate that raises or answers oddly is a no."""
+    """The step answer for a chain (its repo, plan and parent, or its request). A gate that raises or answers oddly is
+    a no. A chain with no `request` is asked exactly as before (three arguments)."""
     gate = gate or RealStepGate()
     try:
-        answer = gate.check(chain["repo"], chain["plan"], chain.get("parent"))
+        request = chain.get("request")
+        if request is None:
+            answer = gate.check(chain["repo"], chain["plan"], chain.get("parent"))
+        else:
+            answer = gate.check(chain["repo"], chain["plan"], chain.get("parent"), request=request)
     except Exception as exc:  # noqa: BLE001 - a crash in the check must never read as a yes
         return refusal("unchecked", f"the check failed: {type(exc).__name__}")
     return answer if isinstance(answer, dict) and isinstance(answer.get("ok"), bool) else refusal("unchecked", "no answer")
@@ -86,8 +140,10 @@ def _unmet_words(result: plan_deps.StepResult) -> str:
 class RealStepGate(StepGate):
     """The real check: the plan store under the stronghold (`PLANS_DIR` and `STRONGHOLD_DIR` move it for tests)."""
 
-    def check(self, repo: str, plan: str, parent: object) -> dict:
+    def check(self, repo: str, plan: str, parent: object, request: str | None = None) -> dict:
         try:
+            if request is not None:
+                return self.request_answer(repo, plan, parent, request)
             if stage_chain.parent_problems(parent, False) or not isinstance(parent, dict):
                 return refusal("unchecked", "the chain's parent is malformed")
             problem = self.master_problem(parent["master_repo"], parent["master"])
@@ -98,6 +154,17 @@ class RealStepGate(StepGate):
             return self.step_answer(parent)
         except Exception as exc:  # noqa: BLE001 - anything unexpected is a no
             return refusal("unchecked", f"the check failed: {type(exc).__name__}")
+
+    def request_answer(self, repo: str, plan: str, parent: object, request: str) -> dict:
+        """The check of a request chain: the request file is still usable and no plan of the name exists."""
+        if parent is not None:
+            return refusal("unchecked", "a chain has a parent or a request, not both")
+        problem = request_problem(repo, request)
+        if problem:
+            return refusal("request", problem)
+        if self.plan_exists(repo, plan):
+            return refusal("plan-exists", f"a plan named {repo}/{plan} exists")
+        return dict(OK_ANSWER)
 
     @staticmethod
     def master_problem(bucket: str, name: str) -> str | None:
@@ -151,10 +218,10 @@ class FakeStepGate(StepGate):
 
     def __init__(self, answers: dict | list[dict] | None = None) -> None:
         self.answers = answers if answers is not None else dict(OK_ANSWER)
-        self.calls: list[tuple[str, str, object]] = []
+        self.calls: list[tuple] = []
 
-    def check(self, repo: str, plan: str, parent: object) -> dict:
-        self.calls.append((repo, plan, parent))
+    def check(self, repo: str, plan: str, parent: object, request: str | None = None) -> dict:
+        self.calls.append((repo, plan, parent) if request is None else (repo, plan, parent, request))
         if isinstance(self.answers, list):
             return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
         return self.answers

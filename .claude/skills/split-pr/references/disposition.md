@@ -115,7 +115,7 @@ part bodies to add sibling links; GitHub already renders the whole cluster from 
 
 ---
 
-## 2. Delete the original branch — behind an archive re-check **and an explicit confirmation**
+## 2. Delete the original branch — behind an archive re-check **and the safety gate**
 
 ### 2a. Re-verify the provenance archive first
 
@@ -152,9 +152,18 @@ in one `git branch -D` produced **no confirmation prompt at all**:
   `git branch <name>` *is* denied — verified by running it.)
 
 Net effect: **an irreversible branch deletion runs silently, prompt-free.** So this step supplies its
-own gate: before the two deletion calls, put the facts in front of the user with **`AskUserQuestion`**
+own gate. The user's standing answer (2026-12-28) is to delete **without asking** when all of these hold,
+each checked right before the deletion:
+
+1. every part PR (HP included) reads `VERDICT: MERGED` from `pr-state.sh <repo-dir> <part-PR#>`;
+2. the five artifacts of 2a pass `test -s` (a failure is STOP and report, as 2a says);
+3. `git rev-parse <branch>` equals the head SHA recorded in `original-pr.md`, so nothing was committed after
+   the archive; when a remote ref exists, `git ls-remote --heads origin <branch>` shows the same SHA;
+4. the branch's worktree, when it has one, prints nothing for `git status --porcelain`.
+
+When 1, 3 or 4 fails or cannot be read, put the facts in front of the user with **`AskUserQuestion`**
 (per `~/code/CLAUDE.md` → Workflow Rules, two-plus discrete choices never a plain-text `[y/n]`) —
-naming the branch, the N merged part PRs that replace it, and the verified archive path — with options
+naming the failed check, the branch, the N part PRs that replace it, and the archive path — with options
 to delete now or leave the branch in place. Treat a "leave it" answer as a complete, successful run:
 the split is finished either way; only the tidy-up is deferred.
 
@@ -415,7 +424,7 @@ code-reading.
 | **Harness also forbids the merge** — `settings.json` `permissions.deny` carries `Bash(.claude/scripts/gh-bot.sh pr merge:*)`, and no `gh pr merge` allow entry exists, so Skill Step 5h's "merging is the human's call" is enforced, not just policy. **But the deny only matches the relative spelling**, while §1 mandates the absolute `~/code/.claude/scripts/gh-bot.sh` — covered by the broad `Bash(~/code/.claude/scripts/gh-bot.sh:*)` allow, which therefore **bypasses that deny**. Never use it to merge; report the gap to the user rather than editing permissions | `settings.json:61` (deny) vs `:194` (allow); no `GH_TOKEN=*gh pr merge*` entry at `:175-186` |
 | **CORRECTION (plan 9d) — LIVE** — `delete_branch_on_merge` is **`true`** on app-main, so GitHub auto-deletes the head ref of every **merged** PR: §2d's ref `DELETE` is needed **only for the closed original**, and a `404` from that endpoint on a merged part branch is **already-done success**, not an error. The rehearsal's merged throwaway had no remote branch left; the closed one still did (`git ls-remote` at `35d3d03f` right after the close). §2e's `gmas` reasoning stands — it concerns the *closed* original | `gh api repos/ORG/app-main --jq '.delete_branch_on_merge'` → `true`; `git ls-remote --heads origin` before/after cleanup |
 | **LIVE** — a `gh-bot.sh` call from the wrong cwd fails with `GraphQL: Could not resolve to a PullRequest with the number of <N>. (repository.pullRequest)` **even with `--repo`**; the identical call from `~/code/<repo-dir>` succeeds. The error names the PR number but the fault is the cwd (§1) | `gh-bot.sh pr comment 816 --body-file …` run from `~/code`, then from `~/code/app-main`  |
-| **CORRECTION — LIVE** — `git branch -D` is **not** prompted: `allow-git-ops.sh` only *defers*, and `Bash(git branch:*)` then allows it. Confirmed live — deleting two throwaway branches in one call produced **no prompt**. The deletion needs the skill's own `AskUserQuestion` gate (§2b) | `allow-git-ops.sh:13-16,83-94`; `settings.json:80`; `branch_guard.py` `BRANCH_MODE_SHORT`; 9d rehearsal |
+| **CORRECTION — LIVE** — `git branch -D` is **not** prompted: `allow-git-ops.sh` only *defers*, and `Bash(git branch:*)` then allows it. Confirmed live — deleting two throwaway branches in one call produced **no prompt**. The deletion needs the skill's own safety gate (§2b) | `allow-git-ops.sh:13-16,83-94`; `settings.json:80`; `branch_guard.py` `BRANCH_MODE_SHORT`; 9d rehearsal |
 | **LIVE** — closing a PR **without** `--delete-branch` really does leave the remote branch in place for §2d's separate gated deletion, and the close fires `dev-build-and-deploy.yml` only as a **`skipped`** run (8s) because that workflow gates on `merged == true` — so closing the original costs no staging deploy | `gh pr close 816` then `git ls-remote` → `35d3d03f`; run `37839537043` `skipped` vs merge run `37839402349` `in_progress` |
 | **CORRECTION** — `gh pr close` has **no** `--body-file`/`-F`; only `-c, --comment string`. `gh pr comment` has `-F, --body-file`, so the multi-line cross-link goes through a `pr comment` call    | `gh pr close --help`, `gh pr comment --help` (installed `gh`)                             |
 | **CORRECTION** — the plan's relative `.claude/scripts/gh-bot.sh` spelling does not resolve from a sub-repo cwd; the absolute `~/code/.claude/scripts/gh-bot.sh` is the runnable, allowlisted one   | `settings.json` (`Bash(~/code/.claude/scripts/gh-bot.sh:*)`); no sub-repo copy exists     |

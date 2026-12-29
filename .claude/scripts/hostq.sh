@@ -17,6 +17,7 @@
 #   hostq.sh log <id>                     print the job's output so far
 #   hostq.sh cancel <id>                  stop a waiting or running job (rc 130)
 #   hostq.sh events [-n N]                last N lines of the JSONL event log (default 20)
+#   hostq.sh peaks [--group G] [--last N] [--json]   per-group summary of peaks.jsonl (read-only; totals cover rc 0 rows)
 #   hostq.sh gc                           drop finished jobs older than HOSTQ_KEEP_DAYS and mark lost ones (the governor
 #                                         also runs it once per `govern` invocation, i.e. each minute under cron)
 #   hostq.sh govern [--for SEC|--once]    the memory governor (cron runs `govern --for 55` every minute)
@@ -92,6 +93,19 @@
 #   * Cleanup: manual only for now. `cleanup` ignores the cooldown (HOSTQ_CLEANUP_COOLDOWN is read only by the later
 #     automatic trigger); a real run writes $HOSTQ_DIR/cleanup-stamp (its start epoch) at start, a dry run never does.
 #     One `cleanup` event per step and one `cleanup-end` per run; step output goes to cleanup.log prefixed `step=<name>`.
+#   * Job memory peaks: a detached job whose worker sits in its own hostq-<id>.service cgroup records `peak_kib` (the
+#     unit's memory.peak, which includes page cache and tmpfs charged to the unit and is capped by HOSTQ_MEM_MAX (5G),
+#     so it is an upper bound on need) in the job dir, on its `end` event (with mem_need_kib, total_kib, group =
+#     `<first label word>/<repo>`) and as one row in $HOSTQ_DIR/peaks.jsonl (rotated at 1 MB to peaks.jsonl.1). A value
+#     that is unknown is absent, never 0. Inline jobs record no peak. A failed history write prints a
+#     `hostq: note: peaks.jsonl: ...` line and never changes the job's rc.
+#     Every detached attempt also runs a sampler: the worker samples at the start and end of each attempt and a
+#     background loop every HOSTQ_SAMPLE_SEC in between. `ctr_kib` = the largest growth of docker-work.slice
+#     (HOSTQ_DOCKER_SLICE) over the attempt's baseline (so other jobs' containers count, and a spike shorter than
+#     the interval is missed); `min_avail_kib` = the lowest MemAvailable seen. Both are the max/min over preempt
+#     reruns; a rerun's baseline is taken after start_stacks, so that attempt can under-report and the first
+#     attempt's value is kept. `total_kib` = peak_kib + ctr_kib. An unreadable source prints one
+#     `hostq: note: sampler: <what> unreadable` line per attempt.
 #   * Attribution: a `cancel` event records the caller's process ancestry; a `signalled` event records
 #     the signal, the unit cgroup's oom_kill count and the load/PSI at that moment (a handler cannot read
 #     the sender pid, so "who sent it" is answered by cancel-vs-oom-vs-neither plus the ancestry).
@@ -105,6 +119,11 @@
 #      HOSTQ_GOV_SUSTAIN (2) · HOSTQ_GOV_INTERVAL (5) · HOSTQ_GOV_GRACE (10) · HOSTQ_GOV_SETTLE (30)
 #      HOSTQ_GOV_COOLDOWN (180) · HOSTQ_GOV_MAX_PREEMPT (2)
 #      HOSTQ_PREEMPT_RECOVERY (on; `off` = legacy bounded preempt path)
+#      HOSTQ_SAMPLE_SEC (5: seconds between sampler ticks; a non-positive or non-numeric value falls back to 5)
+#      HOSTQ_DOCKER_SLICE (/sys/fs/cgroup/docker.slice/docker-work.slice/memory.current: a file holding bytes)
+#      HOSTQ_OVER_NEED_PCT (80: an integer 1-1000, else 80; a job whose total_kib is strictly above this percent of a
+#      non-zero --mem-need prints `hostq: WARN '<label>' used X of its Y memory reservation (N%)` and emits an
+#      `over-need` event right after `end`; need 0, an unknown peak and inline jobs never warn)
 #      HOSTQ_KEEP_DAYS (3) · HOSTQ_UNIT_PROPS (extra `-p` args for systemd-run, e.g. "-p CPUWeight=50")
 #      HOSTQ_MEM_MAX (5G: each job unit gets MemoryMax and MemorySwapMax=0, so a runaway job dies alone and never
 #      takes the host or the Claude sessions down; HOSTQ_UNIT_PROPS may override it)
@@ -122,6 +141,7 @@
 #      HOSTQ_STACKS_HELPER=<python script> (honoured only with HOSTQ_NO_UNIT=1: replaces lib/host_stacks.py in stop_stacks)
 #      HOSTQ_MEMINFO (meminfo file) · HOSTQ_JOURNALCTL (journalctl binary; empty disables the OOM check)
 #      HOSTQ_TRACE_OPENS=<file> (honoured only with HOSTQ_NO_UNIT=1: append "<id> <key>" for every job file read)
+#      HOSTQ_PEAK_FILE=<file of bytes> (honoured only with HOSTQ_NO_UNIT=1: stands in for the unit's memory.peak)
 # Hidden `_index` subcommands (test seams / operator repair): check (prints trusted|untrusted, rc 0|1) · reconcile ·
 #      list (member ids) · reconcile-locked-probe (test seam) · lose-if-dead <id> (test seam) ·
 #      pick-victim (test seam: takes the lock, prints pick_victim's result, never reconciles)
@@ -138,6 +158,7 @@ JOBS="$STATE_DIR/jobs"
 ACTIVE="$STATE_DIR/active"
 LOCK="$STATE_DIR/lock"
 EVENTS="$STATE_DIR/events.jsonl"
+PEAKS="$STATE_DIR/peaks.jsonl"
 CPU_PSI_MAX="${HOSTQ_CPU_PSI_MAX:-50}"
 MEM_PSI_MAX="${HOSTQ_MEM_PSI_MAX:-5}"
 MAX_WAIT="${HOSTQ_MAX_WAIT:-3600}"
@@ -190,6 +211,21 @@ CLEANUP_STEPS_DIR="$(dirname "$SELF")/hostq-cleanup.d"
 [ "${HOSTQ_NO_UNIT:-}" != 1 ] || CLEANUP_STEPS_DIR="${HOSTQ_CLEANUP_STEPS_DIR:-$CLEANUP_STEPS_DIR}"
 LAUNCH_GRACE=30
 EVENTS_MAX_BYTES=5242880
+PEAKS_MAX_BYTES=1048576
+# Sampler knobs: a bad HOSTQ_SAMPLE_SEC (not a positive number) falls back to 5
+SAMPLE_SEC="${HOSTQ_SAMPLE_SEC:-5}"
+if [[ ! "$SAMPLE_SEC" =~ ^[0-9]+(\.[0-9]+)?$ ]] || [[ "$SAMPLE_SEC" =~ ^0+(\.0+)?$ ]]; then SAMPLE_SEC=5; fi
+DOCKER_SLICE="${HOSTQ_DOCKER_SLICE:-/sys/fs/cgroup/docker.slice/docker-work.slice/memory.current}"
+# Over-need threshold in percent: an integer 1-1000, anything else falls back to 80
+OVER_NEED_PCT="${HOSTQ_OVER_NEED_PCT:-80}"
+if [[ ! "$OVER_NEED_PCT" =~ ^[0-9]+$ ]] || [ $((10#$OVER_NEED_PCT)) -lt 1 ] || [ $((10#$OVER_NEED_PCT)) -gt 1000 ]; then OVER_NEED_PCT=80; fi
+OVER_NEED_PCT=$((10#$OVER_NEED_PCT))
+SAMPLE_BASE_KIB="" # set only by sample_begin, read only by sample_once
+SAMPLE_NOTED=""    # sources already noted as unreadable in this attempt
+SAMPLER_PID=""     # the worker's own handle on the current attempt's sampler
+SLEEP_PID=""       # the sampler's current interruptible sleep
+SLICE_KIB=""
+MEMAVAIL_KIB=""
 
 die() {
   echo "hostq.sh: $1" >&2
@@ -502,6 +538,15 @@ json_str() {
   printf '"%s"' "$s"
 }
 
+json_field() { # key value [str] -> `"key":value`: a bare number when value looks numeric, else a string; `str` forces a string
+  local key=$1 val=$2
+  if [ "${3:-}" != str ] && [[ "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
+    printf '%s:%s' "$(json_str "$key")" "$val"
+  else
+    printf '%s:%s' "$(json_str "$key")" "$(json_str "$val")"
+  fi
+}
+
 psi_avg10() { # resource -> the `some` avg10 value, 0 when PSI is unavailable
   local line
   line="$(sed -n 's/^some .*avg10=\([0-9.]*\).*/\1/p' "$PSI_DIR/$1" 2>/dev/null | head -n 1)"
@@ -546,11 +591,7 @@ event() { # name id [key=value ...]  -> one JSONL line, flock-safe append
   for kv in "$@"; do
     key="${kv%%=*}"
     val="${kv#*=}"
-    if [[ "$val" =~ ^-?[0-9]+(\.[0-9]+)?$ ]]; then
-      fields+=",$(json_str "$key"):$val"
-    else
-      fields+=",$(json_str "$key"):$(json_str "$val")"
-    fi
+    fields+=",$(json_field "$key" "$val")"
   done
   if [ -f "$EVENTS" ] && [ "$(stat -c %s "$EVENTS" 2>/dev/null || echo 0)" -gt "$EVENTS_MAX_BYTES" ]; then
     mv -f "$EVENTS" "$EVENTS.1"
@@ -775,6 +816,123 @@ try_admit() { # id -> 0 admitted (state set to running), 1 not admitted (REASON/
   return 0
 }
 
+# ---- sampler: container growth and the host's low point while a job attempt runs --------------
+slice_read() { # -> SLICE_KIB (empty unless readable); 0 ok, 1 file missing (silent), 2 unreadable or not a number
+  local raw=""
+  SLICE_KIB=""
+  [ -e "$DOCKER_SLICE" ] || return 1
+  { IFS= read -r raw <"$DOCKER_SLICE"; } 2>/dev/null || true
+  [[ "$raw" =~ ^[0-9]+$ ]] || return 2
+  SLICE_KIB=$((10#$raw / 1024))
+}
+
+meminfo_read() { # -> MEMAVAIL_KIB (empty unless the MemAvailable line is complete); no fork
+  local line
+  MEMAVAIL_KIB=""
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [[ "$line" == MemAvailable:* ]]; then
+        [[ "$line" =~ ^MemAvailable:[[:space:]]+([0-9]+)[[:space:]]+kB$ ]] && MEMAVAIL_KIB=$((10#${BASH_REMATCH[1]}))
+        break
+      fi
+    done <"$MEMINFO"
+  } 2>/dev/null
+  [ -n "$MEMAVAIL_KIB" ]
+}
+
+sample_note() { # what: one line the first time a source is unreadable in this attempt
+  [[ "$SAMPLE_NOTED" != *"[$1]"* ]] || return 0
+  SAMPLE_NOTED+="[$1]"
+  echo "hostq: note: sampler: $1 unreadable"
+}
+
+# One sample, merged through the job files (the only place that holds the merge rule): ctr_kib = max growth of the
+# docker slice over this attempt's baseline, min_avail_kib = lowest valid MemAvailable. Called by the worker (first and
+# final sample of an attempt) and by the sampler (the ticks between); never concurrently, the worker reaps the
+# sampler before its final sample.
+sample_once() { # id
+  local id=$1 cur stored rc
+  slice_read
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    if [ -n "$SAMPLE_BASE_KIB" ]; then
+      cur=$((SLICE_KIB - SAMPLE_BASE_KIB))
+      [ "$cur" -ge 0 ] || cur=0
+      jread stored "$id" ctr_kib
+      if ! is_uint "$stored" || [ "$cur" -gt "$stored" ]; then jset "$id" ctr_kib "$cur"; fi
+    fi
+  elif [ "$rc" -eq 2 ]; then
+    sample_note "docker slice"
+  fi
+  if meminfo_read; then
+    jread stored "$id" min_avail_kib
+    if ! is_uint "$stored" || [ "$MEMAVAIL_KIB" -lt "$stored" ]; then jset "$id" min_avail_kib "$MEMAVAIL_KIB"; fi
+  else
+    sample_note meminfo
+  fi
+  return 0
+}
+
+# Start of one attempt, synchronous, right before the command is forked. Estimate caveat: on a preempt rerun this runs
+# after start_stacks, so the restarted stack is already in that attempt's baseline and its ctr_kib can under-report;
+# the max over attempts keeps the first attempt's value.
+sample_begin() { # id
+  SAMPLE_NOTED=""
+  SAMPLE_BASE_KIB=""
+  if slice_read; then SAMPLE_BASE_KIB=$SLICE_KIB; fi
+  sample_once "$1"
+}
+
+pid_alive() { # pid: kill -0 succeeds and the state letter (field 3 of /proc/<pid>/stat, after the last ")") is not Z
+  local pid=${1:-} stat rest
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  { IFS= read -r stat <"/proc/$pid/stat"; } 2>/dev/null || return 1
+  [ -n "$stat" ] || return 1
+  rest=${stat##*) }
+  [ "${rest%% *}" != Z ]
+}
+
+sample_on_term() { # the sampler's TERM handler: end the sleep and exit; deliberately takes no sample
+  if [ -n "$SLEEP_PID" ] && pid_alive "$SLEEP_PID"; then kill "$SLEEP_PID" 2>/dev/null; fi
+  [ -z "$SLEEP_PID" ] || wait "$SLEEP_PID" 2>/dev/null
+  exit 0
+}
+
+sample_loop() { # id worker_pid: middle samples only, until the worker is gone or TERM arrives
+  local id=$1 worker=$2
+  SLEEP_PID=""
+  trap sample_on_term TERM
+  while pid_alive "$worker"; do
+    sample_once "$id"
+    sleep "$SAMPLE_SEC" &
+    SLEEP_PID=$!
+    wait "$SLEEP_PID"
+    SLEEP_PID=""
+  done
+  exit 0
+}
+
+stop_sampler() { # id: stop and reap this attempt's sampler (pid only from SAMPLER_PID); the caller takes the final sample
+  local i
+  if [ -n "$SAMPLER_PID" ]; then
+    if pid_alive "$SAMPLER_PID"; then
+      kill -TERM "$SAMPLER_PID" 2>/dev/null
+      for ((i = 0; i < 100; i++)); do
+        pid_alive "$SAMPLER_PID" || break
+        sleep 0.02
+      done
+      if pid_alive "$SAMPLER_PID"; then
+        kill -KILL "$SAMPLER_PID" 2>/dev/null
+        echo "hostq: note: sampler: no exit on TERM, killed"
+      fi
+    fi
+    wait "$SAMPLER_PID" 2>/dev/null
+    SAMPLER_PID=""
+  fi
+  return 0
+}
+
 # ---- worker: runs inside the detached unit ---------------------------------------------------
 cmd_worker() {
   local id=${1:-}
@@ -815,8 +973,10 @@ cmd_worker() {
   local -a argv
   mapfile -d '' -t argv <"$JOBS/$id/argv"
   local rc cmdpid
+  SAMPLER_PID=""
   while :; do
     echo "hostq: START '$label' (job $id) at $(local_time "$(now)"), waited $(human_dur $(($(now) - enq)))"
+    sample_begin "$id"
     # The command runs as its own session (setsid) so the governor can signal its whole process group and spare
     # this worker, which then requeues the job. Background children start with SIGINT/SIGQUIT ignored: restore them.
     (
@@ -831,8 +991,13 @@ cmd_worker() {
     ) &
     cmdpid=$!
     jset "$id" cmdpid "$cmdpid"
+    sample_loop "$id" "$$" </dev/null 8>&- 9>&- &
+    SAMPLER_PID=$!
+    jset "$id" sampler "$SAMPLER_PID" # test aid only: stop_sampler never reads it
     wait "$cmdpid"
     rc=$?
+    stop_sampler "$id"
+    sample_once "$id" # the attempt's final sample, the worker's own
     jexists "$id" preempt || break
     if [ "$rc" = 0 ]; then # it finished on its own just as the governor picked it: keep the result
       rm -f "$JOBS/$id/preempt"
@@ -975,22 +1140,117 @@ admit_wait() {
   done
 }
 
+job_group() { # id -> "<first word of label>/<repo>" (pure parameter expansion, no fork); never empty parts
+  local label cwd word base repo
+  jread label "$1" label
+  jread cwd "$1" cwd
+  word=${label%% *}
+  [ -n "$word" ] || word=-
+  while [[ "$cwd" == */ ]]; do cwd=${cwd%/}; done
+  base=$cwd
+  [[ "$cwd" != */.claude/worktrees/* ]] || base=${cwd%%/.claude/worktrees/*}
+  repo=${base##*/}
+  [ -n "$repo" ] || repo=-
+  printf '%s/%s' "$word" "$repo"
+}
+
+read_unit_peak() { # id -> the unit's memory.peak in KiB, nothing when unknown (inline, setsid, unreadable, non-digit, 0)
+  local mode raw="" file cg
+  jread mode "$1" mode
+  [ "$mode" != inline ] || return 0
+  if [ "${HOSTQ_NO_UNIT:-0}" = 1 ] && [ -n "${HOSTQ_PEAK_FILE:-}" ]; then
+    file=$HOSTQ_PEAK_FILE
+  else
+    cg="$(cut -d: -f3- /proc/self/cgroup 2>/dev/null)"
+    [[ "$cg" == */"$(unit_name "$1")".service ]] || return 0
+    file="/sys/fs/cgroup$cg/memory.peak"
+  fi
+  { IFS= read -r raw <"$file"; } 2>/dev/null || true
+  [[ "$raw" =~ ^[0-9]+$ ]] || return 0
+  raw=$((10#$raw / 1024))
+  [ "$raw" -gt 0 ] || return 0
+  printf '%s' "$raw"
+}
+
+peaks_note() { # error text -> one note line in the job output (single line, never fatal)
+  local err=${1//$'\n'/ }
+  echo "hostq: note: peaks.jsonl: $err"
+}
+
+append_peak_row() { # id group label rc dur need end peak total ctr minavail: one history row, best-effort (never changes rc or the lock)
+  local id=$1 group=$2 label=$3 rc=$4 dur=$5 need=$6 end=$7 peak=$8 total=$9 ctr=${10} minavail=${11} row err size
+  row="{$(json_field epoch "$end"),$(json_field ts "$(iso_utc "$end")" str),$(json_field id "$id" str)"
+  row+=",$(json_field group "$group" str),$(json_field label "$label" str),$(json_field rc "$rc"),$(json_field duration "$dur")"
+  [ -z "$need" ] || row+=",$(json_field mem_need_kib "$need")"
+  row+=",$(json_field peak_kib "$peak")"
+  [ -z "$ctr" ] || row+=",$(json_field ctr_kib "$ctr")"
+  row+=",$(json_field total_kib "$total")"
+  [ -z "$minavail" ] || row+=",$(json_field min_avail_kib "$minavail")"
+  row+="}"
+  if [ -f "$PEAKS" ]; then
+    size="$(stat -c %s "$PEAKS" 2>/dev/null)" || size=0
+    if [ "${size:-0}" -gt "$PEAKS_MAX_BYTES" ]; then
+      err="$(mv -f "$PEAKS" "$PEAKS.1" 2>&1)" || peaks_note "$err"
+    fi
+  fi
+  err="$({ printf '%s\n' "$row" >>"$PEAKS"; } 2>&1)" || peaks_note "$err"
+  return 0
+}
+
+kib_human() { # KiB -> "4.9G" (>= 1 GiB, one decimal, floor) or "812M" (whole MiB, floor)
+  local kib=$1 tenths
+  if [ "$kib" -ge 1048576 ]; then
+    tenths=$((kib * 10 / 1048576))
+    printf '%s.%sG' $((tenths / 10)) $((tenths % 10))
+  else
+    printf '%sM' $((kib / 1024))
+  fi
+}
+
+over_need_check() { # id label group need total: WARN line + over-need event when total is strictly above the threshold of need
+  local id=$1 label=$2 group=$3 need=$4 total=$5 pct
+  [ -n "$need" ] && [ -n "$total" ] || return 0
+  [ "$need" -gt 0 ] || return 0
+  [ $((total * 100)) -gt $((need * OVER_NEED_PCT)) ] || return 0
+  pct=$((total * 100 / need))
+  event over-need "$id" "label=$label" "group=$group" "mem_need_kib=$need" "total_kib=$total" "pct=$pct" "threshold_pct=$OVER_NEED_PCT"
+  echo "hostq: WARN '$label' used $(kib_human "$total") of its $(kib_human "$need") memory reservation ($pct%)"
+}
+
 # Record the end of a running job (fd 9 open on $LOCK) and print the END line.
 finish_job() {
-  local id=$1 rc=$2 label enq end dur start
+  local id=$1 rc=$2 label enq end dur start peak group need total="" ctr minavail kvs=()
   label="$(jget "$id" label)"
   enq="$(jget "$id" enq)"
   end="$(now)"
   start="$(jget "$id" start)"
   dur=$((end - start))
+  peak="$(read_unit_peak "$id")"
+  group="$(job_group "$id")"
+  jread need "$id" memneed
+  [[ "$need" =~ ^[0-9]+$ ]] || need=""
+  jread ctr "$id" ctr_kib
+  [[ "$ctr" =~ ^[0-9]+$ ]] || ctr=""
+  jread minavail "$id" min_avail_kib
+  [[ "$minavail" =~ ^[0-9]+$ ]] || minavail=""
+  [ -z "$peak" ] || total=$((peak + ${ctr:-0}))
+  [ -z "$need" ] || kvs+=("mem_need_kib=$need")
+  [ -z "$peak" ] || kvs+=("peak_kib=$peak")
+  [ -z "$ctr" ] || kvs+=("ctr_kib=$ctr")
+  [ -z "$peak" ] || kvs+=("total_kib=$total")
+  [ -z "$minavail" ] || kvs+=("min_avail_kib=$minavail")
+  kvs+=("group=$group")
   flock -x 9
   jset "$id" end "$end"
+  [ -z "$peak" ] || jset "$id" peak_kib "$peak"
   # The END line goes out BEFORE the rc file appears: followers stop at rc, so printing after it raced their
   # final drain (a loaded host lost the line).
   echo "hostq: END '$label' rc=$rc duration $(human_dur "$dur")"
   local fstate="done"
   [ "$(jget "$id" state)" = cancelled ] && fstate=cancelled
-  event end "$id" "label=$label" "rc=$rc" "duration=$dur" "waited=$((start - enq))"
+  event end "$id" "label=$label" "rc=$rc" "duration=$dur" "waited=$((start - enq))" "${kvs[@]}"
+  [ -z "$peak" ] || append_peak_row "$id" "$group" "$label" "$rc" "$dur" "$need" "$end" "$peak" "$total" "$ctr" "$minavail"
+  over_need_check "$id" "$label" "$group" "$need" "$total"
   if [ "$rc" -ge 128 ] && [ "$rc" -le 192 ]; then
     local cg oom=unknown
     cg="/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup 2>/dev/null)/memory.events"
@@ -1633,6 +1893,13 @@ cmd_events() {
   return 0
 }
 
+cmd_peaks() { # [--group G] [--last N] [--json]: read-only per-group summary of peaks.jsonl (no init_state, no job dirs)
+  local helper
+  helper="$(dirname "$SELF")/lib/hostq_peaks.py"
+  [ -r "$helper" ] || die "peaks needs lib/hostq_peaks.py"
+  exec timeout 30 python3 "$helper" --state "$STATE_DIR" "$@"
+}
+
 # Walk without the queue lock: old finished non-members are removed, then each index member whose worker looks dead is
 # marked lost under its own bounded lock (lose_if_dead re-reads the state there). The caller has made the index trusted
 # (reconcile first), so every active dir is a member. Logs one `gc:` line (govern.log for the governor, else index.log).
@@ -1870,6 +2137,7 @@ main() {
     log) cmd_log "$@" ;;
     cancel) cmd_cancel "$@" ;;
     events) cmd_events "$@" ;;
+    peaks) cmd_peaks "$@" ;;
     gc) cmd_gc "$@" ;;
     govern) cmd_govern "$@" ;;
     cleanup) cmd_cleanup "$@" ;;

@@ -21,6 +21,18 @@ description: Creates structured planning documents for new features or tasks in 
 
 > **Resolving the working branch (`<current-branch>`) — the WORKING SUB-REPO's branch, never the stronghold cwd.** Every "current branch" reference below (Step 0's master-file `**Branch:**` match, and the Branch Guard) means the branch of the **sub-repo the plan targets** (`<repo-dir>`), NOT the stronghold. The cwd (`$CLAUDE_PROJECT_DIR`) is always `~/code`, which sits on `main` *by design* — a bare `git branch --show-current` reads the stronghold and would false-fire the Branch Guard on every plan. Resolve `<current-branch>` once via `git -C ~/code/<repo-dir> branch --show-current` (e.g. `~/code/app-main`) and use it everywhere below. If `<repo>` is the literal bucket `stronghold` (a plan about `~/code` itself), the working repo *is* `~/code` and the bare check is correct. Under worktrees this reads the PRIMARY clone, which stays on the Default branch; the plan's own `<plan-branch>` / `<worktree>` are resolved by `~/code/.claude/scripts/wt-resolve.sh` (see Branch Guard below).
 
+## Where to plan
+
+**The request form.** When the prompt is `/plan-creator (repo <dir>) <repo>/<name>.md from the request in <path> in topic <topic>`, it names the plan file, the topic folder and the repo directory (`(repo <dir>)`, read the way the chain form's is): use those, and never ask for them again. Read the request file at `<path>`: it is a description of what the user wants, not a finished design, so every question it leaves open is asked in this session, as always. This form is not the chain form of "Chained master step: policy": skip that section (no policy call, no step grants), skip Step 0 and Step 1 (the topic is the one named), plan on the topic folder named, and ask the Branch Guard question as usual (never create a branch, worktree or issue without asking). Chain Start is expected to refuse (exit 15, this is a chain session): print the handoff as today.
+
+**Hand-off from another session.** When the user typed `/plan-creator`, plan here as today. When the user only said it in words ("plan X") in a session that already has other work, do not plan in that session: write the request file, start a planning session of its own, and stay free for the next thing.
+
+1. Write `~/code/plans/<repo>/open/<topic>/research/request.md` (`<repo>` the Plans bucket, `<topic>` named after the feature area and new for this request: an existing `request.md` is never overwritten, since another chain may still read it; create the folders): the goal, every decision and limit from the conversation, and what is still open. No secrets or tokens. At most 20,000 bytes. Pick a new `<name>` (kebab-case, not ending in `-master`, no plan of that name in `open/` or `completed/`).
+2. Run, as its own Bash call: `~/code/.claude/scripts/stage-chain.sh plan <repo>/<name> --request <absolute path of that request.md>` (the full path with the home directory spelled out, no `~`).
+3. Exit 0: answer in two plain sentences: a planning session started for it and asks its own questions, and where to watch it (relay the line the command printed: a window name when it printed one, which may differ slightly from the final name, otherwise its `make chain-show` line). Run the command once and never retry it after a non-zero exit. Do nothing else for that plan.
+
+In doubt, or when the command refuses (any non-zero exit), plan here as today and say in one line why.
+
 ## Step 0: Sub-Plan Detection
 
 Before Branch Guard, check whether this is a sub-plan of an existing master plan. A sub-plan inherits its branch and topic folder from a specific step in the master — it does NOT get inferred or asked about.

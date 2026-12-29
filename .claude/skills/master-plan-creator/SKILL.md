@@ -278,7 +278,40 @@ No record on a STOP before Step 5 wrote the master file: there is no plan to bin
 
 Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues. The handoff below is printed either way.
 
-## Next-Command Handoff (final output — always the last thing printed, after the sync and the result record)
+## Chain Start (after a written `ready` record, before the handoff)
+
+Only when the record above was written as `ready` (exit 0). After `blocked`, exit 7, any failed write or a STOP, skip this section. Check whether a master run could start, as its own Bash call:
+
+```
+~/code/.claude/scripts/stage-chain.sh start <repo>/<master-plan-name> --check
+```
+
+**Exit 13 (practice mode, every other check passed):** ask nothing. Run `~/code/.claude/scripts/stage-chain.sh start <repo>/<master-plan-name> --practice` as its own Bash call: it only logs what a master run would do, creates no chain and changes no plan. Exit 0: say in one line that this master is being followed as a practice run and nothing starts by itself. Nonzero: relay the one-line reason. Print the handoff below as today either way.
+
+**Any other nonzero exit means: start nothing and print the handoff below exactly as today** (chaining is off, alerts are unproven, a run or chain exists for this master, or this is a chain session).
+
+**Exit 0 means a master run can start: start it without asking.** The user typing `/master-plan-creator` is the request to run the master (standing decision, 2026-12-28); never ask "run the steps?". Two exceptions start nothing and print the handoff below as today:
+
+- the user asked for the plan only, in any words ("just the plan", "don't run it yet");
+- the user did not ask for this master: another skill, a subagent or a scheduled job invoked this skill on its own.
+
+Otherwise run `~/code/.claude/scripts/stage-chain.sh start <repo>/<master-plan-name>` as its own Bash call (no `--from`: it is refused for a master):
+
+- **Exit 0 and the output does not say "mode is observe"** (run `show` ONLY after a successful `start`, never before or instead): run `~/code/.claude/scripts/stage-chain.sh show <repo>/<master-plan-name>` and print the start message below (if `show` itself fails, say the master run started but its status could not be read, and print the handoff below as today; otherwise the message replaces the next-command block; do not run `/plan-reviewer` yourself, the master run starts the review).
+- **Exit 0 but the output says "mode is observe"** (observe mode was switched on after the check): tell the user in plain words that this is a practice run that creates nothing, and print the handoff below as today so they continue by hand.
+- **Any nonzero exit:** relay the one-line reason and print the handoff below as today.
+
+**The start message.** The user does not read plan files, so it must stand alone in plain language, with no step numbers, file names or script names:
+
+1. what they will have afterwards: the initiative's goal in one or two sentences;
+2. how many steps will be worked through, one at a time, each planned, reviewed, built and pushed on its own;
+3. every assumption you made without asking that changes what they get (one short sentence each), or "none";
+4. that they only merge each step's pull request and answer questions that come up, and that the first review starts by itself within about a minute;
+5. how to stop it: `make chain-cancel PLAN=<repo>/<master-plan-name>`.
+
+An open decision that changes what the user gets is asked while planning (Step 4), never left for this message.
+
+## Next-Command Handoff (final output — always the last thing printed, after the sync, the result record and the chain start; replaced by the master run's status only when a master run started)
 
 Print this block from values resolved this run (no extra tool calls):
 

@@ -86,6 +86,7 @@ LOST_KINDS = ("failed", "vanished", "stopped-reboot")
 RESUME_BACKOFF = (300, 1800)  # seconds after the loss, for the first and the second resume
 ODD_GRACE = 300  # labels of a session that make no sense count only after 5 minutes, all of them without a sign of life
 ODD_SESSION = "session state not recognised"
+STALE_SPLIT = "split-pr record is stale"
 RECORD_GRACE = 300  # a finished session gets 5 minutes to leave its record
 LIVE_SLACK = 300  # a record this much older than the launch still counts as from this launch (clock skew)
 FUTURE_SLACK = 300  # a record written this far ahead of `now` means a clock jump: not trusted
@@ -95,6 +96,7 @@ PARK_AFTER_MIN = 3600  # config key `park_after_seconds` (rehearsals) may shorte
 STALL_AFTER = 90 * 60  # a busy session silent this long is reported (never stopped or resumed)
 WAIT_GAP = 600  # more than this between two looks at a waiting question: the watcher was off or asleep, the clock restarts
 CLOSE_AFTER = 300  # a session whose stage is over is closed after this long, and only when quiet for as long
+CLOSE_AFTER_WORKING = 900  # ... quiet this long when idle but still labelled `working` (the label can stay behind)
 PARK_RETRY = 300  # a park that was called off is not tried again for this long
 BREAKER_FAILURES, BREAKER_WINDOW = 3, 3600  # three failed launches in an hour trip the circuit breaker
 MAX_TEXT = 300
@@ -142,6 +144,10 @@ UI_VALUES = ("yes", "no", "unsure")
 
 def _public(text: object, limit: int) -> str:
     return re.sub(r"\s+", " ", str(text if text is not None else "")).strip()[:limit]
+
+
+NAME_RE = _NAME  # public names for the master modules
+public_text = _public
 
 
 def _short_reason(text: object) -> str:
@@ -270,18 +276,9 @@ def grant_allowance(c: dict, obs: object, now: int) -> None:
 # ----------------------------------------------------------------------------- chain document
 
 def new_chain(chain_id: str, repo: str, plan: str, from_stage: str, shadow: bool, now: int,
-              parent: dict | None = None, review_only: bool = False) -> dict:
-    """`parent` and `review_only` are optional fields: a chain without them is written exactly as before this plan."""
-    chain = _new_chain(chain_id, repo, plan, from_stage, shadow, now)
-    if parent is not None:
-        chain["parent"] = copy.deepcopy(parent)
-    if review_only:
-        chain["review_only"] = True
-    return chain
-
-
-def _new_chain(chain_id: str, repo: str, plan: str, from_stage: str, shadow: bool, now: int) -> dict:
-    return {
+              parent: dict | None = None, review_only: bool = False, request: str | None = None) -> dict:
+    """`parent`, `review_only` and `request` are optional fields: a chain without them is written exactly as before."""
+    chain = {
         "schema": SCHEMA, "chain_id": chain_id, "repo": repo, "plan": plan, "state": "starting",
         "state_since": now, "created_at": now, "updated_at": now, "from_stage": from_stage, "link": from_stage,
         "link_since": now, "shadow": shadow, "was_shadow": False, "authorizations": copy.deepcopy(AUTHORIZATIONS),
@@ -290,6 +287,13 @@ def _new_chain(chain_id: str, repo: str, plan: str, from_stage: str, shadow: boo
         "not_ready_since": None, "pr": None, "behind": {}, "would_launch": [], "wait_record_id": None,
         "wait_after": 0, "held_state": None, "failures": [], "last_hold": None, "watch": {},
     }
+    if parent is not None:
+        chain["parent"] = copy.deepcopy(parent)
+    if review_only:
+        chain["review_only"] = True
+    if request is not None:
+        chain["request"] = request
+    return chain
 
 
 def chain_problems(chain: object) -> list[str]:
@@ -340,19 +344,47 @@ def parent_problems(parent: object, review_only: bool) -> list[str]:
     return problems
 
 
+REQUEST_PATH = re.compile(r"^/[A-Za-z0-9._/-]+\.md$")
+
+
+def request_problems(chain: dict) -> list[str]:
+    """Why a chain's `request` (the absolute path of the request file a `plan` start was made from) cannot be trusted;
+    empty when well formed. Only the shape is checked here: `<bucket>/open/<topic>/research/request.md`, the bucket
+    being the chain's own repo. The file itself is read by the step check."""
+    request = chain.get("request")
+    if not isinstance(request, str) or not REQUEST_PATH.match(request):
+        return ["request is not a plain absolute .md path"]
+    parts = request.split("/")
+    if any(part in ("", ".", "..") for part in parts[1:]) or len(parts) < 6:
+        return ["request is not a plain absolute .md path"]
+    if parts[-1] != "request.md" or parts[-2] != "research" or parts[-4] != "open" or not SAFE_ARG.match(parts[-3]):
+        return ["request does not end in open/<topic>/research/request.md"]
+    if parts[-5] != chain.get("repo"):
+        return ["request is not in the chain's own plans bucket"]
+    return []
+
+
 def _parent_problems(chain: dict) -> list[str]:
-    """The optional `parent` and `review_only` fields. A chain saved before they existed has neither and is fine;
-    one that starts at plan-creator, or is review-only, cannot be run without a well-formed parent."""
+    """The optional `parent`, `review_only` and `request` fields. A chain saved before they existed has none and is
+    fine; one that starts at plan-creator needs exactly one of `parent` and `request`, and a review-only chain a parent."""
     problems = []
     review_only = chain.get("review_only")
     if "review_only" in chain and not isinstance(review_only, bool):
         problems.append("review_only is not a boolean")
+    first = chain.get("from_stage") == FIRST_STAGE
+    has_request = "request" in chain
+    if has_request:
+        if not first:
+            problems.append("only a chain from plan-creator has a request")
+        problems += request_problems(chain)
     if chain.get("parent") is None:
-        if chain.get("from_stage") == FIRST_STAGE:
-            problems.append("a chain from plan-creator needs a parent")
+        if first and not has_request:
+            problems.append("a chain from plan-creator needs a parent or a request")
         if review_only is True:
             problems.append("a review-only chain needs a parent")
         return problems
+    if has_request and first:
+        problems.append("a chain from plan-creator has a parent or a request, not both")
     if review_only is True and chain.get("from_stage") != "plan-reviewer":
         problems.append("a review-only chain starts at plan-reviewer")
     return problems + parent_problems(chain["parent"], review_only is True)
@@ -495,10 +527,17 @@ class _Ctx:
                 c["intent"] = {"phase": "queued", "kind": kind, "stage": stage, "record_id": record_id,
                                "trigger": trigger, "resume": resume, "on_launch": on_launch, "reuse": reuse,
                                "queued_at": self.now}
-                self.set_state("waiting-capacity", "not enough memory or too many sessions")
+                self.set_state("waiting-capacity", self.wait_reason())
                 self.d.observation = observation
         else:
             self.commit_launch(observation, kind, stage, record_id, resume, on_launch)
+
+    def wait_reason(self) -> str:
+        """Why a launch is queued: all chain slots taken, else the host (memory, the session limit, unmeasured)."""
+        other, slots = self.obs.get("other_active"), self.limit("max_active")
+        if is_int(other) and other >= slots:
+            return f"all {slots} chain slots are in use"
+        return "not enough memory or too many sessions"
 
     def commit_launch(self, observation: str, kind: str, stage: str, record_id: str | None, resume: dict | None,
                       on_launch: dict | None) -> None:
@@ -556,7 +595,7 @@ class _Ctx:
         self.set_state("running", f"would launch {stage}")
 
 
-STEP_CAUSES = ("plan-exists", "master", "step")
+STEP_CAUSES = ("plan-exists", "master", "step", "request")
 
 
 def step_startable(check: object) -> bool:
@@ -576,6 +615,14 @@ def step_notice(chain: dict, check: object) -> tuple[str, str]:
     cancel = f"make chain-cancel PLAN={plan}"
     detail = _public(check.get("reason"), 160) if isinstance(check, dict) else ""
     cause = step_cause(check)
+    if chain.get("request") is not None or cause == "request":
+        if cause == "plan-exists":
+            return "plan already exists", (f"plan already exists: nothing was started; cancel this chain ({cancel}), "
+                                           f"then `make chain-start PLAN={plan}` starts the existing plan at plan-reviewer")
+        if cause == "request":
+            return (f"the request file cannot be used: {detail}",
+                    f"the request file cannot be used ({detail or 'no detail'}): nothing was started; cancel this chain "
+                    f"with `{cancel}`")
     if cause == "plan-exists":
         text = (f"plan already exists: cancel this chain ({cancel}), then `make chain-start PLAN={plan}` "
                 "(it starts at plan-reviewer); the master run's `chain-resume` allows that one extra chain for the step")
@@ -611,6 +658,8 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         old = _written_at(verdict)  # a record from before this link began is history, whatever its verdict
         if old is not None and old < (since if since is not None else (c["link_since"] if c["shadow"] else c["link_since"] - LIVE_SLACK)):
             return "missing", None, ""
+        if _merged_part(x, stage, verdict):
+            return "missing", None, ""
         return "bad", None, f"{stage} record is {status}"
     if status not in ("current", "not-continuing") or not isinstance(record, dict):
         return "bad", None, f"{stage} record verdict unreadable"
@@ -636,11 +685,36 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
     return ("current" if status == "current" else "notcont"), record, ""
 
 
+def _merged_part(x: _Ctx, stage: str, verdict: dict) -> bool:
+    """Is this the chain's own `waiting-merge` record, stale ONLY because its part was merged since? The user merged
+    before the watcher looked, and the split session goes on with the next part by itself: the record is history, and
+    its next one counts. Any other or further reason stays a fault."""
+    rec = verdict.get("record")
+    if stage != "split-pr" or verdict.get("status") != "stale" or not isinstance(rec, dict) \
+            or verdict.get("reasons") != ["manifest row status is 'merged', not pushed"] \
+            or rec.get("stage") != stage or rec.get("result") != "waiting-merge" or not is_int(rec.get("written_at")) \
+            or rec["written_at"] > x.now + FUTURE_SLACK:
+        return False
+    mine = {s.get("session_id") for s in x.c["sessions"] if s.get("stage") == stage and s.get("session_id")}
+    return rec.get("session_id") in mine
+
+
+def _ui_approved(evidence: dict) -> bool:
+    """Did the user approve screenshots of the built app in the session that built this UI change?"""
+    return evidence.get("ui_change") in ("yes", "unsure") and evidence.get("screenshots") == "captured" \
+        and evidence.get("ui_approved") is True
+
+
+def _remember_approval(c: dict, rec: dict) -> None:
+    """Keep the commit whose screenshots the user approved, for the push session's policy; None when there is none."""
+    c["ui_approved_head"] = rec["head"] if _ui_approved(rec["evidence"]) else None
+
+
 def _pushable(rec: dict) -> bool:
-    """May the chain itself start `/git-push` on this run-plan record? Only a judgment of exactly `no` that is tied to
-    a branch and a commit; yes, unsure, missing, malformed or untied all leave the push to the user."""
+    """May the chain itself start `/git-push` on this run-plan record? Only a judgment of exactly `no`, or UI work whose
+    screenshots the user approved, tied to a branch and a commit; anything else leaves the push to the user."""
     evidence = rec.get("evidence")
-    return isinstance(evidence, dict) and evidence.get("ui_change") == "no" \
+    return isinstance(evidence, dict) and (evidence.get("ui_change") == "no" or _ui_approved(evidence)) \
         and isinstance(rec.get("head"), str) and bool(rec["head"]) and isinstance(rec.get("branch"), str) \
         and bool(rec["branch"]) and git_push_command(rec.get("repo_dir"), rec["branch"]) is not None
 
@@ -775,13 +849,15 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
             _wait_for_user_push(x, rec, "a /git-push for this branch already exists",
                                 "A /git-push for this branch already exists, so the chain pushes nothing")
         elif _pushable(rec):
+            _remember_approval(c, rec)
             x.request(observation or "record-ready", "launch", "git-push", rid, trigger=stage)
             if x.d.launches or (c["state"] == "waiting-capacity" and not c["shadow"]):
                 # a real launch (or one queued for capacity), not observe or shadow: say what is pushed and why
                 judged, reason, _shots = ui_facts(evidence)
-                x.alert("info", f"pushing the branch: UI judgment {judged}: {reason}",
+                approved = " (you approved the screenshots)" if _ui_approved(evidence) else ""
+                x.alert("info", f"pushing the branch: UI judgment {judged}{approved}: {reason}",
                         command=git_push_command(rec.get("repo_dir"), rec.get("branch")), shots=has_shots(evidence))
-        else:  # yes, unsure, missing or malformed, or a judgment that is not tied to a head, all wait for the user
+        else:  # unapproved UI work, a missing or malformed judgment, or one not tied to a head, all wait for the user
             _wait_for_user_push(x, rec, "UI change (or unsure): the push is the user's")
     elif key == ("git-push", "split-handoff"):
         default = "record-split-handoff-other-session" if x.d.row_state == "waiting-ui-push" else "record-split-handoff"
@@ -941,10 +1017,13 @@ def _odd_may_pass(x: _Ctx, session: dict) -> bool:
 
 
 def _odd_stop_over(x: _Ctx) -> bool:
-    """A chain stopped only because its session could not be read goes back to watching once the session is readable
-    again. Nothing is launched here."""
-    session = x.obs.get("session")
-    if not str(x.c.get("reason") or "").startswith(ODD_SESSION) or x.c.get("intent") is not None or x.clock_back \
+    """A chain stopped only because its session could not be read, or over a split part that turned out to be merged
+    already, goes back to watching once the session is readable. Nothing is launched here."""
+    session, reason, records = x.obs.get("session"), str(x.c.get("reason") or ""), x.obs.get("records")
+    verdict = records.get("split-pr") if isinstance(records, dict) else None
+    merged = reason == STALE_SPLIT and x.c["link"] == "split-pr" and isinstance(verdict, dict) \
+        and (_merged_part(x, "split-pr", verdict) or verdict.get("status") == "current")
+    if not (merged or reason.startswith(ODD_SESSION)) or x.c.get("intent") is not None or x.clock_back \
             or not isinstance(session, dict) or session.get("kind") not in ("busy", "waiting", "finished"):
         return False
     x.c["resume_to"] = None
@@ -1732,10 +1811,19 @@ def step(chain: object, obs: object, now: int, config: object) -> Decision:
 STAGE_OVER = ("waiting-merge", "finished")  # nothing watches a session here: the last stage's session is over too
 
 
+def _next_stage_queued(chain: dict) -> bool:
+    """Is the current link's stage done and only the launch of a DIFFERENT next stage waiting for room?"""
+    intent = chain.get("intent")
+    return chain["state"] == "waiting-capacity" and isinstance(intent, dict) and intent.get("phase") == "queued" \
+        and intent.get("kind") == "launch" and intent.get("trigger") == chain["link"] \
+        and intent.get("stage") in KNOWN_STAGES and intent["stage"] != chain["link"]
+
+
 def closable_sessions(chain: dict, now: int) -> list[str]:
     """Full ids of this chain's own sessions whose stage ended at least CLOSE_AFTER ago: a later session of the chain
-    took over, or the chain only waits for a merge or is finished. In every other state the session of the current link
-    stays (it is being watched, or the user has to settle something in it). A cancelled chain closes nothing."""
+    took over, the chain only waits for a merge or is finished, or the next stage only waits for room (the finished
+    session would hold the very room it needs). In every other state the session of the current link stays (it is being
+    watched, or the user has to settle something in it). A cancelled chain closes nothing."""
     if chain["state"] == "cancelled":
         return []
     entries = [s for s in chain["sessions"] if isinstance(s.get("session_id"), str) and is_int(s.get("at"))]
@@ -1746,7 +1834,7 @@ def closable_sessions(chain: dict, now: int) -> list[str]:
         if is_int(entries[index].get("closed_at")):
             continue
         ended = [s["at"] for s in entries[index + 1:]]
-        if chain["state"] in STAGE_OVER:
+        if chain["state"] in STAGE_OVER or _next_stage_queued(chain):
             ended.append(chain["state_since"])
         elif sid == current:
             continue
@@ -1992,9 +2080,11 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
                         f"cannot relaunch {stage}; run {stage_command(chain, stage)} yourself")
     prereq, rec = found
     if stage == "git-push" and prereq == "run-plan" and rec is not None \
-            and (not _pushable(rec) or _push_exists(x, rec)):  # the chain never pushes UI work or a second push
+            and (not _pushable(rec) or _push_exists(x, rec)):  # never unapproved UI work or a second push
         return _refused(chain, "the chain does not push this branch",
                         f"the push is yours: run {stage_command(chain, stage)} yourself")
+    if stage == "git-push" and prereq == "run-plan" and rec is not None:
+        _remember_approval(c, rec)
     x.d.row_state = state
     x.request("user-resume", "launch", stage, rec.get("record_id") if rec else None, trigger=prereq or None, reuse=True)
     if x.d.held and not x.d.launches and c["state"] == state:

@@ -1,0 +1,105 @@
+"""Plain-words helpers shared by the chain CLI, the window program and the overview: how old, what happens next, where a
+master run stands, and a plan's short title. Pure reads; nothing here prints, locks or writes. Imports only
+stage_chain, stage_result, plan_parse, plan_naming and the standard library (never the CLI)."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import plan_naming  # noqa: E402
+import plan_parse  # noqa: E402
+import stage_chain  # noqa: E402
+import stage_result  # noqa: E402
+
+
+def age(seconds: int) -> str:
+    seconds = max(0, seconds)
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= size:
+            return f"{seconds // size}{unit}"
+    return f"{seconds}s"
+
+
+def unconfirmed_launch(chain: dict) -> bool:
+    """A launch was decided and never confirmed: a session may be running that the chain cannot name or adopt."""
+    intent = chain.get("intent")
+    return isinstance(intent, dict) and intent.get("phase") in ("launching", "launched") \
+        and chain.get("state") not in stage_chain.TERMINAL
+
+
+def next_action(chain: dict) -> str:
+    state, link = chain["state"], chain["link"]
+    if unconfirmed_launch(chain):
+        return "launch never confirmed: check claude agents, cancel, then start again (make chain-resume is refused)"
+    table = {
+        "starting": f"launch {chain['from_stage']} on the next tick",
+        "running": f"wait for the {link} record",
+        "waiting-user": "answer the waiting question",
+        "usage-limited": "wait for the usage limit to reset",
+        "waiting-ui-push": "run /git-push yourself",
+        "waiting-merge": f"merge PR {chain.get('pr')}",
+        "waiting-capacity": "starts by itself when there is room",
+        "needs-user": f"decide, then {stage_chain.resume_command(chain)}",
+        "blocked": f"fix the cause, then {stage_chain.resume_command(chain)}",
+        "parked": f"{stage_chain.resume_command(chain)} when ready",
+    }
+    text = table.get(state, "-")
+    if chain["link"] in ("plan-reviewer", "run-plan") and chain.get("reason") in (
+            f"{chain['link']} reported blocked", f"{chain['link']} needs a decision"):
+        text = f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"
+    return text + (" (shadow: would launch only)" if chain["shadow"] and text != "-" else "")
+
+
+def step_total(run: dict) -> str:
+    """How many steps the master plan of a run has, `?` when the plan is not an open, parsable plan with steps."""
+    try:
+        bucket, name = stage_result.split_plan_arg(f"{run['repo']}/{run['plan']}")
+        path = stage_result.find_plan(bucket, name)
+        if path is None or path.parent.parent.name != "open":
+            return "?"
+        doc = plan_parse.parse_plan(path)
+    except Exception:  # noqa: BLE001 - a plan that cannot be read is "?", never a crash of the caller
+        return "?"
+    return str(len(doc.steps)) if doc.steps else "?"
+
+
+def master_next_action(run: dict) -> str:
+    resume = f"make chain-resume PLAN={run['repo']}/{run['plan']}"
+    table = {
+        "reviewing": "the master's review runs by itself",
+        "step": "wait for the step's chain; merge its PR when asked",
+        "idle": "the next step starts on the next masters pass",
+        "needs-user": f"decide, then {resume}",
+    }
+    return table.get(run["state"], "-") + (" (practice: logs only)" if run["practice"] and run["state"] in table else "")
+
+
+def master_where(run: dict) -> str:
+    """Where a master run stands: `step N of M`, `reviewing the master`, or `M steps`."""
+    return f"step {run['step']} of {step_total(run)}" if run["step"] else (
+        "reviewing the master" if run["state"] == "reviewing" else f"{step_total(run)} steps")
+
+
+CHAIN_WHERE = {"plan-creator": "planning", "plan-reviewer": "in plan review", "run-plan": "building",
+               "git-push": "pushing and in review", "split-pr": "splitting the PR"}
+
+
+def chain_where(chain: dict) -> str:
+    """Where a chain stands in plain words (its current stage)."""
+    return CHAIN_WHERE.get(chain.get("link"), str(chain.get("link")))
+
+
+def plan_title(repo: str, plan: str, cap: int | None = None) -> str:
+    """The plan's `short_title`, read leniently; the plan name when there is none or the file cannot be read; cut to
+    `cap` characters when given."""
+    title = plan
+    try:
+        bucket, name = stage_result.split_plan_arg(f"{repo}/{plan}")
+        path = stage_result.find_plan(bucket, name)
+        if path is not None:
+            title = plan_naming.short_title(plan_parse.parse_plan(path)) or plan
+    except Exception:  # noqa: BLE001 - any failure falls back to the plan name
+        title = plan
+    return title[:max(0, cap)] if cap is not None else title

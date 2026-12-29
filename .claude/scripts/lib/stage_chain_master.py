@@ -56,7 +56,7 @@ from plan_lifecycle import STEP_REPO_RE  # noqa: E402
 SCHEMA = 1
 STATES = ("reviewing", "step", "idle", "needs-user", "finished", "cancelled")
 TERMINAL = ("finished", "cancelled")
-MASTER_FILE = re.compile(r"^(m-\d+-[0-9a-f]{8})\.json$")
+MASTER_FILE = re.compile(stage_chain.MASTER_ID.pattern[:-1].replace("^", "^(", 1) + r")\.json$")  # one rule for the id
 CHAIN_ID = re.compile(r"^c-\d+-[0-9a-f]{8}$")
 WAIT_KINDS = ("after", "step", "event", "record")
 RESOLVER_STATES = ("ready", "waiting", "broken", None)
@@ -85,10 +85,6 @@ def new_run(master_id: str, repo: str, plan: str, topic: str, now: int, practice
     }
 
 
-def _is_int(value: object) -> bool:
-    return stage_chain.is_int(value)
-
-
 def run_problems(run: object) -> list[str]:
     """Why a run document cannot be trusted; empty when usable. Fields added after the first runs were saved
     (`notice_owed`, `refusal_noticed`, `waiting_logged`, `released`, `sync`) may be missing."""
@@ -100,12 +96,12 @@ def run_problems(run: object) -> list[str]:
     if not isinstance(run.get("master_id"), str) or not stage_chain.MASTER_ID.match(run["master_id"]):
         problems.append("master_id is not a master run id")
     for key in ("repo", "plan", "topic"):
-        if not isinstance(run.get(key), str) or not stage_chain._NAME.match(run[key]):
+        if not isinstance(run.get(key), str) or not stage_chain.NAME_RE.match(run[key]):
             problems.append(f"{key} missing or not a plain name")
     if run.get("state") not in STATES:
         problems.append(f"unknown state {run.get('state')!r}")
     for key in ("state_since", "created_at", "updated_at"):
-        if not _is_int(run.get(key)):
+        if not stage_chain.is_int(run.get(key)):
             problems.append(f"{key} missing or not an integer")
     for key in ("practice", "reviewed", "sync_pending"):
         if not isinstance(run.get(key), bool):
@@ -148,9 +144,9 @@ def _reconcile_problems(rec: object) -> list[str]:
         return ["reconcile missing or incomplete"]
     problems = []
     for key in ("next_at", "attempts"):
-        if not _is_int(rec[key]):
+        if not stage_chain.is_int(rec[key]):
             problems.append(f"reconcile {key} is not an integer")
-    if rec["locked_since"] is not None and not _is_int(rec["locked_since"]):
+    if rec["locked_since"] is not None and not stage_chain.is_int(rec["locked_since"]):
         problems.append("reconcile locked_since is not an integer")
     if rec["last_error"] is not None and not isinstance(rec["last_error"], str):
         problems.append("reconcile last_error is not text")
@@ -237,8 +233,8 @@ def step_target(run: dict, info: _StepInfo, view: _View) -> tuple[Target | None,
     plan, why = _plan_name(info, prefix, view)
     if plan is None:
         return None, why
-    if not (stage_chain._NAME.match(plan) and stage_chain.SAFE_ARG.match(plan) and stage_chain.SAFE_ARG.match(repo_dir)
-            and stage_chain._NAME.match(bucket)):
+    if not (stage_chain.NAME_RE.match(plan) and stage_chain.SAFE_ARG.match(plan) and stage_chain.SAFE_ARG.match(repo_dir)
+            and stage_chain.NAME_RE.match(bucket)):
         return None, f'"{plan}" cannot be used as a plan name'
     return Target(repo_dir, bucket, plan), None
 
@@ -297,7 +293,7 @@ def _read_step(raw: object) -> _StepInfo | None:
     if not isinstance(raw, dict):
         return None
     label, rank = raw.get("label"), raw.get("rank")
-    if not (isinstance(label, str) and stage_chain.STEP_LABEL.match(label)) or not _is_int(rank):
+    if not (isinstance(label, str) and stage_chain.STEP_LABEL.match(label)) or not stage_chain.is_int(rank):
         return None
     if not isinstance(raw.get("title"), str) or raw.get("state") not in RESOLVER_STATES:
         return None
@@ -345,12 +341,12 @@ def _read_result(raw: object) -> dict | None | bool:
     """A reconcile or sync outcome; None when absent, False when it is junk (the whole view is then refused)."""
     if raw is None:
         return None
-    if not isinstance(raw, dict) or not _is_int(raw.get("at")):
+    if not isinstance(raw, dict) or not stage_chain.is_int(raw.get("at")):
         return False
     for key in ("skipped", "timeout", "merged"):
         if not isinstance(raw.get(key, False), bool):
             return False
-    if raw.get("code") is not None and not _is_int(raw["code"]):
+    if raw.get("code") is not None and not stage_chain.is_int(raw["code"]):
         return False
     if not isinstance(raw.get("error", ""), str) or not isinstance(raw.get("status", ""), str):
         return False
@@ -379,7 +375,7 @@ def read_view(view: object) -> _View | None:
         return None
     if not isinstance(exists, (list, set, tuple, frozenset)) or not all(isinstance(item, str) for item in exists):
         return None
-    if not isinstance(view.get("master_dir"), str) or not isinstance(view.get("alerts_proven"), bool) or not _is_int(bad):
+    if not isinstance(view.get("master_dir"), str) or not isinstance(view.get("alerts_proven"), bool) or not stage_chain.is_int(bad):
         return None
     if not isinstance(branches, (list, tuple)) or not all(isinstance(item, str) for item in branches):
         return None
@@ -398,7 +394,7 @@ def _event(name: str, **fields: object) -> dict:
 
 
 def _notice(key: str, text: str, kind: str = "needs-you", step: str | None = None) -> dict:
-    return {"type": "notice", "key": key, "kind": kind, "text": stage_chain._public(text, stage_chain.MAX_NOTICE), "step": step}
+    return {"type": "notice", "key": key, "kind": kind, "text": stage_chain.public_text(text, stage_chain.MAX_NOTICE), "step": step}
 
 
 # ----------------------------------------------------------------------------- the decision
@@ -407,7 +403,7 @@ def step(run: dict, view: object, now: int) -> tuple[dict, list[dict]]:
     """One pass over one run: `(new run, actions)`. The inputs are never changed. A run that cannot be trusted, a view
     that is not understood, a kill switch that is not clear and a finished run change nothing; no other path starts
     a step."""
-    problems = run_problems(run) if _is_int(now) else ["now is not an integer"]
+    problems = run_problems(run) if stage_chain.is_int(now) else ["now is not an integer"]
     if problems:
         return run, [_event("master-run-unusable", problems=problems), _notice("unusable", "A master run file cannot be used: "
                                                                           + "; ".join(problems) + ". Run make chain-ls.")]
@@ -425,6 +421,9 @@ def step(run: dict, view: object, now: int) -> tuple[dict, list[dict]]:
     if current["state"] != "finished":
         work.decide()
     work.maybe_sync()
+    if current["step"] != before["step"]:
+        # the counters belong to one step: a step that merged some other way must not leave its tries to the next one
+        current["reconcile"].update({"attempts": 0, "last_error": None, "locked_since": None})
     if current != before:
         current["updated_at"] = now
     return current, work.actions
@@ -452,7 +451,7 @@ class _Pass:
         """Enter or stay in `needs-user`. `owned` is true for a cause the run itself notices (the chain already told the
         user about its own); the notice goes out once per cause (`notified`) and per refusal (`refusal_noticed`)."""
         run = self.run
-        text = stage_chain._public(text, stage_chain.MAX_NOTICE)
+        text = stage_chain.public_text(text, stage_chain.MAX_NOTICE)
         self.state("needs-user", text)
         run["notice_owed"] = owned
         if not owned:
@@ -540,7 +539,9 @@ class _Pass:
         if self.live:
             self.actions.append({"type": "sync", "timeout": RECONCILE_TIMEOUT})
         else:
-            self.event("master-would-sync")
+            if not sync.get("would_logged"):  # its own slot: `waiting_logged` is shared with the would-start marker
+                sync["would_logged"] = True
+                self.event("master-would-sync")
 
     # ---- deciding
     def decide(self) -> None:
@@ -580,7 +581,7 @@ class _Pass:
         run = self.run
         if not self.live:
             self.state("reviewing")
-            self.event("master-would-start", kind="review", plan=run["plan"])
+            self.event_once("would-start:review", "master-would-start", kind="review", plan=run["plan"])
             return
         if self.start_blocked("review", None):
             return
@@ -774,7 +775,8 @@ class _Pass:
         stage = "plan-creator" if not info.sub_plan else ("run-plan" if info.sub_reviewed else "plan-reviewer")
         if not self.live:
             self.state("idle")
-            self.event("master-would-start", step=info.label, repo=target.bucket, plan=target.plan, from_stage=stage)
+            self.event_once(f"would-start:{info.label}:{stage}", "master-would-start", step=info.label, repo=target.bucket,
+                            plan=target.plan, from_stage=stage)
             return
         if self.start_blocked(info.label, info):
             return
@@ -839,18 +841,32 @@ class _Pass:
 
 # ----------------------------------------------------------------------------- resume
 
-def resume_run(run: dict, now: int) -> dict:
-    """The user's `chain-resume` on a run: every chain of the run that is no longer wanted is released (one more chain
-    may then be created for its step), the reconcile counters start over and the run goes back to choosing. A finished
-    or cancelled run is returned unchanged."""
+def resume_run(run: dict, now: int, step_started: bool | None = False, chain_states: dict[str, str] | None = None) -> dict:
+    """The user's `chain-resume` on a run in `needs-user`. While the current step is not started (`step_started` False,
+    or the run has no step: the master's own review), every chain of the run that is no longer wanted is released, so
+    exactly one more chain may be created for it. For a started step (`True`) nothing is released: the run only stops
+    waiting, the user starts the chain by hand and the pass adopts it by name. `None` (the step could not be read)
+    releases nothing, so a resume never opens a second chain on a guess. Every cause starts over: the reconcile
+    counters and both notice keys are cleared, so a cause that still holds comes back as one fresh notice. A finished
+    or cancelled run is returned unchanged. `chain_states` maps chain id to its state: only a chain in a terminal state
+    (finished or cancelled), or one that no longer exists, is released; a still ACTIVE chain (a review chain that is
+    needs-user, say) stays, so the next pass re-reads it and creates nothing. When `chain_states` is None every
+    candidate counts as terminal."""
     out = with_defaults(run)
     if out["state"] in TERMINAL:
         return out
-    ids = {out["chain_id"]} if out["chain_id"] else set()
-    if out["step"] is not None:
-        ids.update(out["chains"].get(out["step"], []))
-    out["released"] = sorted(set(out["released"]) | ids)
-    out["chain_id"] = None
+    keep_chain = False
+    if out["step"] is None or step_started is False:
+        ids = {out["chain_id"]} if out["chain_id"] else set()
+        if out["step"] is not None:
+            ids.update(out["chains"].get(out["step"], []))
+        if chain_states is not None:
+            active = {i for i in ids if chain_states.get(i) is not None and chain_states[i] not in stage_chain.TERMINAL}
+            keep_chain = out["chain_id"] in active
+            ids -= active
+        out["released"] = sorted(set(out["released"]) | ids)
+    if not keep_chain:
+        out["chain_id"] = None
     out["reconcile"] = {"next_at": 0, "attempts": 0, "last_error": None, "locked_since": None}
     out["waiting_logged"] = None
     if out["state"] != "idle":
@@ -934,6 +950,11 @@ def is_unfinished(run: dict) -> bool:
     return run.get("state") not in TERMINAL
 
 
+def needs_visit(run: dict) -> bool:
+    """A run the masters pass walks: unfinished, or finished with its last sync still owed (retry and report)."""
+    return is_unfinished(run) or (run.get("state") == "finished" and bool(run.get("sync_pending")))
+
+
 HEARTBEAT_FILE = "masters-heartbeat"
 HEARTBEAT_STALE = 900  # an unfinished run and a heartbeat older than this: the masters pass is not running
 
@@ -941,10 +962,10 @@ HEARTBEAT_STALE = 900  # an unfinished run and a heartbeat older than this: the 
 def heartbeat_stale(runs: list[dict], beat: int | None, stamp: int) -> bool:
     """True when some run is unfinished and the masters pass has not completed for 15 minutes. A run made after the last
     heartbeat counts from its own creation, so a new run is not reported before the pass had a minute to see it."""
-    created = [run["created_at"] for run in runs if is_unfinished(run) and _is_int(run.get("created_at"))]
+    created = [run["created_at"] for run in runs if is_unfinished(run) and stage_chain.is_int(run.get("created_at"))]
     if not created:
         return False
-    reference = max(beat if _is_int(beat) else 0, max(created))
+    reference = max(beat if stage_chain.is_int(beat) else 0, max(created))
     return stamp - reference > HEARTBEAT_STALE
 
 
@@ -954,7 +975,7 @@ def prune_runs(runs: list[dict], config: dict, stamp: int) -> int:
     days = config.get("retention_chains_days", stage_chain_store.RETENTION_DEFAULTS["retention_chains_days"])
     moved = 0
     for run in runs:
-        if run.get("state") in TERMINAL and _is_int(run.get("updated_at")) and stamp - run["updated_at"] > days * 86400:
+        if run.get("state") in TERMINAL and stage_chain.is_int(run.get("updated_at")) and stamp - run["updated_at"] > days * 86400:
             target = stage_chain_store.state_dir() / "archive"
             with contextlib.suppress(OSError):
                 stage_result.private_dir(target)

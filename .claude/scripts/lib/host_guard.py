@@ -54,6 +54,10 @@ CRON_JOBS = (
     # outer limit (the tick ends itself after 90 s); cron, not a systemd user unit, so sessions it starts get the docker group.
     CronJob("stage-chain.sh tick", "# stage-chain watcher: every minute; starts or reminds the next workflow stage (mode file: observe|live; logs to stage-chain-tick-cron.log)",
             f"* * * * * timeout --kill-after=5 120 {SCRIPTS}/stage-chain.sh tick >> {STATE}/stage-chain-tick-cron.log 2>&1"),
+    # The masters pass (whole master plans): its own line, so a slow GitHub call never delays the watcher. 300 s outer
+    # limit around a 240 s budget; the pass rotates its own log at 2 MB like the tick.
+    CronJob("stage-chain.sh masters", "# stage-chain masters pass: every minute; creates the next master step's chain and ticks the master after a merge (logs to stage-chain-masters-cron.log)",
+            f"* * * * * timeout --kill-after=5 300 {SCRIPTS}/stage-chain.sh masters >> {STATE}/stage-chain-masters-cron.log 2>&1"),
 )
 
 

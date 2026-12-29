@@ -4,12 +4,18 @@
 #
 # Usage:
 #   stage-chain.sh start <repo>/<plan> [--from plan-reviewer|run-plan|git-push|split-pr] [--check | --practice]
-#   stage-chain.sh ls [--json] | show REF | cancel REF | resume REF [--confirm]   (REF: chain id or <repo>/<plan>)
+#   stage-chain.sh plan <repo>/<name> --request <file> [--check]   plan X from a request file (a chain that starts at
+#                                       plan-creator; same refusals and exit codes as start; 13 = mode is observe)
+#   stage-chain.sh ls [--json | --masters [--json]] | show REF | cancel REF | resume REF [--confirm]
+#                                       (REF: chain id or <repo>/<plan>; a master run: its m-... id or <repo>/<master>)
 #   stage-chain.sh off [--stop] | on | mode | live [--confirm] | observe
 #   stage-chain.sh policy <repo>/<plan> [--session ID]
 #   stage-chain.sh tick                 the watcher; cron runs it every minute (see below)
 #   stage-chain.sh masters              the masters pass; its own cron line runs it every minute (see Masters below)
-#   stage-chain.sh deadman              the watcher's watchdog; a systemd user timer runs it every 5 minutes
+#   stage-chain.sh window <owner key>   the program inside a plan's tmux window (chat or status screen; exits 0 only on q then y)
+#   stage-chain.sh overview [--json] [--watch]   every plan in progress on one screen (--watch is the `plans` window's program)
+#   stage-chain.sh window-open <ref|plans>   open a plan's tmux window now (user only; needs "windows": 1 in config.json; exit 21 = nothing opened)
+#   stage-chain.sh deadman           the watcher's watchdog; a systemd user timer runs it every 5 minutes
 #   stage-chain.sh status [--json]      watcher age, mode, OFF, parked/shadow chains, undelivered alerts (exit 1 = warning)
 #   stage-chain.sh env-names            NAMES (never values) of the environment a launch would give `claude`
 #   stage-chain.sh test-alert
@@ -24,10 +30,19 @@
 #   still appear); `live --confirm` is the only switch, and the cron line never changes. A launch builds a login-shell
 #   environment first (20 s limit, values never written or logged) and refuses when it lacks HOME, PATH or `claude`.
 #   A launch saves its intent before the call and re-reads OFF and the mode right before it.
+# Windows: with "windows": 1 in config.json (anything else = off) the last step of every tick opens, renames and closes one
+#   tmux window per plan (own lock windows-lock, at most 10 s, only with 15 s of the tick left, skipped under OFF and observe
+#   mode); a tmux error is logged as window-error and changes no chain, alert, heartbeat or exit code.
 # Masters: walks every unfinished master run (state dir masters/): creates a step's chain, records a merge with
 #   plan-lifecycle.sh reconcile and syncs the plans store; never merges, approves or answers. Its own lock (a second pass
 #   exits 0 at once), 240 s of work inside the 300 s outer timeout, `masters-heartbeat` written last; the tick raises one
 #   notice when a run waits and that heartbeat is over 15 min old.
+# Master plans: `start <repo>/<master>` (no --from; exit 2 for a legacy or orchestrator master) writes a master run and
+#   nothing else; `--practice` is allowed in live mode (a practice run creates no chain). `ls` shows a run as one row (its
+#   step chain is its own row), `ls --masters --json` prints the array of runs (`ls --json` stays the array of chains),
+#   `show` lists every step with its chain, `resume` clears a run in needs-user, `cancel` writes the run first and then its
+#   current chain (unless that chain waits for your merge). A chain session cannot start, resume or cancel a run (exit 15).
+#   `status` warns of a stale masters heartbeat only while an unfinished run exists.
 # Deadman: does nothing until the host has been up 10 min; when a chain is non-final and the heartbeat is over 10 min
 #   old it looks again after 75 s, then alerts once per episode (repeat after 6 h); takes no lock; exit 23 when the
 #   alert was not delivered. `status` exits 1 on any warn line.
@@ -69,6 +84,13 @@ case "${1:-}" in
   masters)
     shift
     exec python3 "$SCRIPT_DIR/lib/stage_chain_masters.py" "$@" ;;
+  window)
+    if [ "${2:-}" = "plans" ] && [ "$#" -eq 2 ]; then
+      exec python3 "$SCRIPT_DIR/lib/stage_chain_overview.py" overview --watch
+    fi
+    exec python3 "$SCRIPT_DIR/lib/stage_chain_window.py" "$@" ;;
+  overview)
+    exec python3 "$SCRIPT_DIR/lib/stage_chain_overview.py" "$@" ;;
 esac
 
 exec python3 "$SCRIPT_DIR/lib/stage_chain_cli.py" "$@"

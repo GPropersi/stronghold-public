@@ -83,9 +83,16 @@ class LaunchUnknown(AdapterError):
 
 
 class Sessions(Protocol):
-    def list(self) -> list[dict]:
+    def list(self, timeout: float | None = None) -> list[dict]:
         """Every session `claude agents --json --all` reports: {sessionId, id, kind, state, pid, status, waitingFor,
-        name}. Raises when the output cannot be read; never returns a guess."""
+        name}. Raises when the output cannot be read; never returns a guess. `timeout` (seconds) replaces the usual call
+        timeout for this call; None keeps it."""
+
+    def prepare(self, refresh: bool = False) -> None:
+        """Build and keep the login environment now (up to 20 s; `refresh` builds it again); LaunchRefused when it cannot be built."""
+
+    def attach_command(self, short_id: str) -> tuple[list[str], dict]:
+        """(argv, env) of `claude attach <short id>` for a caller that spawns it in a terminal."""
 
     def launch(self, name: str, cwd: str, prompt: str, model: str | None = None) -> str:
         """Start a background session; returns its printed 8-character id."""
@@ -127,6 +134,22 @@ def resolve_claude() -> str | None:
     if home.is_file() and os.access(home, os.X_OK):
         return str(home)
     return shutil.which("claude")
+
+
+def slice_prefix() -> list[str]:
+    """The `systemd-run --scope` words that put one `claude` call in claude.slice. A call may start the supervisor, and
+    the supervisor and every session it spawns stay in the cgroup it was started in: launched from cron that was
+    cron.service, outside claude.slice's budget and the governor's view (4.1G there on 2026-12-28). The unit is
+    claude-*, never run-* (the leak watcher and hostq's sweep read run-*.scope as queued work). Under the test seams only
+    STAGE_CHAIN_SYSTEMD_RUN counts; without systemd-run the call runs unwrapped."""
+    if stage_result.test_mode():
+        binary = stage_result.seam_env("STAGE_CHAIN_SYSTEMD_RUN") or None
+    else:
+        binary = shutil.which("systemd-run")
+    if not binary:
+        return []
+    return [binary, "--user", "--scope", "--quiet", "--collect", "--slice=claude.slice",
+            f"--unit=claude-bg-{time.time_ns()}", "--"]
 
 
 def clean_env() -> dict:
@@ -371,7 +394,7 @@ class RealSessions:
         cap = MAX_LIST_OUTPUT if split_stderr else MAX_OUTPUT
         with tempfile.TemporaryFile() as sink, tempfile.TemporaryFile() as err_sink:
             try:
-                proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink,
+                proc = subprocess.Popen([*slice_prefix(), *argv], stdin=subprocess.DEVNULL, stdout=sink,
                                         stderr=err_sink if split_stderr else subprocess.STDOUT, cwd=cwd,
                                         env=env, start_new_session=True)
                 spawned = True
@@ -405,9 +428,25 @@ class RealSessions:
               file=sys.stderr)
 
     # --- list
-    def list(self) -> list[dict]:
-        out = self._run("list", [self._binary(), "agents", "--json", "--all"], timeout_for(CALL_TIMEOUT),
-                        split_stderr=True)
+    def prepare(self, refresh: bool = False) -> None:
+        """Build the login environment now (up to 20 s) and keep it, so a later bounded `list()` or `attach_command()`
+        builds nothing. `refresh=True` builds it again (a long-lived caller). A failure is a LaunchRefused with the reason."""
+        if refresh:
+            self._env = None
+        self._call_env()
+
+    def attach_command(self, short_id: str) -> tuple[list[str], dict]:
+        """(argv, environment) for `claude attach <short id>`: the slice prefix, the binary seam and the cleaned
+        environment are the adapter's. The caller only spawns it in a terminal."""
+        if not isinstance(short_id, str) or not NAME.match(short_id):
+            raise LaunchRefused("session id is not a plain argument")
+        argv = [self._binary(), "attach", short_id]
+        self._guard(argv)
+        return [*slice_prefix(), *argv], dict(self._call_env())
+
+    def list(self, timeout: float | None = None) -> list[dict]:
+        out = self._run("list", [self._binary(), "agents", "--json", "--all"],
+                        timeout if timeout is not None else timeout_for(CALL_TIMEOUT), split_stderr=True)
         if not out.spawned or out.timed_out or out.rc != 0:
             raise AdapterError(f"claude agents failed (rc={out.rc}, timed_out={out.timed_out})")
         try:
@@ -727,10 +766,25 @@ class FakeSessions:
         self.prompt_lists: dict[str, list[str]] = {}  # session id -> user_prompts answer (default: the first prompt, if any)
         self.unreadable: set[str] = set()  # session ids whose transcript cannot be read (user_prompts -> None)
         self.partial: set[str] = set()  # session ids whose prompt_lists answer covers only part of the conversation
+        self.fail_prepare: Exception | None = None  # makes prepare() raise (e.g. LaunchRefused)
+        self.fail_attach: Exception | None = None  # makes attach_command() raise
+        self.attach_argv: list[str] = ["claude", "attach"]  # attach_command() returns these plus the short id
+        self.attach_env: dict = {}
         self._counter = 0
 
-    def list(self) -> list[dict]:
-        self.calls.append(("list",))
+    def prepare(self, refresh: bool = False) -> None:
+        self.calls.append(("prepare", "refresh") if refresh else ("prepare",))
+        if self.fail_prepare is not None:
+            raise self.fail_prepare
+
+    def attach_command(self, short_id: str) -> tuple[list[str], dict]:
+        self.calls.append(("attach_command", short_id))
+        if self.fail_attach is not None:
+            raise self.fail_attach
+        return [*self.attach_argv, short_id], dict(self.attach_env)
+
+    def list(self, timeout: float | None = None) -> list[dict]:
+        self.calls.append(("list",) if timeout is None else ("list", timeout))
         if self.on_list is not None:
             self.on_list()
         if self.fail_list is not None:
