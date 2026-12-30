@@ -12,7 +12,6 @@ from __future__ import annotations
 import datetime
 import json
 import os
-import signal
 import sys
 import textwrap
 import zoneinfo
@@ -25,6 +24,7 @@ import plan_lifecycle  # noqa: E402
 import plan_naming  # noqa: E402
 import plan_parse  # noqa: E402
 import stage_chain  # noqa: E402
+import stage_chain_sessions  # noqa: E402
 import stage_chain_text as text  # noqa: E402
 import stage_chain_window as win_mod  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
@@ -91,9 +91,12 @@ def open_fact(path: Path) -> dict:
 # ----------------------------------------------------------------------------- the pure decision
 
 def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: list[dict], now: int,
-             stopped: tuple[str, ...] | list[str] | set[str] = (), unreadable: tuple[str, ...] | list[str] = ()) -> dict:
-    """The four groups of rows plus `not_started` (how many open plans nobody has started) and `unreadable` (names)."""
+             stopped: tuple[str, ...] | list[str] | set[str] = (), unreadable: tuple[str, ...] | list[str] = (),
+             gone: dict[str, bool | None] | None = None) -> dict:
+    """The four groups of rows plus `not_started` (how many open plans nobody has started) and `unreadable` (names).
+    `gone` maps a chain id to "its waiting session was closed" (True), live (False) or unknown (None / absent)."""
     stopped = set(stopped)
+    gone = gone or {}
     open_facts = {(f["bucket"], f["stem"]): f for f in plans if f.get("state") == "open"}
     completed = {(f["bucket"], f["stem"]) for f in plans if f.get("state") == "completed"}
     out: dict = {"now": now, **{name: [] for name in GROUPS}}
@@ -103,7 +106,7 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
         if chain.get("state") not in stage_chain.TERMINAL and not chain.get("shadow"):
             live_plans.add((chain["repo"], chain["plan"]))
     for key, group in cw.owner_groups(chains, runs).items():
-        row_group, row = chained_row(key, group, open_facts, completed, now, stopped)
+        row_group, row = chained_row(key, group, open_facts, completed, now, stopped, gone)
         if row is None:
             continue
         out[row_group].append(row)
@@ -122,7 +125,8 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
     return out
 
 
-def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: int, stopped: set) -> tuple[str, dict | None]:
+def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: int, stopped: set,
+                gone: dict[str, bool | None] | None = None) -> tuple[str, dict | None]:
     repo, plan = group["repo"], group["plan"]
     live_chains = [c for c in group["chains"] if c.get("state") not in stage_chain.TERMINAL]
     live_runs = [r for r in group["runs"] if cw.masters.is_unfinished(r)]
@@ -138,7 +142,7 @@ def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: in
             name = "recently_done"  # past 24 h a still-waiting chain on a done plan goes back to needs_you
         else:
             name = "needs_you" if waiting else "running"
-        return name, build_row(key, repo, plan, driver, run, chain, now, stopped)
+        return name, build_row(key, repo, plan, driver, run, chain, now, stopped, gone)
     finished = [x for x in group["chains"] + group["runs"] if x.get("state") == "finished" and stage_chain.is_int(x.get("state_since"))
                 and now - x["state_since"] < DONE_WITHIN]
     if not finished:
@@ -153,12 +157,14 @@ def since_of(item: dict, now: int) -> int:
     return item["state_since"] if stage_chain.is_int(item.get("state_since")) else now
 
 
-def build_row(key: str, repo: str, plan: str, driver: dict, run: dict | None, chain: dict | None, now: int, stopped: set) -> dict:
+def build_row(key: str, repo: str, plan: str, driver: dict, run: dict | None, chain: dict | None, now: int, stopped: set,
+              gone: dict[str, bool | None] | None = None) -> dict:
     if run is not None:
         where = text.master_where(run) + (f" - {text.chain_where(chain)}" if chain is not None else "")
     else:
         where = text.chain_where(chain) if chain is not None else "-"
-    nxt = text.master_next_action(driver) if "master_id" in driver else text.next_action(driver)
+    nxt = text.master_next_action(driver) if "master_id" in driver else \
+        text.next_action(driver, (gone or {}).get(driver.get("chain_id")))
     pr = (chain or {}).get("pr_url") or ""
     return {"title": text.plan_title(repo, plan), "plan": key, "where": where, "since": since_of(driver, now), "next": nxt,
             "link": pr if isinstance(pr, str) else "", "owner": key, "remark": STOPPED_REMARK if key in stopped else ""}
@@ -347,18 +353,55 @@ class Source(Protocol):
     def load(self, now: int) -> dict: ...
 
 
+class AgentsListing:
+    """The default listing source: `claude agents` through one adapter kept for the source's lifetime (the login environment
+    is built once, not per reload). Called with no argument; None on any error or timeout (today's text everywhere)."""
+
+    def __init__(self) -> None:
+        self.sessions = stage_chain_sessions.RealSessions()
+
+    def __call__(self) -> list[dict] | None:
+        try:
+            rows = self.sessions.list(timeout=win_mod.LIST_TIMEOUT)
+        except Exception:  # noqa: BLE001 - an unreadable listing is "unknown"
+            return None
+        return rows if isinstance(rows, list) else None
+
+
+def gone_map(chains: list[dict], listing_source) -> dict[str, bool | None]:
+    """`chain_id -> waiting_session_gone` for the chains stopped on their stage's question, from one call of the listing
+    source. No such chain: the source is not called. A source that raises gives None for each."""
+    waiting = [c for c in chains if stage_chain.waiting_session(c) is not None]
+    if not waiting:
+        return {}
+    try:
+        listing = listing_source()
+    except Exception:  # noqa: BLE001
+        listing = None
+    return {c["chain_id"]: stage_chain_sessions.waiting_session_gone(c, listing) for c in waiting}
+
+
 class RealSource:
     """Reads the chains, the master runs and the plan files, and runs the board scan (here, never in the tick)."""
 
+    def __init__(self, listing=None) -> None:
+        self.listing = listing  # built on first need: no `claude` adapter for a screen with nothing to ask
+
+    def listing_now(self) -> list[dict] | None:
+        if self.listing is None:
+            self.listing = AgentsListing()
+        return self.listing()
+
     def load(self, now: int) -> dict:
         chains, runs, bad = cw.read_state_named()
+        gone = gone_map(chains, self.listing_now)
         plans, bad_plans = scan_plans(stage_result.plans_dir())
         board: dict | None = None
         try:
             board = plan_lifecycle.board_data(stage_result.plans_dir(), datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date())
         except Exception as exc:  # noqa: BLE001 - the board only adds "what starts next"
             bad_plans.append(f"plan board ({type(exc).__name__})")
-        return overview(chains, runs, board, plans, now, stopped_owners(cw.load_saved(), now), bad + bad_plans)
+        return overview(chains, runs, board, plans, now, stopped_owners(cw.load_saved(), now), bad + bad_plans, gone)
 
 
 # ----------------------------------------------------------------------------- the watch loop
@@ -391,7 +434,7 @@ class Watch:
             if self.window_id is not None and not self.win.mark(self.window_id, cw.PLANS_KEY):
                 win_mod.log(f"overview: mark refused for {self.window_id}")
         except Exception as exc:  # noqa: BLE001
-            win_mod.log(f"overview: own window / mark failed: {type(exc).__name__}")
+            win_mod.log(f"overview: own window / mark failed: {type(exc).__name__}: {exc}")
         self.term.to_screen()
         self.reload()
 
@@ -611,23 +654,15 @@ def watch_main(win, source, term, clock) -> int:
         return EXIT_NO_TERMINAL
     watch = Watch(win or cw.RealWindows(), source, term or win_mod.RealTerm(), clock)
 
-    def on_signal(number, _frame):
-        win_mod.log(f"overview: signal {number}")
-        if not watch.stopping:
-            raise SystemExit(EXIT_SIGNAL)
-
-    old = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+    guard = win_mod.SignalGuard(watch, "overview: ")
     try:
-        for number in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(number, on_signal)
-        signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl+C does nothing
+        guard.install()
         try:
             return watch.run()
         finally:
-            for number, handler in old.items():
-                signal.signal(number, handler)
+            guard.restore()
     except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) and exc.code != 0 else EXIT_ERROR
+        return win_mod.exit_code_of(exc)
     except BaseException as exc:  # noqa: BLE001 - anything that escaped is a non-zero exit
         win_mod.log(f"overview: uncaught {type(exc).__name__}: {exc}")
         print(f"stage-chain overview: {type(exc).__name__}", file=sys.stderr)

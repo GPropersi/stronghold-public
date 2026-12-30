@@ -29,7 +29,9 @@ def unconfirmed_launch(chain: dict) -> bool:
         and chain.get("state") not in stage_chain.TERMINAL
 
 
-def next_action(chain: dict) -> str:
+def next_action(chain: dict, session_gone: bool | None = None) -> str:
+    """What the user does next. `session_gone` True (the listing shows the waiting session was closed) swaps "settle it in
+    its chat" for the resume command; None (unknown) and False keep the usual text."""
     state, link = chain["state"], chain["link"]
     if unconfirmed_launch(chain):
         return "launch never confirmed: check claude agents, cancel, then start again (make chain-resume is refused)"
@@ -46,14 +48,16 @@ def next_action(chain: dict) -> str:
         "parked": f"{stage_chain.resume_command(chain)} when ready",
     }
     text = table.get(state, "-")
-    if chain["link"] in ("plan-reviewer", "run-plan") and chain.get("reason") in (
+    if chain["link"] in stage_chain.GONE_LINE_STAGES and chain.get("reason") in (
             f"{chain['link']} reported blocked", f"{chain['link']} needs a decision"):
-        text = f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"
+        text = stage_chain.gone_line(chain) if session_gone is True else \
+            f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"
     return text + (" (shadow: would launch only)" if chain["shadow"] and text != "-" else "")
 
 
 def step_total(run: dict) -> str:
-    """How many steps the master plan of a run has, `?` when the plan is not an open, parsable plan with steps."""
+    """How many steps the master plan of a run has, `?` when the plan is not an open, parsable plan with steps
+    (the golden test in test_stage_chain_text pins `? steps` for a plan with none)."""
     try:
         bucket, name = stage_result.split_plan_arg(f"{run['repo']}/{run['plan']}")
         path = stage_result.find_plan(bucket, name)

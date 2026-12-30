@@ -109,6 +109,7 @@ Run with `run-suite.sh`:
 #### Tick the Step's Body Boxes:
 - Tick every `- [ ]` under the completed step's `### N.` heading to `- [x]` (the body boxes are the only progress record; do not create or update a `## Progress Tracking` section).
 - Leave boxes marked `(post-merge)` / `(manual, post-merge)` or `[~]` as they are; they are completed by reconcile, a human, or deferral.
+- **Never turn a check you could make into a manual box.** Run it (local stack, Playwright, emulator, the repo's test harness) before the step is done. When the step already carries a `(manual ...)` box that you can check before the merge, check it and tick it with the result. A screen-reader listening pass never keeps a step or the plan open: do the automated half and tick the box on that.
 - **A check only the PR's CI can make never keeps a step or the plan open.** When a `Must be true:` item or a plain box can only be proven by the PR's own CI run ("confirmed on the PR's first CI run") and everything provable locally is proven, write it under the step as `- [ ] (post-merge) [ci: <exact CI step name>] <the item>`, replacing the plain box or list item, and leave it unticked. Then set the Finished Flag as usual: the open box records honestly what is not yet confirmed. Only for a check that needs GitHub; anything you could run here is run here.
 
 #### Update the Finished Flag:

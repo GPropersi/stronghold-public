@@ -29,6 +29,7 @@ import uuid
 from pathlib import Path
 from typing import Protocol
 
+import stage_chain
 import stage_chain_world as world
 import stage_result
 
@@ -41,7 +42,7 @@ MAX_LIST_OUTPUT = 8 * 1024 * 1024  # `agents --json --all` keeps every historica
 # travels with the launch and is in no settings file. It is the only setting a launch may carry.
 OPUS, SONNET = "claude-opus-5-5[1m]", "claude-sonnet-5-5[1m]"
 STAGE_MODELS = {"plan-creator": OPUS, "plan-reviewer": OPUS, "run-plan": SONNET, "git-push": SONNET, "split-pr": SONNET,
-                "pr-review-fixer": SONNET}  # the user's choice (2026-12-27): create and review on Opus, the rest on Sonnet
+                "pr-review-fixer": SONNET, "after-merge": SONNET}  # the user's choice (2026-12-27): create and review on Opus, the rest on Sonnet
 LAUNCH_SETTINGS = '{"worktree": {"bgIsolation": "none"}}'
 RESUMABLE_STATES = ("stopped", "failed", "done", "working", "blocked")  # working/blocked only with a dead pid
 BACKGROUNDED = re.compile(r"backgrounded\s*[·.]\s*([0-9a-f]{8})\b")
@@ -118,6 +119,39 @@ class Sessions(Protocol):
     def user_prompts(self, session_id: str) -> list[str] | None:
         """The user prompts found in the first and the last PROMPT bytes of the conversation file (masked, one line
         each, bounded in size, count and read time), [] when none, None when the file cannot be read in time."""
+
+
+ENDED_STATES = ("stopped", "failed", "done")  # the non-working members of RESUMABLE_STATES
+LIVE_CHECKED_STATES = ("working", "blocked")  # RESUMABLE_STATES members that count as ended only with a dead pid
+
+
+def session_ended(listing: list | None, session_id: str) -> bool | None:
+    """Is the session with this full id listed as ended? True: listed, in a resumable ended state (or working/blocked on a
+    dead pid) and no live pid. False: listed and live (a live pid). None for everything else (listing unreadable, entry
+    absent, odd or unknown state): nothing is concluded, so a caller never resumes on a guess. Judged from the entry
+    alone (no `classify_session`: that needs the chain's saved watch, boot id and epoch)."""
+    if not isinstance(listing, list) or not isinstance(session_id, str) or not session_id:
+        return None
+    entries = [s for s in listing if isinstance(s, dict) and s.get("sessionId") == session_id]
+    if not entries:
+        return None
+    if any(world.pid_alive(s.get("pid")) for s in entries):  # any live entry: the session is running
+        return False
+    return True if all(_entry_ended(s) for s in entries) else None
+
+
+def _entry_ended(entry: dict) -> bool:
+    """One listing entry with no live pid: in an ended state, or working/blocked on a dead (present) pid."""
+    state = entry.get("state")
+    if state in LIVE_CHECKED_STATES:  # a working/blocked entry with no pid at all may be just starting: not concluded
+        return isinstance(entry.get("pid"), int) and not isinstance(entry.get("pid"), bool)
+    return state in ENDED_STATES
+
+
+def waiting_session_gone(chain: dict, listing: list | None) -> bool | None:
+    """`session_ended` for the session a chain stopped by its stage's question is waiting on; None when it waits on none."""
+    waiting = stage_chain.waiting_session(chain)
+    return None if waiting is None else session_ended(listing, waiting[1])
 
 
 def timeout_for(default: int) -> float:

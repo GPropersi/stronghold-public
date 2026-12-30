@@ -6,7 +6,13 @@
 #   stage-result.sh write --stage S --result R --plan <repo>/<plan> [--reason T] [--open-items N]
 #       [--outcome clean|capped] [--passes N] [--user-accepted] [--pr N] [--part P] [--handoff F]
 #       [--round N] [--rerun-of RUN_ID] [--signature T] [--since EPOCH] [--wait ui-push]
-#       [--ui-change yes|no|unsure] [--ui-reason T] [--screenshots captured|not-ui|missing:R]
+#       [--ui-change yes|no|unsure] [--ui-reason T] [--screenshots captured|not-ui|missing:R|reused:W]
+#       [--question T] [--done-items N] [--left-items N] [--checked-at SHA40]      (after-merge only)
+#   after-merge shapes:
+#     write --stage after-merge --result ready --plan <repo>/<plan> --pr N --checked-at SHA40
+#     write --stage after-merge --result needs-user --plan <repo>/<plan> --pr N --checked-at SHA40 --reason "<one line>"
+#         --question "<text>" --done-items D --left-items L --open-items L
+#     write --stage after-merge --result blocked --plan <repo>/<plan> --reason "<failed check, one line>" [--pr N] [--checked-at SHA40]
 #   stage-result.sh check <repo>/<plan> --stage S [--session ID] [--after EPOCH] [--json]
 #   stage-result.sh rerun-basis <repo>/<plan> --pr N
 #

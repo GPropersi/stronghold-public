@@ -60,7 +60,6 @@ FOOTER_RECHECK = "Enter: re-check   q: close window   make plan-window reopens"
 PROMPT_LINE = "Close this window? y/N"
 ENDED_STATES = ("stopped", "failed", "done")  # rows in these states may still carry a stale pid
 NEEDS_CHECK = "check"  # next_view's internal answer: the fresh `claude agents` read is due
-WHERE = text.CHAIN_WHERE
 
 EXIT_BAD_KEY, EXIT_NO_STATE, EXIT_SIGNAL, EXIT_ERROR, EXIT_PLANS = 2, 3, 143, 1, 4
 
@@ -226,6 +225,7 @@ class ScreenFacts:
     tick_stamp: int | None = None
     off: bool = False
     moved_on: str | None = None
+    session_gone: bool | None = None  # the waiting session was closed (True), live (False), unknown (None)
 
 
 def wrap_items(line: str, width: int) -> list[str]:
@@ -268,7 +268,7 @@ def _body(owner: dict, chain: dict | None, run: dict | None, facts: ScreenFacts,
     if item is None:
         return lines + [f"{owner.get('title') or owner.get('key')}", "status not available", f"updated {_clock(now)}"]
     if cw.waits_on_user(chain) or cw.waits_on_user(run):
-        needed = text.master_next_action(run) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain)
+        needed = text.master_next_action(run) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain, facts.session_gone)
         lines.append(f"YOU: {needed}")
     lines.append(f"updated {_clock(now)}")
     lines.append(str(owner.get("title") or owner.get("key")))
@@ -278,12 +278,12 @@ def _body(owner: dict, chain: dict | None, run: dict | None, facts: ScreenFacts,
     if chain is not None:
         since = chain.get("state_since") if stage_chain.is_int(chain.get("state_since")) else now
         label = f"{chain['plan']}: " if run is not None else ""
-        lines.append(f"{label}{WHERE.get(chain.get('link'), chain.get('link'))}")
+        lines.append(f"{label}{text.chain_where(chain)}")
         lines.append(f"{chain['state']} for {text.age(now - since)}")
         if run is None:
-            lines.append(f"next: {text.next_action(chain)}")
+            lines.append(f"next: {text.next_action(chain, facts.session_gone)}")
         elif run.get("state") != "needs-user":
-            lines.append(f"step next: {text.next_action(chain)}")
+            lines.append(f"step next: {text.next_action(chain, facts.session_gone)}")
         if chain.get("pr_url"):
             lines.append(f"PR: {chain['pr_url']}")
         elif chain.get("pr"):
@@ -460,6 +460,7 @@ class Program:
         self.detached = False
         self.check: Check | None = None
         self.checked_at = 0.0
+        self.gone: tuple[str, str, bool | None, float] | None = None  # (chain id, session id, gone, checked_at)
         self.unviewed_since: float | None = None
         self.last_key_at = -10 ** 9
         self.prompt_since: float | None = None
@@ -477,7 +478,7 @@ class Program:
         try:
             self.window_id = self.win.own_window()
         except Exception as exc:  # noqa: BLE001
-            log(f"own_window failed: {type(exc).__name__}")
+            log(f"own_window failed: {type(exc).__name__}: {exc}")
         if self.window_id is None:
             log("own window not found: the window is treated as not viewed")
         else:
@@ -485,7 +486,7 @@ class Program:
                 if not self.win.mark(self.window_id, self.key):
                     log(f"mark refused for {self.window_id}")
             except Exception as exc:  # noqa: BLE001
-                log(f"mark failed: {type(exc).__name__}")
+                log(f"mark failed: {type(exc).__name__}: {exc}")
         self.term.to_screen()
 
     def _log_once(self, key: str, message: str) -> None:
@@ -578,6 +579,7 @@ class Program:
             self.moved_on = None
         if self.ending is not None:
             return
+        self._refresh_gone(chain, now)
         facts = self._facts(now, viewed, skey)
         view, reason = next_view(facts)
         if reason == NEEDS_CHECK:
@@ -597,6 +599,32 @@ class Program:
             return
         self._draw(run, chain, session, reason, now, wall)
 
+    def _refresh_gone(self, chain: dict | None, now: float) -> None:
+        """The cached "its waiting session was closed" fact, read from `claude agents` at most every AGENTS_EVERY seconds and
+        only for a chain stopped on its stage's question (the same rule as the other surfaces: `waiting_session_gone`).
+        Never from `_draw`. An error, a timeout or an unready login environment leaves None (today's text)."""
+        waiting = stage_chain.waiting_session(chain) if chain is not None else None
+        if waiting is None:
+            self.gone = None
+            return
+        known = self.gone
+        if known is not None and known[0] == chain["chain_id"] and known[1] == waiting[1] and now - known[3] < AGENTS_EVERY:
+            return
+        gone: bool | None = None
+        if self.sessions_ready:
+            try:
+                gone = sessions_mod.waiting_session_gone(chain, self.sessions.list(timeout=LIST_TIMEOUT))
+            except Exception as exc:  # noqa: BLE001 - unreadable is "unknown"
+                log(f"gone check: list unreadable: {type(exc).__name__}: {exc}")
+        self.gone = (chain["chain_id"], waiting[1], gone, now)
+
+    def _gone_for(self, chain: dict | None) -> bool | None:
+        waiting = stage_chain.waiting_session(chain) if chain is not None else None
+        known = self.gone
+        if waiting is None or known is None or known[0] != chain["chain_id"] or known[1] != waiting[1]:
+            return None
+        return known[2]
+
     def _facts(self, now: float, viewed: bool, skey: str | None) -> ViewFacts:
         unviewed_for = 0.0 if self.unviewed_since is None else now - self.unviewed_since
         weighing_switch = self.attached_key is not None and viewed and skey != self.attached_key
@@ -614,7 +642,7 @@ class Program:
         shown = "" if attachable or reason == NEEDS_CHECK else reason
         facts = ScreenFacts(reason=shown, attachable=attachable, detached=self.detached, prompt=False,
                             tick_stamp=store.read_heartbeat(), off=store.read_off() is not False,
-                            moved_on=self.moved_on)
+                            moved_on=self.moved_on, session_gone=self._gone_for(chain))
         self._paint(run, chain, facts, wall, now)
 
     def _paint(self, run, chain, facts: ScreenFacts, wall: int, now: float) -> None:
@@ -742,7 +770,8 @@ class Program:
         chains, runs, _unreadable = cw.read_state()
         run, chain, _session = owner_view(self.key, chains, runs)
         facts = ScreenFacts(reason=self.check.reason if self.check else "", attachable=False, prompt=True,
-                            tick_stamp=store.read_heartbeat(), off=store.read_off() is not False)
+                            tick_stamp=store.read_heartbeat(), off=store.read_off() is not False,
+                            session_gone=self._gone_for(chain))
         self._paint(run, chain, facts, self.clock.now(), self.clock.monotonic())
 
     # ---- the loop
@@ -844,6 +873,36 @@ def main(argv: list[str], win=None, sessions=None, term=None, clock=None, spawne
         LOG_CONTEXT["key"] = ""
 
 
+class SignalGuard:
+    """SIGTERM/SIGHUP end the program (unless it is already stopping), Ctrl+C does nothing; install/restore are paired."""
+
+    def __init__(self, program, label: str = "") -> None:
+        self.program = program  # anything with a `stopping` flag
+        self.label = label  # log prefix, e.g. "overview: "
+        self.old: dict = {}
+
+    def on_signal(self, number, _frame) -> None:
+        log(f"{self.label}signal {number}")
+        if not self.program.stopping:
+            raise SystemExit(EXIT_SIGNAL)
+
+    def install(self) -> None:
+        self.old = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(number, self.on_signal)
+        signal.signal(signal.SIGINT, lambda *_: None)  # a handler (not SIG_IGN), so a child gets the default
+
+    def restore(self) -> None:
+        for number, handler in self.old.items():
+            signal.signal(number, handler)
+        self.old = {}
+
+
+def exit_code_of(exc: SystemExit) -> int:
+    """A SystemExit's code as a non-zero process exit code."""
+    return exc.code if isinstance(exc.code, int) and exc.code != 0 else EXIT_ERROR
+
+
 def _main(argv: list[str], win, sessions, term, clock, spawner) -> int:
     try:
         if len(argv) != 2 or argv[0] != "window":
@@ -866,22 +925,14 @@ def _main(argv: list[str], win, sessions, term, clock, spawner) -> int:
         log(f"window started key={key}")
         sys.stderr = LogStream()  # the adapter prints its call lines to stderr: they belong in the log, not on the screen
 
-        def on_signal(number, _frame):
-            log(f"signal {number}")
-            if not program.stopping:
-                raise SystemExit(EXIT_SIGNAL)
-
-        old = {n: signal.getsignal(n) for n in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)}
-        for number in (signal.SIGTERM, signal.SIGHUP):
-            signal.signal(number, on_signal)
-        signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl+C on the status screen does nothing (a handler, so a child gets the default)
+        guard = SignalGuard(program)
+        guard.install()
         try:
             return program.run()
         finally:
-            for number, handler in old.items():
-                signal.signal(number, handler)
+            guard.restore()
     except SystemExit as exc:
-        return exc.code if isinstance(exc.code, int) and exc.code != 0 else EXIT_ERROR
+        return exit_code_of(exc)
     except BaseException as exc:  # noqa: BLE001 - one top-level handler: anything escaped is a non-zero exit
         log(f"uncaught {type(exc).__name__}: {exc}")
         print(f"stage-chain window: {type(exc).__name__}", file=sys.stderr)

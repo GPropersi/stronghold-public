@@ -98,6 +98,8 @@ The main agent reads the subagent's report and decides:
 - The step's plan instructions were ambiguous
 - The plan's `finished` flag was set to `true` (all steps done)
 
+**Protected files.** Before you offer the user a fix that edits an existing file under `~/code/.claude`, look the file up in the `Edit(...)` entries of `permissions.deny` in `~/code/.claude/settings.json`: never offer an edit no session can make. When an edit is refused for that reason, never work around it (no Bash rewrite, no settings change). Look for a design that leaves the protected file alone: if it stays within what the plan and the user already decided, use it; if it changes a choice the user made, ask again with `AskUserQuestion`, that design first. Write the `blocked` record only when no such design exists. *Why:* a chained build offered an edit to `plan-status.sh`, the user picked it, it was refused, and the chain stopped although `plan-mark.sh` could take the same change (2026-12-29).
+
 #### 2c. Smoke Test After UI-Affecting Steps
 
 If the completed step changed frontend code (JS, templates, CSS) or test locators/selectors, run a quick UI smoke test against built assets before committing, directly from the orchestrator (no subagent): `~/code/.claude/scripts/run-suite.sh --expect-branch <plan-branch> <worktree> <make target of the repo's UI tests command> [VAR=value ...]`, scoped to a small subset (a marker or low worker count; Commands table → UI tests). It prints a compact PASS/FAIL result with the failing test ids and keeps the full output file only on failure.

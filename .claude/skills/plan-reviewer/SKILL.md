@@ -44,7 +44,7 @@ The review runs as a loop with up to `<pass-cap>` passes (Step 1e: 2 for `small`
 - **A pass produces 0 critical + 0 major findings** → plan is clean, stop reviewing
 - **Pass `<pass-cap>` completes** → hard cap reached; any remaining issues are tagged "resolve during implementation" in the review document
 
-**DD-rewrite churn guard**: When applying DD resolutions in pass N, record in the fix manifest each step whose text was rewritten wholesale or gained a new multi-contract block (more than ~30 changed lines or 3+ DDs touching one step). In pass N+1 the panel prompt must list those steps as 'first-review text' and each SA must run the cross-contract checks on them as a priority. If pass N is the second-to-last pass, tell the user in the Step 8a summary that the rewritten steps will get exactly one review; if pass N is the cap-1 pass, offer (AskUserQuestion) a scoped extra consistency pass over the rewritten steps only, or tag them 'highest risk, re-review at implementation' in the Verdict.
+**DD-rewrite churn guard**: When applying DD resolutions in pass N, record in the fix manifest each step whose text was rewritten wholesale or gained a new multi-contract block (more than ~30 changed lines or 3+ DDs touching one step). In pass N+1 the panel prompt must list those steps as 'first-review text' and each SA must run the cross-contract checks on them as a priority. If pass N is the second-to-last pass, tell the user in the Step 8a summary that the rewritten steps will get exactly one review; if pass N is the cap-1 pass, tag them 'highest risk, re-review at implementation' in the Verdict (never ask the user about an extra pass).
 
 After the final pass (whether early exit or hard cap), proceed to Step 9 (post-loop coherence check), then Steps 10-11 (root cause analysis and skill improvement) if prior reviews exist.
 
@@ -371,25 +371,25 @@ Prompt template:
 >
 > Return the bullet list or "Coherent" directly (this subagent does NOT write a file — it returns findings inline).
 
-If the subagent returns "Coherent", proceed to Steps 10-11 / finish. If it returns inconsistencies, present them to the user with AskUserQuestion offering:
-- **Auto-fix** — spawn a corrector subagent to reconcile plan vs. review
-- **Accept as-is** — user will handle manually
-- **Show details** — print the full list and re-ask
+If the subagent returns "Coherent", proceed to Steps 10-11 / finish. If it returns inconsistencies, do not ask: spawn a corrector subagent (`model: sonnet`) to reconcile the plan with the recorded `Chosen` decisions (the user's choice wins over the plan text), then run this check once more. Anything still inconsistent counts as an open item for Step 9b.
 
 This check runs regardless of early exit vs. hard cap. It is cheap (one subagent, ~1 min) and catches the class of bugs where the writer ran before DDs were resolved.
 
 **Count the open items before the cleanup.** Read `<plan-dir>/tmp/fix-manifest.md` (small) and take the `unresolved` array of the LAST entry in `passes`: `<open-count>` is its length and `<open-titles>` its titles. Also keep `<passes-run>` (the number of passes that ran) and whether the loop ended by the **early exit** (a clean pass) or the **hard cap**.
 
-**Cleanup:** Once this step fully completes (including any Auto-fix corrector round), delete all files in `<plan-dir>/tmp/`, including `fix-manifest.md` — its data now lives in the review document and is no longer needed.
+**Cleanup:** Once this step fully completes (including any corrector round), delete all files in `<plan-dir>/tmp/`, including `fix-manifest.md` — its data now lives in the review document and is no longer needed.
 
-### Step 9b: Accept or stop (after Step 9 and its cleanup, before the sync)
+### Step 9b: Carry the open items into the plan (after Step 9 and its cleanup, before the sync)
 
-**Skip this step** when the loop ended by the early exit (a clean pass) **and** `<open-count>` is 0: that run writes `ready` with `--outcome clean` (see "Result Record"). Otherwise (the hard cap was reached, or items are unresolved) ask with `AskUserQuestion` (`header: "Review limit or open items"`), stating the pass count, the tier and `<open-titles>` (with `<open-count>` 0 at the hard cap, say that nothing is open and skip the subagent below when **Accept** is chosen):
+**Skip this step** when the loop ended by the early exit (a clean pass) **and** `<open-count>` is 0: that run writes `ready` with `--outcome clean` (see "Result Record").
 
-- **Stop and look at the open items (Recommended)** — the run ends with a `needs-user` record. Nothing is changed in the plan.
-- **Accept and continue** — launch one subagent (`model: sonnet`) to move every item in `<open-titles>` into the plan as an unticked `- [ ]` to-do under the step it belongs to (or under the last implementation step when none fits), each marked `(from plan review)`, and return a one-line summary. The run ends with a `ready` record that says the plan was accepted at its limit.
+Otherwise (the hard cap was reached, or items are unresolved) **do not ask whether to continue.** The user's standing answer is to accept and continue (2026-12-29: "I'm always going to say accept and continue"); this is what `--user-accepted` records. Never ask about the pass limit, a list of things to confirm while building, or whether to run another pass.
 
-Only an explicit **Accept and continue** produces `ready`. A dismissed question, an unclear answer or **Stop** produces `needs-user`. While the question is unanswered no record is written.
+1. **Pick out the user's decisions.** An open item is one only when it is a design decision that reached Step 5 and has no chosen option, or when settling it changes what the feature does or looks like, its scope, cost, data or access rules. Something the build can find out by testing, reading code or checking a tool is never one. Ask each decision as its own `AskUserQuestion`: plain language, concrete options, the recommended one first, no review vocabulary (pass, tier, cap, DD number). Apply the answers via Step 6 and run Step 9's coherence check once more when anything was applied.
+2. **Move every other open item into the plan** (skip when there is none): launch one subagent (`model: sonnet`) to add each as an unticked `- [ ]` to-do under the step it belongs to (or under the last implementation step when none fits), marked `(from plan review)`, and return a one-line summary. An item naming a known defect is written as the fix to make, not as something to confirm.
+3. Say in one line how many items the build will settle. The run ends with the capped `ready` record.
+
+A user decision that is dismissed or answered unclearly produces `needs-user`, never `ready`. While such a question is unanswered no record is written. If the items could not be moved into the plan, write `blocked`.
 
 ### Steps 10-11: Root-Cause Analysis & Skill Self-Improvement (conditional)
 
@@ -422,7 +422,7 @@ If prior reviews exist and the current pass found findings that prior passes mis
 
 ## Sync to Stronghold (final step — always run)
 
-When all other work for this invocation is complete (all passes done, Step 9 coherence check finished, `<plan-dir>/tmp/` cleaned up, Step 9b answered when it applied), commit + push the stronghold plans-store / changelog changes to `main` via the central sync script (see `~/code/CLAUDE.md` → "Stronghold Auto-Sync (`.claude/scripts/stronghold-sync.sh`)"):
+When all other work for this invocation is complete (all passes done, Step 9 coherence check finished, `<plan-dir>/tmp/` cleaned up, Step 9b done when it applied), commit + push the stronghold plans-store / changelog changes to `main` via the central sync script (see `~/code/CLAUDE.md` → "Stronghold Auto-Sync (`.claude/scripts/stronghold-sync.sh`)"):
 
 - Run `.claude/scripts/stronghold-sync.sh "<MESSAGE>"` — it is declared in `sandbox.excludedCommands`, so it runs unsandboxed for the SSH push automatically. Do **not** pass `dangerouslyDisableSandbox` (the DDS flag forces an un-suppressible permission prompt; the exclusion achieves the same unsandboxed run silently).
 - `<MESSAGE>` = `plans(<repo>): plan-reviewer <plan-name>` — fill in the resolved `<repo>` (the `Plans bucket` value) and the `<plan-name>` of the plan reviewed this run.
@@ -439,16 +439,16 @@ Clean early exit with `<open-count>` 0 (Step 9b was skipped):
 ~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result ready --plan <repo>/<plan-name> --outcome clean --passes <passes-run> --since <started> --open-items 0
 ```
 
-Step 9b answered **Accept and continue** (after the subagent moved the items into the plan):
+Step 9b ran (every user decision answered, every other open item moved into the plan):
 
 ```
 ~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result ready --plan <repo>/<plan-name> --outcome capped --user-accepted --passes <passes-run> --since <started> --open-items 0
 ```
 
-Step 9b answered **Stop and look at the open items**, or the question was dismissed:
+A user decision (Step 5 or Step 9b) was dismissed or left without a clear answer:
 
 ```
-~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result needs-user --plan <repo>/<plan-name> --reason "<one line: review limit reached with N open items, user stopped>" --open-items <open-count>
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result needs-user --plan <repo>/<plan-name> --reason "<one line: the decision still waiting, in plain language>" --open-items <open-count>
 ```
 
 The run stops without finishing (a STOP such as a `--assert` mismatch, or a sync that failed) **after the plan was located in Step 1**:
@@ -457,7 +457,7 @@ The run stops without finishing (a STOP such as a `--assert` mismatch, or a sync
 ~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
 ```
 
-A design-decision question (Step 5) or coherence question (Step 9) the user declines or dismisses ends the run with the `needs-user` command above (reason names the question, `--open-items <open-count>` or 0 when not yet counted); "Accept as-is" at Step 9 is an answer, not a decline. A STOP before the plan is located (a missing `Plans bucket` key, no matching plan) writes no record: there is no plan to bind it to, and the absence of a record means a chain stops.
+A design-decision question (Step 5 or Step 9b) the user declines or dismisses ends the run with the `needs-user` command above (reason names the question, `--open-items <open-count>` or 0 when not yet counted). A STOP before the plan is located (a missing `Plans bucket` key, no matching plan) writes no record: there is no plan to bind it to, and the absence of a record means a chain stops.
 
 Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues. The handoff below is printed either way.
 

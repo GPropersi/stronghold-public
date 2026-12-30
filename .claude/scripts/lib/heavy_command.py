@@ -26,6 +26,7 @@ Why: on 2026-12-24 bare `make web-build`, `delivery-integration-test-db` and `do
 the old blocklist missed) ran beside queued suites and the host livelocked for hours
 (plans/stronghold/open/example-host-memory-livelock).
 """
+
 from __future__ import annotations
 
 import fnmatch
@@ -53,38 +54,210 @@ STRONGHOLD_LIGHT = (
     "doctor bot-verify settings facts wt-new wt-ls wt-rm wt-capacity disk-report queue-leaks queue-report host-health host-guard host-verify host-base "
     "host-cloudflared host-nginx host-nginx-site host-os-upgrade m2u-* cloudflared-drift "
     "nginx-drift cloudflared-probe tailscale tailscale-isolated clone-repos sync tunnel tunnel-stop tunnels mocks "
-    "mocks-stop plans-ui plans-ui-stop emu-* plan-* chain-*"
+    "mocks-stop plans-ui plans-ui-stop emu-* plan-* chain-* scripts-history"
 ).split()
 
 SUITE_TARGET = re.compile(r"^(.*-)?(test|tests|e2e|integration|check|lint)(-.*)?$")
 PASSERS = {"run-suite.sh", "capped.sh", "hostq.sh", "push-gate.sh", "systemd-run"}
 SHELLS = {"sh", "bash", "zsh", "dash"}
-RUNNERS = {"vitest", "jest", "mocha", "playwright", "tsc", "vite", "eslint", "pytest", "py.test", "mypy", "tox",
-           "nox", "gradle", "gradlew", "mvn", "mvnw", "webpack", "dd"}
+RUNNERS = {
+    "vitest",
+    "jest",
+    "mocha",
+    "playwright",
+    "tsc",
+    "vite",
+    "eslint",
+    "pytest",
+    "py.test",
+    "mypy",
+    "tox",
+    "nox",
+    "gradle",
+    "gradlew",
+    "mvn",
+    "mvnw",
+    "webpack",
+    "dd",
+}
+# The stronghold's parallel unittest runner: it spawns one subprocess per test module, so it is heavy.
+PARALLEL_RUNNER = "unittest_parallel.py"
 INFO_FLAGS = {"--version", "-v", "-V", "--help", "-h"}
-PKG_LIGHT = {"view", "info", "ls", "list", "outdated", "config", "help", "version", "whoami", "ping", "root", "prefix",
-             "bin", "explain", "why", "pkg", "search", "docs", "home", "repo", "fund", "owner", "dist-tag", "get",
-             "set", "audit", "pack", "--version", "-v", "--help", "-h"}
+PKG_LIGHT = {
+    "view",
+    "info",
+    "ls",
+    "list",
+    "outdated",
+    "config",
+    "help",
+    "version",
+    "whoami",
+    "ping",
+    "root",
+    "prefix",
+    "bin",
+    "explain",
+    "why",
+    "pkg",
+    "search",
+    "docs",
+    "home",
+    "repo",
+    "fund",
+    "owner",
+    "dist-tag",
+    "get",
+    "set",
+    "audit",
+    "pack",
+    "--version",
+    "-v",
+    "--help",
+    "-h",
+}
 GO_LIGHT = {"version", "env", "list", "doc", "fmt", "help", "mod", "work", "clean"}
-CARGO_LIGHT = {"version", "--version", "-V", "metadata", "tree", "search", "help", "locate-project", "pkgid", "fmt",
-               "--help", "-h"}
-DOCKER_LIGHT = {"ps", "logs", "inspect", "images", "version", "info", "top", "port", "stats", "events", "diff",
-                "history", "search", "login", "logout", "stop", "kill", "rm", "rmi", "pause", "unpause", "wait",
-                "rename", "cp", "tag", "push", "pull", "save", "load", "network", "volume", "system", "context",
-                "plugin", "manifest", "restart", "update", "attach", "commit", "export", "import", "--version",
-                "--help", "-v"}
+CARGO_LIGHT = {
+    "version",
+    "--version",
+    "-V",
+    "metadata",
+    "tree",
+    "search",
+    "help",
+    "locate-project",
+    "pkgid",
+    "fmt",
+    "--help",
+    "-h",
+}
+DOCKER_LIGHT = {
+    "ps",
+    "logs",
+    "inspect",
+    "images",
+    "version",
+    "info",
+    "top",
+    "port",
+    "stats",
+    "events",
+    "diff",
+    "history",
+    "search",
+    "login",
+    "logout",
+    "stop",
+    "kill",
+    "rm",
+    "rmi",
+    "pause",
+    "unpause",
+    "wait",
+    "rename",
+    "cp",
+    "tag",
+    "push",
+    "pull",
+    "save",
+    "load",
+    "network",
+    "volume",
+    "system",
+    "context",
+    "plugin",
+    "manifest",
+    "restart",
+    "update",
+    "attach",
+    "commit",
+    "export",
+    "import",
+    "--version",
+    "--help",
+    "-v",
+}
 DOCKER_HEAVY = {"run", "create", "start", "build"}
-DOCKER_GROUP_LIGHT = {"ls", "list", "inspect", "rm", "prune", "du", "tag", "history", "pull", "push", "version",
-                      "logs", "stop", "kill", "port", "top", "stats", "diff", "wait", "rename", "pause", "unpause",
-                      "use", "create", "imagetools"}
-COMPOSE_LIGHT = {"ps", "logs", "ls", "config", "down", "stop", "top", "images", "port", "version", "rm", "kill",
-                 "pause", "unpause", "events", "cp", "pull", "push", "wait", "attach", "restart", "--version"}
+DOCKER_GROUP_LIGHT = {
+    "ls",
+    "list",
+    "inspect",
+    "rm",
+    "prune",
+    "du",
+    "tag",
+    "history",
+    "pull",
+    "push",
+    "version",
+    "logs",
+    "stop",
+    "kill",
+    "port",
+    "top",
+    "stats",
+    "diff",
+    "wait",
+    "rename",
+    "pause",
+    "unpause",
+    "use",
+    "create",
+    "imagetools",
+}
+COMPOSE_LIGHT = {
+    "ps",
+    "logs",
+    "ls",
+    "config",
+    "down",
+    "stop",
+    "top",
+    "images",
+    "port",
+    "version",
+    "rm",
+    "kill",
+    "pause",
+    "unpause",
+    "events",
+    "cp",
+    "pull",
+    "push",
+    "wait",
+    "attach",
+    "restart",
+    "--version",
+}
 DOCKER_VALUE_FLAGS = {"-H", "--host", "--context", "-c", "--config", "-l", "--log-level"}
-COMPOSE_VALUE_FLAGS = {"-f", "--file", "-p", "--project-name", "--project-directory", "--profile", "--env-file",
-                       "--ansi", "--progress", "--parallel"}
+COMPOSE_VALUE_FLAGS = {
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--project-directory",
+    "--profile",
+    "--env-file",
+    "--ansi",
+    "--progress",
+    "--parallel",
+}
 EXEC_VALUE_FLAGS = {"-e", "--env", "-w", "--workdir", "-u", "--user", "--env-file", "--detach-keys", "--index"}
-MAKE_VALUE_FLAGS = {"-f", "-I", "-o", "-W", "--file", "--makefile", "--include-dir", "--old-file", "--what-if",
-                    "-j", "--jobs", "-l", "--load-average"}
+MAKE_VALUE_FLAGS = {
+    "-f",
+    "-I",
+    "-o",
+    "-W",
+    "--file",
+    "--makefile",
+    "--include-dir",
+    "--old-file",
+    "--what-if",
+    "-j",
+    "--jobs",
+    "-l",
+    "--load-average",
+}
 MAKE_DRY = {"-n", "--just-print", "--dry-run", "--recon", "-q", "--question", "-p", "--print-data-base"}
 OPERATORS = {"|", "||", "&&", ";", "&", "(", ")", ";;", "|&", "\n"}
 REDIRECTS = {">", ">>", "<", "<<", "<<<", ">&", "&>", "&>>", "<&", ">|", "<>"}
@@ -142,8 +315,23 @@ def strip_wrappers(words: list[str]) -> list[str]:
             w.pop(0)
             while w and w[0].startswith("-"):
                 flag = w.pop(0)
-                if flag in {"-n", "-c", "-t", "-p", "-s", "-k", "--signal", "--kill-after", "--adjustment",
-                            "--class", "--classdata"} and w:
+                if (
+                    flag
+                    in {
+                        "-n",
+                        "-c",
+                        "-t",
+                        "-p",
+                        "-s",
+                        "-k",
+                        "--signal",
+                        "--kill-after",
+                        "--adjustment",
+                        "--class",
+                        "--classdata",
+                    }
+                    and w
+                ):
                     w.pop(0)
             if head == "timeout" and w:
                 w.pop(0)  # the duration
@@ -198,7 +386,7 @@ def seam_light_targets(md: Path) -> list[str]:
             continue
         prefix = "- **Light targets:**"
         if in_seam and line.startswith(prefix):
-            value = re.sub(r"<!--.*?-->", "", line[len(prefix):]).replace("`", " ").replace(",", " ").split()
+            value = re.sub(r"<!--.*?-->", "", line[len(prefix) :]).replace("`", " ").replace(",", " ").split()
             return [] if value == ["n/a"] else value
     return []
 
@@ -240,13 +428,13 @@ def classify_docker(args: list[str], cwd: str, depth: int) -> Verdict | None:
         i += 2 if args[i] in DOCKER_VALUE_FLAGS else 1
     if i >= len(args):
         return None
-    sub, rest = args[i], args[i + 1:]
+    sub, rest = args[i], args[i + 1 :]
     if sub == "compose":
         return classify_compose(rest, cwd, depth)
     if sub in {"container", "image", "buildx", "builder"}:
         action = next((a for a in rest if not a.startswith("-")), "ls")
         if action == "exec":
-            return classify_exec(rest[rest.index("exec") + 1:], cwd, depth, "docker container exec")
+            return classify_exec(rest[rest.index("exec") + 1 :], cwd, depth, "docker container exec")
         if action in DOCKER_HEAVY or action in {"bake"}:
             return Verdict("docker", f"docker {sub} {action}")
         if action in DOCKER_GROUP_LIGHT:
@@ -267,7 +455,7 @@ def classify_compose(args: list[str], cwd: str, depth: int) -> Verdict | None:
         return None
     sub = args[i]
     if sub == "exec":
-        rest = args[i + 1:]
+        rest = args[i + 1 :]
         return classify_exec(rest, cwd, depth, "docker compose exec")
     if sub in COMPOSE_LIGHT:
         return None
@@ -279,7 +467,7 @@ def classify_exec(args: list[str], cwd: str, depth: int, label: str) -> Verdict 
     i = 0
     while i < len(args) and args[i].startswith("-"):
         i += 2 if args[i] in EXEC_VALUE_FLAGS else 1
-    inner = args[i + 1:]
+    inner = args[i + 1 :]
     if inner and classify_words(inner, cwd, depth + 1):
         return Verdict("docker", f"{label} … {' '.join(inner[:3])}")
     return None
@@ -293,8 +481,8 @@ def classify_pkg(tool: str, args: list[str], cwd: str, depth: int) -> Verdict | 
         return None
     sub = args[i]
     if sub in {"exec", "x", "dlx"}:
-        return classify_npx(args[i + 1:], cwd, depth)
-    if sub in {"run", "run-script"} and not [a for a in args[i + 1:] if not a.startswith("-")]:
+        return classify_npx(args[i + 1 :], cwd, depth)
+    if sub in {"run", "run-script"} and not [a for a in args[i + 1 :] if not a.startswith("-")]:
         return None  # bare `npm run` lists the scripts
     if sub in PKG_LIGHT:
         return None
@@ -308,7 +496,7 @@ def classify_npx(args: list[str], cwd: str, depth: int) -> Verdict | None:
     if i >= len(args):
         return None
     tool = re.sub(r"(?<=.)@[^/]*$", "", args[i]).rsplit("/", 1)[-1]
-    return classify_words([tool, *args[i + 1:]], cwd, depth + 1)
+    return classify_words([tool, *args[i + 1 :]], cwd, depth + 1)
 
 
 def classify_words(words: list[str], cwd: str, depth: int = 0) -> Verdict | None:
@@ -361,7 +549,11 @@ def classify_words(words: list[str], cwd: str, depth: int = 0) -> Verdict | None
             mod = args[args.index("-m") + 1] if args.index("-m") + 1 < len(args) else ""
             if mod in {"pytest", "unittest", "mypy", "tox", "nox"}:
                 return Verdict("runner", f"python -m {mod}")
+        if any(a.endswith(PARALLEL_RUNNER) for a in args if not a.startswith("-")):
+            return Verdict("runner", PARALLEL_RUNNER)
         return None
+    if head.endswith(PARALLEL_RUNNER):
+        return Verdict("runner", PARALLEL_RUNNER)
     if head.startswith("qemu-system-"):
         return Verdict("runner", head)
     if head == "qemu-img" and args and args[0] == "convert":
@@ -440,8 +632,17 @@ def hook_main() -> int:
             return 0
     if verdict:
         log_denial(verdict, command, cwd, data.get("session_id") or "")
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
-                                                 "permissionDecisionReason": reason(verdict)}}))
+        print(
+            json.dumps(
+                {
+                    "hookSpecificOutput": {
+                        "hookEventName": "PreToolUse",
+                        "permissionDecision": "deny",
+                        "permissionDecisionReason": reason(verdict),
+                    }
+                }
+            )
+        )
     return 0
 
 
@@ -450,8 +651,15 @@ def log_denial(verdict: Verdict, command: str, cwd: str, session: str) -> None:
     way (which targets, how often). A logging failure never changes the decision."""
     now = time.time()
     path = Path(os.environ.get("HOSTQ_DIR") or Path.home() / ".local/state/hostq") / "denials.jsonl"
-    row = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "epoch": int(now), "kind": verdict.kind,
-           "what": verdict.what, "cwd": cwd, "session": session[:8], "command": command[:300]}
+    row = {
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "epoch": int(now),
+        "kind": verdict.kind,
+        "what": verdict.what,
+        "cwd": cwd,
+        "session": session[:8],
+        "command": command[:300],
+    }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and path.stat().st_size > 5 * 1024 * 1024:

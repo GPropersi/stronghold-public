@@ -24,6 +24,8 @@ Observation shape (`obs`), built by the caller; a missing or malformed part read
                     "reason": str, "merge_key": str}
     usage_reset_at epoch | None
     last_tick_at   epoch of the previous tick (heartbeat) | None; a `now` before it is a clock jump back
+    after_merge    {"count": int | None, "error": str | None, "pr": int | None}: the plan's unticked after-merge boxes
+                   (None: unreadable) and, for a split, the last part's PR; absent for a stronghold or finished chain
 """
 
 from __future__ import annotations
@@ -42,8 +44,12 @@ TERMINAL = ("finished", "cancelled")
 ACTIVE = tuple(state for state in STATES if state not in TERMINAL)
 WATCHING = ("running", "waiting-user")  # states that watch one launched session for its record
 
-# Steps whose launch rows may fire; Step 13 adds 13 (fixer rows), Step 14 adds 14 (split rows).
-ENABLED_STEPS: frozenset[int] = frozenset({13, 14})
+AFTER_MERGE_ROWS = 101  # this plan's own step space; the original contract uses 13-15
+# Steps whose launch rows may fire; Step 13 adds 13 (fixer rows), Step 14 adds 14 (split rows), 101 the after-merge rows.
+ENABLED_STEPS: frozenset[int] = frozenset({13, 14, AFTER_MERGE_ROWS})
+AFTER_MERGE_READ_RETRY_S = 600  # a plan whose after-merge items cannot be read at a merge is retried this long, then the user is asked
+AFTER_MERGE_LOG_EVERY = 60  # the read error of that retry is logged at most this often
+LEAVE_LEAD = "to leave the rest run "  # an after-merge notice starts with this and the leave command, which is never cut
 
 # The only (state, observation) pairs that may cause a launch or resume: (states, observation, action, enabled_by).
 # `resume-command` is the user's `chain-resume`, which launches the stage once more when its record is current.
@@ -52,8 +58,12 @@ LAUNCH_TABLE: tuple[tuple[tuple[str, ...], str, str, int | None], ...] = (
     (("running",), "record-ready", "launch", None),
     (("running",), "record-split-handoff", "launch", 14),
     (("running", "waiting-user"), "session-lost", "resume", None),
+    (("running", "waiting-user"), "split-pending-idle", "launch", 14),
     (("waiting-ui-push",), "record-split-handoff-other-session", "launch", 14),
     (("waiting-merge",), "pr-merged-split", "launch", 14),
+    (("waiting-merge",), "pr-merged-checks", "launch", AFTER_MERGE_ROWS),
+    (("running",), "record-split-complete-checks", "launch", AFTER_MERGE_ROWS),
+    (("starting",), "start-after-merge", "launch", AFTER_MERGE_ROWS),
     (("waiting-merge",), "pr-ci-failed", "launch", 13),
     (("waiting-merge",), "pr-dirty", "launch", 13),
     (("waiting-merge",), "pr-behind", "launch", 13),
@@ -80,7 +90,8 @@ LIMITS = {
 }
 MAX_ACTIVE_CEILING = 4
 RESUME_KEYS = ("session_id", "ask_again")  # the only fields a saved resume may add to a launch action
-KNOWN_STAGES = (FIRST_STAGE, *PREREQ, "pr-review-fixer")
+AFTER_MERGE = "after-merge"  # the last stage: runs after a plan's PR merged (in no PREREQ chain and not a START_STAGE)
+KNOWN_STAGES = (FIRST_STAGE, *PREREQ, "pr-review-fixer", AFTER_MERGE)
 INTENT_GRACE = 600  # a launch decided but never confirmed this long ago is a stuck chain, not a slow launch
 LOST_KINDS = ("failed", "vanished", "stopped-reboot")
 RESUME_BACKOFF = (300, 1800)  # seconds after the loss, for the first and the second resume
@@ -120,7 +131,7 @@ AUTHORIZATIONS = {
     "resolve_conflicts": True,
     "ui_push_refusal": True,
     "capacity_wait": True,
-    "never": ["merge", "approve", "auto-merge", "delete original branch", "manual rollout items", "secrets",
+    "never": ["merge", "approve", "auto-merge", "delete original branch", "manual rollout items beyond safe after-merge checks", "secrets",
               "permission-bypass flags", "answering a waiting session"],
 }
 
@@ -162,8 +173,18 @@ def ui_facts(evidence: object) -> tuple[str, str, str]:
     data = evidence if isinstance(evidence, dict) else {}
     judged = data.get("ui_change") if data.get("ui_change") in UI_VALUES else "unsure"
     reason = _short_reason(data.get("ui_reason")) if data.get("ui_change") in UI_VALUES else ""
-    shots = _public(data.get("screenshots"), 40)
-    return judged, reason or "no valid judgment was recorded", shots or "not reported"
+    return judged, reason or "no valid judgment was recorded", shots_text(data.get("screenshots")) or "not reported"
+
+
+def shots_text(value: object) -> str:
+    """A screenshots value as a notice states it: `reused (<where>)` with the whole location (up to 200 chars; an old
+    `missing:reused ...` value reads the same way), anything else cut to 40 chars."""
+    text = _public(value, 220)
+    if text.startswith("reused:") and text[7:].strip():
+        return f"reused ({text[7:].strip()[:200]})"
+    if text.startswith(("missing:reused ", "missing:reused:")) and text[15:].strip():
+        return f"reused ({text[15:].strip()[:200]})"
+    return text[:40]
 
 
 def has_shots(evidence: object) -> bool:
@@ -321,7 +342,53 @@ def chain_problems(chain: object) -> list[str]:
         problems.append("intent is not an object")
     if isinstance(chain.get("sessions"), list) and not all(isinstance(item, dict) for item in chain["sessions"]):
         problems.append("sessions holds a non-object")
+    if chain.get("split_pending") is not None and split_pending_of(chain) is None:
+        problems.append("split_pending is malformed")
+    if "after_merge" in chain:
+        problems += after_merge_problems(chain["after_merge"])
+    elif chain.get("link") == AFTER_MERGE:
+        problems.append("link is after-merge but the chain has no after_merge")
     return problems + _parent_problems(chain)
+
+
+def after_merge_problems(state: object) -> list[str]:
+    """Why a chain's optional `after_merge` (the marker of the after-merge stage: `pr` the merged PR, `since` when the
+    stage was first wanted, `boxes` the count then, optional `answered_at`) cannot be trusted; empty when well formed."""
+    if not isinstance(state, dict):
+        return ["after_merge is not an object"]
+    problems = []
+    if not is_int(state.get("pr")):
+        problems.append("after_merge pr is not an integer")
+    if not is_int(state.get("since")):
+        problems.append("after_merge since is not an integer")
+    if state.get("boxes") is not None and not is_int(state.get("boxes")):
+        problems.append("after_merge boxes is not an integer or null")
+    for key in ("answered_at", "logged_at"):
+        if key in state and not is_int(state[key]):
+            problems.append(f"after_merge {key} is not an integer")
+    return problems
+
+
+def holds_after_merge(chain: dict) -> bool:
+    """Does this chain still owe the after-merge stage (so a master must not move on)? True for an ACTIVE chain whose
+    link is the stage, whose intent is a launch of it, or that saved `after_merge` (saved when the stage is first
+    requested, so a launch queued, held, rolled back or stopped on an unreadable plan is held too)."""
+    if chain.get("state") not in ACTIVE:
+        return False
+    intent = chain.get("intent")
+    return chain.get("link") == AFTER_MERGE or isinstance(chain.get("after_merge"), dict) \
+        or (isinstance(intent, dict) and intent.get("stage") == AFTER_MERGE)
+
+
+def split_pending_of(c: dict) -> dict | None:
+    """The chain's `split_pending` (a merged part whose next part waits for the earlier split session to go idle) when it
+    is well formed, else None. Optional: absent in every chain saved before it existed."""
+    pending = c.get("split_pending")
+    if isinstance(pending, dict) and set(pending) == {"key", "pr", "since"} and isinstance(pending["key"], str) \
+            and pending["key"].startswith("merge:") and len(pending["key"]) > len("merge:") \
+            and is_int(pending["pr"]) and pending["pr"] > 0 and is_int(pending["since"]):
+        return pending
+    return None
 
 
 def parent_problems(parent: object, review_only: bool) -> list[str]:
@@ -402,6 +469,7 @@ class _Ctx:
         last_tick = self.obs.get("last_tick_at")
         self.clock_back = now < chain["updated_at"] or (is_int(last_tick) and now < last_tick)
         self.trigger_since: int | None = None  # a shadow chain's next link starts at the trigger record's time
+        self.from_waiting_link: str | None = None  # `chain-resume` clears `waiting_link`; `abort_intent` puts it back
 
     # --- helpers
     def elapsed(self, since: int | None) -> int:
@@ -453,8 +521,8 @@ class _Ctx:
         self.c["last_hold"] = None
         self.event("transition", to=state, reason=reason[:MAX_TEXT], frm=previous)
 
-    def needs_user(self, reason: str, public: str | None = None) -> None:
-        self.set_state("needs-user", reason, public if public is not None else reason)
+    def needs_user(self, reason: str, public: str | None = None, command: str | None = None) -> None:
+        self.set_state("needs-user", reason, public if public is not None else reason, command=command)
 
     def step_stopped(self, check: object) -> None:
         """A plan-creator launch that must not happen: the step's own check said no (or could not say yes). The chain goes
@@ -551,8 +619,19 @@ class _Ctx:
                        "newly_used": record_id is not None and record_id not in c["used"],
                        "from_state": self.d.row_state, "from_state_since": c["state_since"], "from_link": c["link"],
                        "from_link_since": c["link_since"], "on_launch": on_launch or {}, "queued_intent": queued}
-        if observation == "record-ready-after-stop":
-            c["intent"]["from_reason"] = c["reason"]  # what lets the stop go on by itself, see `_stopped_by_result`
+        if observation == "record-ready-after-stop" \
+                or (observation == "user-resume" and kind == "resume" and self.d.row_state in ("needs-user", "blocked")):
+            # what lets the stop go on by itself, see `_stopped_by_result`; for a gone-session `chain-resume` it is also
+            # what `abort_intent` puts back, so a retry still finds the stopped conversation (`waiting_session`)
+            c["intent"]["from_reason"] = c["reason"]
+        if isinstance(self.from_waiting_link, str):
+            c["intent"]["from_waiting_link"] = self.from_waiting_link
+        if "split_pending" in c:  # any launch: a wait for the earlier session cannot outlive the session it waited for
+            # the next part is being started: the wait for the earlier session is over. `abort_intent` gives it back
+            # (same key, pr and since) when the launch is called off before `claude` ran.
+            if isinstance(c["split_pending"], dict):
+                c["intent"]["from_split_pending"] = copy.deepcopy(c["split_pending"])
+            del c["split_pending"]
         c["link"], c["link_since"] = stage, self.now
         if record_id is not None:
             c["used"][record_id] = self.now
@@ -590,6 +669,7 @@ class _Ctx:
             return  # a shadow chain keeps watching the PR; it is never moved onto a fixer it does not run
         c["link"] = stage
         c["link_since"] = self.trigger_since if is_int(self.trigger_since) else self.now
+        c.pop("split_pending", None)  # a shadow chain never launches: the wait would repeat this every tick
         if record_id is not None:
             c["used"][record_id] = self.now
         self.set_state("running", f"would launch {stage}")
@@ -645,7 +725,7 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
     A record older than the link is ignored as missing. A live chain accepts only a record written by a session it
     launched or resumed; the caller opts out for the user's own /git-push and for a former shadow chain."""
     c = x.c
-    if since is None and stage in ("pr-review-fixer", "split-pr") and not c["shadow"]:
+    if since is None and stage in ("pr-review-fixer", "split-pr", AFTER_MERGE) and not c["shadow"]:
         since = c["link_since"]  # launched only by this machine (or continued by the user's own session after the link began): no slack, so an earlier round's or part's record is history
     records = x.obs.get("records")
     verdict = records.get(stage) if isinstance(records, dict) else None
@@ -655,7 +735,7 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
     if status == "missing":
         return "missing", None, ""
     if status in ("malformed", "stale"):
-        old = _written_at(verdict)  # a record from before this link began is history, whatever its verdict
+        old = written_at(verdict)  # a record from before this link began is history, whatever its verdict
         if old is not None and old < (since if since is not None else (c["link_since"] if c["shadow"] else c["link_since"] - LIVE_SLACK)):
             return "missing", None, ""
         if _merged_part(x, stage, verdict):
@@ -676,7 +756,7 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         return "missing", None, ""
     if written > x.now + FUTURE_SLACK:
         return "bad", None, f"{stage} record is dated in the future (clock jump)"
-    if stage in ("pr-review-fixer", "split-pr") and record["record_id"] in c["used"] and not c["shadow"]:
+    if stage in ("pr-review-fixer", "split-pr", AFTER_MERGE) and record["record_id"] in c["used"] and not c["shadow"]:
         return "missing", None, ""  # already acted on (an earlier round's or part's): never read again as the next answer
     if not c["shadow"] and not any_session:
         mine = {s.get("session_id") for s in c["sessions"] if s.get("stage") == stage and s.get("session_id")}
@@ -697,6 +777,48 @@ def _merged_part(x: _Ctx, stage: str, verdict: dict) -> bool:
         return False
     mine = {s.get("session_id") for s in x.c["sessions"] if s.get("stage") == stage and s.get("session_id")}
     return rec.get("session_id") in mine
+
+
+def split_gap_record(c: dict, verdict: object, merged_pr: int | None, floor: object) -> bool:
+    """Is this `split-pr` record verdict the earlier split session's final result, written just before the merge of
+    `merged_pr` was noticed? Shared by the machine and the CLI's launch guard, so both read the same record the same way.
+
+    `floor` is the caller's "never older than" time: the machine passes `c["link_since"]`, the CLI passes the intent's
+    `from_link_since` (its chain's `link_since` has already moved to the launch time). Fails closed: anything unreadable,
+    stale, malformed, used, from another session, older than the floor, or a `waiting-merge` for the merged PR itself is
+    False, and the caller keeps its status quo wait."""
+    if not isinstance(verdict, dict) or not is_int(floor):
+        return False
+    status, rec = verdict.get("status"), verdict.get("record")
+    if status not in ("current", "not-continuing") or verdict.get("exit") != (0 if status == "current" else 1) \
+            or not isinstance(rec, dict):
+        return False
+    evidence, rid, session = rec.get("evidence"), rec.get("record_id"), rec.get("session_id")
+    if rec.get("stage") != "split-pr" or not isinstance(rid, str) or not isinstance(evidence, dict) \
+            or not isinstance(session, str) or not is_int(rec.get("written_at")) or rec["written_at"] < floor \
+            or rid in c.get("used", {}):
+        return False
+    if not c.get("was_shadow"):
+        mine = {s.get("session_id") for s in c.get("sessions", []) if s.get("stage") == "split-pr" and s.get("session_id")}
+        if session not in mine:
+            return False
+    result = rec.get("result")
+    if result in ("split-complete", "needs-user", "blocked"):
+        return True
+    pr = evidence.get("pr")
+    return result == "waiting-merge" and is_int(pr) and pr != merged_pr
+
+
+def _gap_record(x: _Ctx, merged_pr: int | None) -> tuple[str, dict] | None:
+    """(kind, record) of the split result written before the merge was noticed (kind `current` or `notcont`), or None."""
+    c = x.c
+    kind, rec, _why = _verdict(x, "split-pr", any_session=c["was_shadow"], since=c["link_since"])
+    if kind not in ("current", "notcont") or rec is None:
+        return None
+    if not split_gap_record(c, x.obs["records"]["split-pr"], merged_pr, c["link_since"]):
+        return None
+    x.event("split-gap-record", record=rec["record_id"], result=rec["result"], pr=merged_pr)
+    return kind, rec
 
 
 def _ui_approved(evidence: dict) -> bool:
@@ -811,7 +933,7 @@ def _follow_pr(x: _Ctx, stage: str, rec: dict) -> None:
         c[key] = rec.get(name) if isinstance(rec.get(name), str) and rec[name] else None
     if "ui_change" in evidence or not isinstance(c.get("pr_ui"), dict):  # a rerun-only record keeps the earlier facts
         c["pr_ui"] = {"ui_change": evidence.get("ui_change"), "ui_reason": _short_reason(evidence.get("ui_reason")),
-                      "screenshots": _public(evidence.get("screenshots"), 60)}
+                      "screenshots": _public(evidence.get("screenshots"), 220)}
     for key in ("ready_head", "ready_url", "not_ready_key", "not_ready_since", "pr_polled_at", "pr_unavail_since",
                 "pr_unavail_alert_at", "stuck_notified", "ready_told_head", "ready_told_at", "ready_quiet", "ready_ci_steps"):
         c[key] = None
@@ -886,10 +1008,109 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
             # nobody saw the split's 2d question: the first part's record carries the parts, deploys and manual rollout
             x.alert("info", f"split started, part 1 is PR {c['pr']}: {rec['reason']}")
     elif key == ("split-pr", "split-complete"):
-        c["used"][rid] = x.now
-        x.set_state("finished", "all parts merged", "split complete: every part merged")
+        _merged_done(x, observation or "record-split-complete-checks", "all parts merged",
+                     "split complete: every part merged", rec)
+    elif key == (AFTER_MERGE, "ready"):
+        _after_merge_ready(x, rec)
     else:
         x.needs_user(f"unexpected result {result!r} from {stage}")
+
+
+def leave_command(chain: dict) -> str:
+    """The user's answer "leave the rest of the after-merge items" (created by Step 7; the notices name it first)."""
+    return f"make chain-leave PLAN={chain['repo']}/{chain['plan']}"
+
+
+def after_merge_notice(chain: dict, summary: str) -> str:
+    """The text of an after-merge stop: the leave command first and whole, then the summary, cut to what is left. The
+    chain-resume command travels in the alert's own `command` field, so neither command is ever cut."""
+    lead = f"{LEAVE_LEAD}{leave_command(chain)}; "
+    return lead + _public(summary, max(MAX_NOTICE - len(lead), 0))
+
+
+def _after_merge_state(c: dict) -> dict | None:
+    state = c.get("after_merge")
+    return state if isinstance(state, dict) and not after_merge_problems(state) else None
+
+
+def _finish_merged(x: _Ctx, reason: str, public: str, rec: dict | None) -> None:
+    """The chain ends at a merge exactly as it did before the after-merge stage existed."""
+    if rec is not None:
+        x.c["used"][rec["record_id"]] = x.now
+    x.set_state("finished", reason, public)
+
+
+def _merged_done(x: _Ctx, observation: str, finish_reason: str, finish_public: str, rec: dict | None = None) -> None:
+    """The one place a merge ends a chain (a non-split PR merged, a `merged` event, a `split-complete` record): finished
+    when the plan has no after-merge items left, else one `after-merge` session first. `rec` is the split-complete
+    record, whose id is then the launch key; without it the key is `after-merge:pr<N>`. `observation` names the caller's
+    launch-table row (`pr-merged-checks`, `record-split-complete-checks`, or the caller's own after-stop/resume row)."""
+    c = x.c
+    info = x.obs.get("after_merge")
+    count = info.get("count") if isinstance(info, dict) else None
+    count = count if is_int(count) and count >= 0 else None
+    enabled = AFTER_MERGE_ROWS in ENABLED_STEPS
+    if not enabled or c["shadow"] or c["repo"] == "stronghold" or count == 0:
+        if enabled and c["shadow"] and count is not None and count >= 1:
+            x.event("would-launch", stage=AFTER_MERGE, kind="launch", boxes=count, record=rec["record_id"] if rec else None)
+        _finish_merged(x, finish_reason, finish_public, rec)
+        return
+    split = is_split(c)
+    seen = info.get("pr") if isinstance(info, dict) and split else None  # a non-split chain's PR is its own
+    pr = seen if is_int(seen) and seen > 0 else (None if split else c.get("pr"))  # a split's PR is its LAST part's
+    if count is None or not is_int(pr) or pr <= 0:
+        error = info.get("error") if isinstance(info, dict) else None
+        _after_merge_unreadable(x, observation, error or "the plan or the split manifest could not be read")
+        return
+    state = _after_merge_state(c) or {}
+    c["after_merge"] = {**{k: v for k, v in state.items() if k in ("answered_at",)},
+                        "pr": pr, "since": state.get("since", x.now), "boxes": count}
+    if not split:
+        c["link"] = AFTER_MERGE  # a split keeps its link until the launch commits, so `_watching` re-reads its record
+    key = rec["record_id"] if rec is not None else f"after-merge:pr{pr}"
+    x.request(observation, "launch", AFTER_MERGE, key)
+
+
+def _after_merge_unreadable(x: _Ctx, observation: str, error: str) -> None:
+    """A merge whose plan items (or split's last PR) cannot be read: hold and retry for AFTER_MERGE_READ_RETRY_S, then
+    ask the user. Never finished, never launched. The marker is saved on the first miss so the stage stays recoverable
+    (`pr` is the chain's own PR until a real last part is read)."""
+    c = x.c
+    state = _after_merge_state(c)
+    placeholder = state["pr"] if state is not None else c.get("pr")
+    if not is_int(placeholder) or placeholder <= 0:
+        x.needs_user("a merge was seen but the chain has no PR number to check", command=resume_command(c))
+        return
+    state = {k: v for k, v in (state or {}).items() if k in ("answered_at", "logged_at")} | {
+        "pr": placeholder, "since": state["since"] if state is not None else x.now, "boxes": None}
+    c["after_merge"] = state
+    if not is_split(c):
+        c["link"] = AFTER_MERGE
+    waited = x.elapsed(state["since"])
+    if waited > AFTER_MERGE_READ_RETRY_S:
+        x.needs_user(f"could not read the plan's after-merge items: {_public(error, 120)}",
+                     f"a PR merged but the plan's after-merge items could not be read for {waited // 60} min: "
+                     f"{_public(error, 160)}. Run {resume_command(c)} when the plan is readable", command=resume_command(c))
+        return
+    x.d.observation = observation
+    x.d.held = "the plan's after-merge items cannot be read yet"
+    if not is_int(state.get("logged_at")) or x.elapsed(state["logged_at"]) >= AFTER_MERGE_LOG_EVERY:
+        state["logged_at"] = x.now
+        x.event("after-merge-unreadable", error=_public(error, 160), waited=waited)
+
+
+def _after_merge_ready(x: _Ctx, rec: dict) -> None:
+    """The stage said `ready`: finished, once its record is about the PR the chain saved."""
+    c = x.c
+    state = _after_merge_state(c)
+    named = rec["evidence"].get("pr")
+    if state is None or named != state["pr"]:
+        wanted = state["pr"] if state is not None else "?"
+        x.needs_user(f"the after-merge record names PR {named}, not {wanted}", command=resume_command(c))
+        return
+    c["used"][rec["record_id"]] = x.now
+    c["after_merge"].pop("answered_at", None)
+    x.set_state("finished", "after-merge checks done", "after-merge checks are done")
 
 
 def _fixer_record_ok(x: _Ctx, rec: dict) -> bool:
@@ -943,7 +1164,9 @@ def _goes_on(stage: str) -> str:
 
 def _not_continuing(x: _Ctx, stage: str, rec: dict) -> None:
     """A valid record that is not a continuing result."""
-    if stage == "pr-review-fixer":
+    if stage == AFTER_MERGE:
+        _after_merge_stop(x, rec)
+    elif stage == "pr-review-fixer":
         if _nothing_to_fix(x, rec):
             return
         x.c["used"][rec["record_id"]] = x.now  # acted on: a later round or a resume never reads this stop again
@@ -969,11 +1192,71 @@ def _not_continuing(x: _Ctx, stage: str, rec: dict) -> None:
         x.needs_user(f"{stage} needs a decision", f"{stage} needs you{_goes_on(stage)}")
 
 
+def _after_merge_stop(x: _Ctx, rec: dict) -> None:
+    """The after-merge session stopped for the user (`needs-user`) or failed a check (`blocked`). The record is handled
+    (marked used, the user's earlier answer consumed); the notice is built here, never copied from the record's question
+    (kept whole in the record and shown by `chain-show`). The stored reasons stay the generic ones `_stopped_by_result`
+    and its tests know."""
+    c = x.c
+    c["used"][rec["record_id"]] = x.now
+    state = c.get("after_merge")
+    if isinstance(state, dict):
+        state.pop("answered_at", None)
+    if rec["result"] == "blocked":
+        say = _public(rec.get("reason"), 200) or "no reason given"
+        x.set_state("blocked", "after-merge reported blocked", after_merge_notice(c, f"an after-merge check failed: {say}"),
+                    command=resume_command(c))
+        return
+    left = rec["evidence"].get("left_items")
+    items = f"{left} item(s)" if is_int(left) and left >= 0 else "some items"
+    x.needs_user("after-merge needs a decision", after_merge_notice(c, f"{items} after the merge need you"),
+                 command=resume_command(c))
+
+
+def _bad_after_merge(x: _Ctx, why: str) -> None:
+    """The after-merge record is stale: a box was ticked or edited after it was written. The user can answer (the chain
+    names both commands), and `chain-resume` launches a session that checks again. A stale `blocked` record is a normal
+    stop (its failed check is still the news), not an untrusted record. Any other bad verdict goes to `_bad`."""
+    c = x.c
+    verdict = x.obs.get("records", {}).get(AFTER_MERGE) if isinstance(x.obs.get("records"), dict) else None
+    verdict = verdict if isinstance(verdict, dict) else {}
+    rec = verdict.get("record")
+    mine = {s.get("session_id") for s in c["sessions"] if s.get("stage") == AFTER_MERGE and s.get("session_id")}
+    if isinstance(rec, dict) and rec.get("result") == "blocked" and rec.get("stage") == AFTER_MERGE \
+            and isinstance(rec.get("record_id"), str) and rec["record_id"] not in c["used"] \
+            and isinstance(rec.get("evidence"), dict) and rec.get("session_id") in mine and is_int(rec.get("written_at")):
+        _after_merge_stop(x, rec)
+        return
+    reasons = verdict.get("reasons")
+    reason = _public(reasons[0], 120) if isinstance(reasons, list) and reasons and isinstance(reasons[0], str) else why
+    x.needs_user(f"after-merge record is stale: {reason}",
+                 after_merge_notice(c, f"the after-merge record is out of date ({reason}); a new check goes over the "
+                                       "items again"), command=resume_command(c))
+
+
 def _stopped_by_result(c: dict) -> bool:
     """Did the stage's own result stop this chain (it needs a decision, or reported a failure)? Any other stop (a limit,
     a failed launch, a lost session, a fixer round, a converted shadow chain) needs the user's `chain-resume`."""
     return c["link"] != "pr-review-fixer" and c.get("intent") is None \
         and c.get("reason") in (f"{c['link']} reported blocked", f"{c['link']} needs a decision")
+
+
+def waiting_session(chain: dict) -> tuple[str, str] | None:
+    """The `(stage, full session id)` a chain stopped by its own stage's question is waiting on, or None. Same case as
+    `_stopped_by_result` (needs-user or blocked, a review or build stage, the stage's own reason, no pending intent, not
+    an after-merge chain) plus a recorded session of that stage. The stage is the one `user_resume` derives."""
+    if not isinstance(chain, dict) or chain.get("state") not in ("needs-user", "blocked") \
+            or chain.get("intent") is not None or chain.get("after_merge") is not None:
+        return None
+    stage = chain.get("waiting_link") or chain.get("link")
+    if stage not in (FIRST_STAGE, "plan-reviewer", "run-plan") \
+            or chain.get("reason") not in (f"{stage} needs a decision", f"{stage} reported blocked"):
+        return None
+    entries = chain.get("sessions")
+    last = next((s for s in reversed(entries if isinstance(entries, list) else [])
+                 if isinstance(s, dict) and s.get("stage") == stage and isinstance(s.get("session_id"), str)
+                 and s["session_id"]), None)
+    return (stage, last["session_id"]) if last else None
 
 
 def _stopped(x: _Ctx) -> None:
@@ -1022,7 +1305,7 @@ def _odd_stop_over(x: _Ctx) -> bool:
     session, reason, records = x.obs.get("session"), str(x.c.get("reason") or ""), x.obs.get("records")
     verdict = records.get("split-pr") if isinstance(records, dict) else None
     merged = reason == STALE_SPLIT and x.c["link"] == "split-pr" and isinstance(verdict, dict) \
-        and (_merged_part(x, "split-pr", verdict) or verdict.get("status") == "current")
+        and (_merged_part(x, "split-pr", verdict) or verdict.get("status") in ("current", "not-continuing"))
     if not (merged or reason.startswith(ODD_SESSION)) or x.c.get("intent") is not None or x.clock_back \
             or not isinstance(session, dict) or session.get("kind") not in ("busy", "waiting", "finished"):
         return False
@@ -1259,7 +1542,24 @@ def _resume_lost(x: _Ctx, session: dict, kind: str) -> None:
 def _watching(x: _Ctx) -> None:
     c = x.c
     stage = c["link"]
-    kind, rec, why = _verdict(x, stage, any_session=c["was_shadow"])
+    pending = split_pending_of(c)
+    if pending is not None and pending["pr"] != c.get("pr"):  # the chain follows another PR now: the wait is history
+        x.event("split-pending-dropped", pending_pr=pending["pr"], pr=c.get("pr"))
+        del c["split_pending"]
+        pending = None
+    if pending is not None:  # a merged part's next part waits on the earlier split session: its record, or the gate
+        stage = "split-pr"
+        kind, rec, why = _verdict(x, stage, any_session=c["was_shadow"], since=max(pending["since"], c["link_since"]))
+        if kind == "missing":  # a result written before the merge was noticed still counts, when the shared rule says so
+            gap = _gap_record(x, pending["pr"])
+            if gap is not None:
+                kind, rec = gap
+                if kind == "notcont":
+                    c["used"][rec["record_id"]] = x.now  # a resume must not read this stop again
+    else:
+        kind, rec, why = _verdict(x, stage, any_session=c["was_shadow"])
+    if kind in ("current", "notcont") and pending is not None:
+        del c["split_pending"]  # the old session answered with a record: that is the result, nothing is waited for
     if kind in ("current", "notcont") and c["state"] == "waiting-user":
         x.d.row_state = "running"  # a finished stage's record means the question is over
         c["state"] = "running"
@@ -1267,14 +1567,56 @@ def _watching(x: _Ctx) -> None:
     if moved is not None:  # the work moved on after the judgment: the judgment no longer covers it, the push is the user's
         _wait_for_user_push(x, moved, "the branch changed after the run-plan record: the push is the user's",
                             "The branch changed after the UI judgment, so the push waits for you")
+    elif kind == "bad" and stage == AFTER_MERGE and why == f"{AFTER_MERGE} record is stale":
+        _bad_after_merge(x, why)
     elif kind == "bad":
         _bad(x, why)
     elif kind == "current":
         _advance(x, stage, rec)
     elif kind == "notcont":
         _not_continuing(x, stage, rec)
+    elif pending is not None:
+        _split_pending(x, pending)  # the one owner of the old session: `_watch_session` is not asked about it
     else:
         _watch_session(x)
+
+
+def _split_pending(x: _Ctx, pending: dict) -> None:
+    """A part merged while the earlier /split-pr session was working, and that session left no newer record. The CLI
+    reads the sessions (`split_gate`) and the machine decides:
+      free / stop -> one launch of the next part (keyed by the merge, marked used and saved before anything starts);
+      anything else (the old session busy or recently active, an open terminal session, another session on the split,
+      sessions unreadable) -> wait, and ask the user after NOT_READY_LIMIT.
+    The old session is never resumed or reported lost from here: a vanished or stopped one reads `free`."""
+    c = x.c
+    gate = x.obs.get("split_gate")
+    kind = gate.get("kind") if isinstance(gate, dict) else None
+    why = _public(gate.get("why"), 120) if isinstance(gate, dict) and gate.get("why") else "the sessions could not be checked"
+    if kind in ("free", "stop"):
+        x.request("split-pending-idle", "launch", "split-pr", pending["key"])
+        if x.d.launches or (c["state"] == "waiting-capacity" and not c["shadow"]):
+            judged, reason, shots = ui_facts(c.get("pr_ui"))
+            x.alert("info", f"The earlier /split-pr session went idle after PR {pending['pr']} merged; starting the next "
+                            f"part of the split. This part's UI judgment {judged}: {reason.rstrip('.')}. Screenshots: {shots}.",
+                    link=c.get("pr_url"))
+        return
+    x.hold(why, "split-pending-idle", pr=pending["pr"])  # logged once per cause; the chain stays as it is
+    if isinstance(gate, dict) and gate.get("busy") is True:
+        # the earlier session is working right now (it may build the next part for hours): never a reason to ask; the
+        # clock for the other waits starts when it stops being busy
+        c["not_ready_key"], c["not_ready_since"] = "split-pending-busy", x.now
+        return
+    base = c["not_ready_since"] if c.get("not_ready_key") == "split-pending-busy" and is_int(c.get("not_ready_since")) \
+        else pending["since"]
+    waited = x.elapsed(base)
+    if waited >= NOT_READY_LIMIT:
+        c["not_ready_key"] = c["not_ready_since"] = None
+        # `chain-resume` goes back to watching the merged PR, which reads the sessions afresh and starts a new wait clock
+        del c["split_pending"]
+        c["resume_to"] = "waiting-merge"
+        x.needs_user(f"PR {pending['pr']} merged but the next part was not started for {waited // 60} min: {why}",
+                     f"PR {pending['pr']} merged but the next part of the split cannot start: {why}. Finish or stop that "
+                     f"session, then run {resume_command(c)}")
 
 
 def _starting(x: _Ctx) -> None:
@@ -1292,6 +1634,13 @@ def _starting(x: _Ctx) -> None:
         else:
             x.needs_user("the plan is no longer open and parseable")
         return
+    if stage == AFTER_MERGE:  # `chain-after-merge` (Step 7): the plan's merge is already known, no record authorizes this
+        found = _prereq(x, stage)
+        if isinstance(found, str):
+            x.needs_user(found, "the after-merge checks could not start: " + found, command=resume_command(c))
+        else:
+            x.request("start-after-merge", "launch", AFTER_MERGE, f"after-merge:pr{c['after_merge']['pr']}")
+        return
     found = _prereq(x, stage)
     if isinstance(found, str):
         x.needs_user(found, "a chain could not start: its record is not current")
@@ -1302,6 +1651,16 @@ def _starting(x: _Ctx) -> None:
 
 def _prereq(x: _Ctx, stage: str) -> tuple[str, dict] | str:
     """The current record that authorizes launching `stage`, or why there is none."""
+    if stage == AFTER_MERGE:
+        # no record authorizes the stage: the chain's own `after_merge` marker and a plan with items left do. The EMPTY
+        # prereq and record (as for plan-reviewer) keep a queued `chain-resume` free of a trigger it could never re-prove
+        info = x.obs.get("after_merge")
+        count = info.get("count") if isinstance(info, dict) else None
+        if _after_merge_state(x.c) is None:
+            return "the chain has no usable after-merge marker"
+        if not is_int(count) or count < 0:
+            return "the plan's after-merge items cannot be read: " + _public(info.get("error") if isinstance(info, dict) else None, 120)
+        return ("", {}) if count >= 1 else "the plan has no after-merge items left"
     options = ("git-push", "split-pr") if stage == "split-pr" else (PREREQ.get(stage),)
     problem = f"the record that {stage} needs is missing or not current"
     for prereq in options:
@@ -1331,7 +1690,7 @@ def _foreign_record(x: _Ctx) -> dict | None:
     return rec
 
 
-def _written_at(verdict: object) -> int | None:
+def written_at(verdict: object) -> int | None:
     """When the record behind a `stage-result check` verdict was written: from the record, or for a malformed one (which
     carries none) from the epoch its file name starts with. None when neither says."""
     if not isinstance(verdict, dict):
@@ -1354,7 +1713,7 @@ def _waiting_ui_push(x: _Ctx) -> None:
         return
     records = x.obs.get("records")
     newest = records.get("git-push") if isinstance(records, dict) else None
-    written = _written_at(newest)
+    written = written_at(newest)
     if written is not None and written < c["wait_after"]:
         return  # history from before the wait, stale or malformed or not: not the user's answer
     kind, rec, why = _verdict(x, "git-push", any_session=True, since=c["wait_after"])
@@ -1437,7 +1796,7 @@ def _pr_poll(x: _Ctx, poll: dict) -> None:
         if is_split(c):
             _split_continue(x, f"merge:pr{c['pr']}")
         else:
-            x.set_state("finished", "PR merged", f"PR {c['pr']} merged")
+            _merged_done(x, "pr-merged-checks", "PR merged", f"PR {c['pr']} merged")
         return
     if exit_code == 1 and doc["state"] == "CLOSED" and not doc.get("merged_at"):
         c["ready_head"] = None
@@ -1473,11 +1832,22 @@ def _split_continue(x: _Ctx, key: str) -> None:
     machine decides:
       free / stop  -> one launch, keyed by `merge:pr<N>` (a repeated tick, a restart or the user also saying "merged" in
                       the old session cannot make a second one: the key is used, the intent is saved first);
-      continued    -> the old /split-pr session is working again (the user carried on by hand): nothing is launched, the
-                      key is used, and the chain watches that session for its next record;
+      continued    -> the old /split-pr session is working again (the user carried on by hand): nothing is launched and
+                      the key stays usable; `split_pending` is saved and the chain watches that session for its next
+                      record, starting the next part itself once it goes idle without one (`_split_pending`);
       anything else (another session works on this plan, sessions unreadable, no answer) -> wait, and ask after an hour.
     A merge never launches while a session of the split could be working: the gate fails closed."""
     c = x.c
+    gap = _gap_record(x, c.get("pr"))
+    if gap is not None:  # the split session already left its result, a few seconds before this merge was noticed
+        c.pop("split_pending", None)
+        c["not_ready_key"] = c["not_ready_since"] = None
+        if gap[0] == "current":
+            _advance(x, "split-pr", gap[1], "pr-merged-checks")  # the chain is `waiting-merge`: that row, never the `running` one
+        else:
+            c["used"][gap[1]["record_id"]] = x.now  # a resume must not read this stop again
+            _not_continuing(x, "split-pr", gap[1])
+        return
     gate = x.obs.get("split_gate")
     kind = gate.get("kind") if isinstance(gate, dict) else None
     why = _public(gate.get("why"), 120) if isinstance(gate, dict) and gate.get("why") else "the sessions could not be checked"
@@ -1488,13 +1858,18 @@ def _split_continue(x: _Ctx, key: str) -> None:
             judged, reason, shots = ui_facts(c.get("pr_ui"))
             x.alert("info", f"PR {c['pr']} merged; starting the next part of the split. This part's UI judgment {judged}: "
                             f"{reason.rstrip('.')}. Screenshots: {shots}.", link=c.get("pr_url"))
-    elif kind == "continued":
-        c["used"][key] = x.now
+    elif kind == "continued" and is_int(c.get("pr")) and c["pr"] > 0:
+        # the key is NOT used: the next part is started once, from `_split_pending`, if that session goes idle without
+        # leaving a record. A re-read of the same merge (a queued launch sent back) keeps the original clock.
+        before = split_pending_of(c)
+        since = before["since"] if before is not None and before["key"] == key else x.now
+        c["split_pending"] = {"key": key, "pr": c["pr"], "since": since}
         c["not_ready_key"] = c["not_ready_since"] = None
         x.event("split-continued-by-hand", pr=c["pr"], why=why)
         x.set_state("running", f"PR {c['pr']} merged; the earlier split session carries on by itself")
         x.alert("info", f"PR {c['pr']} merged. The earlier /split-pr session is working again, so the chain starts nothing "
-                        "and waits for its next result. Nothing to do.")
+                        "and waits for its next result; if that session goes idle without one, the chain starts the next "
+                        "part itself. Nothing to do.")
     else:
         if c.get("not_ready_key") != "split-busy" or not is_int(c.get("not_ready_since")) \
                 or c["not_ready_since"] > x.now + FUTURE_SLACK:
@@ -1582,7 +1957,7 @@ def _pr_event(x: _Ctx, event: object, pr: object) -> None:
     if event in (None, "none"):
         return
     if event == "merged":
-        x.set_state("finished", "PR merged", "PR merged")
+        _merged_done(x, "pr-merged-checks", "PR merged", "PR merged")
     elif event == "closed":
         x.needs_user("PR closed unmerged", "a PR was closed without merging")
     elif event == "needs-user":
@@ -1669,6 +2044,17 @@ def _capacity_notice(x: _Ctx, stage: str) -> None:
                         "Nothing to do: it starts by itself when there is room")
 
 
+def _ended_ask_again(intent: dict, obs: dict, session: dict) -> bool:
+    """A queued ask-again resume the USER asked for (`chain-resume`: marked `by_user` in the saved resume; the older
+    session-lost resume is not, so a user who stopped that session on purpose still ends in needs-user) whose session is
+    seen ended right now (the tick's own listing, `obs["resume_ended"]`) and reads as finished or stopped: a session
+    revived meanwhile never matches, so it is never resumed twice."""
+    resume = intent.get("resume")
+    return isinstance(resume, dict) and resume.get("ask_again") is True and resume.get("by_user") is True \
+        and obs.get("resume_ended") is True \
+        and session.get("kind") in ("finished", "stopped-user", "stopped-unclear")
+
+
 def _waiting_capacity(x: _Ctx) -> None:
     c = x.c
     intent = c.get("intent")
@@ -1700,7 +2086,7 @@ def _waiting_capacity(x: _Ctx) -> None:
         return
     if intent["kind"] == "resume":  # the session must still be lost, or the user or a tick already revived it
         session = x.obs.get("session")
-        if not isinstance(session, dict) or session.get("kind") not in LOST_KINDS:
+        if not isinstance(session, dict) or not (session.get("kind") in LOST_KINDS or _ended_ask_again(intent, x.obs, session)):
             x.needs_user("queued resume: the session is no longer observed as lost")
             return
     if trigger:  # the record that authorized the launch must still be the current one
@@ -1819,6 +2205,12 @@ def _next_stage_queued(chain: dict) -> bool:
         and intent.get("stage") in KNOWN_STAGES and intent["stage"] != chain["link"]
 
 
+def _after_merge_stopped(chain: dict) -> bool:
+    """Is the chain stopped (needs-user or blocked) at the after-merge stage? That session already wrote its record, and
+    the user's answer launches a new session, so it is over like a stage whose chain waits for a merge."""
+    return chain["state"] in ("needs-user", "blocked") and chain["link"] == AFTER_MERGE
+
+
 def closable_sessions(chain: dict, now: int) -> list[str]:
     """Full ids of this chain's own sessions whose stage ended at least CLOSE_AFTER ago: a later session of the chain
     took over, the chain only waits for a merge or is finished, or the next stage only waits for room (the finished
@@ -1834,7 +2226,7 @@ def closable_sessions(chain: dict, now: int) -> list[str]:
         if is_int(entries[index].get("closed_at")):
             continue
         ended = [s["at"] for s in entries[index + 1:]]
-        if chain["state"] in STAGE_OVER or _next_stage_queued(chain):
+        if chain["state"] in STAGE_OVER or _next_stage_queued(chain) or _after_merge_stopped(chain):
             ended.append(chain["state_since"])
         elif sid == current:
             continue
@@ -1914,6 +2306,9 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
     if intent.get("newly_used") and isinstance(rid, str):
         c["used"].pop(rid, None)
     _give_back(c, intent)
+    waiting = intent.get("from_split_pending")
+    if isinstance(waiting, dict) and split_pending_of({"split_pending": waiting}) is not None:
+        c["split_pending"] = copy.deepcopy(waiting)  # the wait for the earlier split session goes on with its own clock
     previous = intent.get("from_state")
     if previous in STATES:
         c["state"] = previous
@@ -1925,6 +2320,8 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
     c["intent"] = queued if isinstance(queued, dict) and previous == "waiting-capacity" else None
     stopped = intent.get("from_reason")
     c["reason"] = stopped if isinstance(stopped, str) else f"launch aborted: {why}"[:MAX_TEXT]
+    if isinstance(intent.get("from_waiting_link"), str):
+        c["waiting_link"] = intent["from_waiting_link"]  # the stop's own question is found again on a retry
     c["last_hold"] = None
     c["updated_at"] = max(now, c["updated_at"])
     return c
@@ -2028,8 +2425,15 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         x.set_state("waiting-merge", "resumed by the user")
         x.d.message = "back to watching the PR; nothing launched"
         return _done(x)
-    stage = c["waiting_link"] or c["link"]
+    after_merge = _after_merge_state(c) is not None  # the stage is known by its marker: a split's link is still split-pr
+    stage = AFTER_MERGE if after_merge else (c["waiting_link"] or c["link"])
+    waiting = waiting_session(chain)  # before `waiting_link` is cleared: the stage's own question, its session
+    x.from_waiting_link = c["waiting_link"] if isinstance(c["waiting_link"], str) else None
     c["waiting_link"], c["resume_to"] = None, None
+    if after_merge:
+        done = _resume_after_merge_count(x, chain)
+        if done is not None:
+            return done
     c["link"] = stage
     if c["was_shadow"]:
         kind, rec, _why = _verdict(x, stage, any_session=True, since=c["link_since"])
@@ -2051,6 +2455,10 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         x.event("resume-took-record", stage=stage, record=rec["record_id"], result=rec["result"])
         if kind == "current":
             _advance(x, stage, rec, "user-resume")
+            if isinstance(c.get("after_merge"), dict) and (x.d.launches or c["state"] == "waiting-capacity") \
+                    and (x.d.launches and x.d.launches[-1].get("stage") == AFTER_MERGE
+                         or (c.get("intent") or {}).get("stage") == AFTER_MERGE):
+                c["after_merge"]["answered_at"] = x.now  # a launch from an accepted chain-resume follows the user's answer
         else:  # the user finished the stage and the result says stop: say so again, never run the stage a second time
             stopped_at = c["state_since"]
             _not_continuing(x, stage, rec)
@@ -2067,12 +2475,24 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, "the stage already ended with a stop",
                         f"{stage} was finished after the chain stopped and its result needs a decision; decide, then "
                         f"run {stage_command(chain, stage)} yourself")
-    if kind == "bad" and not _why.startswith("no readable"):
+    if kind == "bad" and not _why.startswith("no readable") and _why != f"{AFTER_MERGE} record is stale":
+        # (a stale after-merge record is the one a new session replaces: it re-checks every box)
         # a record of this stage newer than the stop that cannot be trusted (malformed, stale, odd): it may be the
         # user's finished stage, so running the stage again could repeat it or push twice
         return _refused(chain, "a newer record of this stage cannot be read",
                         f"a record of {stage} written after the chain stopped cannot be used ({_public(_why, 100)}); "
                         f"check it, then run {stage_command(chain, stage)} yourself")
+    conversation = x.obs.get("conversation")
+    if waiting is not None and x.obs.get("session_gone") is True \
+            and isinstance(conversation, dict) and conversation.get("found") is True:
+        # the stage's session was retired while it waited on its question: reopen that conversation and ask again. No
+        # authorizing record is needed (nothing new starts), the launch gates apply as for any launch
+        x.d.row_state = state
+        x.request("user-resume", "resume", stage, None,
+                  resume={"session_id": waiting[1], "ask_again": True, "by_user": True})
+        if x.d.held and not x.d.launches and c["state"] == state:
+            return _refused(chain, x.d.held, f"held: {x.d.held}")
+        return _done(x)
     found = _prereq(x, stage) if stage not in (FIRST_STAGE, "plan-reviewer") else ("", {})
     if isinstance(found, str) or (stage == "plan-reviewer" and x.obs.get("plan_ok") is not True) \
             or (stage == FIRST_STAGE and c["from_stage"] != FIRST_STAGE):
@@ -2086,10 +2506,31 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
     if stage == "git-push" and prereq == "run-plan" and rec is not None:
         _remember_approval(c, rec)
     x.d.row_state = state
+    if after_merge:
+        c["after_merge"]["answered_at"] = x.now  # the one session this launch starts follows the user's answer
     x.request("user-resume", "launch", stage, rec.get("record_id") if rec else None, trigger=prereq or None, reuse=True)
     if x.d.held and not x.d.launches and c["state"] == state:
         return _refused(chain, x.d.held, f"held: {x.d.held}")
+    if after_merge and c["state"] in ("needs-user", "blocked"):
+        c["after_merge"].pop("answered_at", None)  # nothing was started: the answer is not spent
     return _done(x)
+
+
+def _resume_after_merge_count(x: _Ctx, chain: dict) -> Decision | None:
+    """`chain-resume` on an after-merge chain, before anything else: the plan's items now. None = go on to the launch."""
+    info = x.obs.get("after_merge")
+    count = info.get("count") if isinstance(info, dict) else None
+    if not is_int(count) or count < 0:
+        error = _public(info.get("error") if isinstance(info, dict) else None, 120) or "the plan could not be read"
+        return _refused(chain, "the plan's after-merge items cannot be read", f"cannot read the plan's after-merge items: {error}")
+    if count == 0 and x.c.get("intent") is not None:  # never end a chain whose earlier launch may still start
+        return _refused(chain, "an earlier launch is still unconfirmed", "held: an earlier launch is still unconfirmed")
+    if count == 0:  # the user did them (or they were ticked by hand): nothing is left to check
+        x.event("after-merge-clear", pr=x.c["after_merge"]["pr"])
+        x.set_state("finished", "after-merge: nothing left to check", "after-merge checks are done: nothing is left to check")
+        x.d.message = "no after-merge items are left; the chain is finished, nothing launched"
+        return _done(x)
+    return None
 
 
 def _resume_parked(chain: dict, obs: object, now: int, config: object) -> Decision:
@@ -2115,7 +2556,7 @@ def _resume_parked(chain: dict, obs: object, now: int, config: object) -> Decisi
     grant_allowance(x.c, obs, now)
     x.d.observation = "user-resume"
     x.d.row_state = "parked"
-    x.request("user-resume", "resume", stage, None, resume={"session_id": sid, "ask_again": True})
+    x.request("user-resume", "resume", stage, None, resume={"session_id": sid, "ask_again": True, "by_user": True})
     if x.d.held and not x.d.launches and x.c["state"] == "parked":
         return _refused(chain, x.d.held, f"held: {x.d.held}")
     return _done(x)
@@ -2149,6 +2590,28 @@ def resume_command(chain: dict, confirm: bool = False) -> str:
     """The exact command that lets this chain go on. Plain by default: every check stays on. `confirm=True` only for a
     refusal that `--confirm` can really override (a held split gate, another pushed part, a parked race)."""
     return f"make chain-resume PLAN={chain['repo']}/{chain['plan']}" + (" CONFIRM=1" if confirm else "")
+
+
+GONE_LINE_STAGES = ("plan-reviewer", "run-plan")  # the stages whose text says "settle it in its chat" (and gets this line)
+
+
+def gone_line(chain: dict, public: bool = False) -> str:
+    """What to do once the chat of a stopped stage was closed by Claude Code: the one wording the surfaces of the
+    `GONE_LINE_STAGES` stages share (`chain-ls`, `chain-show`, the window, the overview, the reminder); a plan-creator
+    chain keeps its own text everywhere, the reminder included. `chain-resume` falls back to a fresh launch when the
+    conversation is not found, so it never promises an unconditional reopen. `public` drops the apostrophe, which the
+    Discord text filter would turn into a space."""
+    stage = "the stage chat" if public else "the stage's chat"
+    return f"{stage} was closed: run {resume_command(chain)} (reopens it with its question when it can)"
+
+
+def gone_notice(chain: dict) -> str:
+    """The reminder text of a stopped stage whose chat was closed: `<stage> needs you` / `<stage> is blocked`, then
+    `gone_line`. Built from the chain, never edited from the stored text."""
+    waiting = waiting_session(chain)
+    stage = waiting[0] if waiting else str(chain.get("link"))
+    line = gone_line(chain, public=True)
+    return f"{stage} {'needs you' if chain.get('state') == 'needs-user' else 'is blocked'}. {line[0].upper()}{line[1:]}"
 
 
 def duration_words(seconds: int) -> str:

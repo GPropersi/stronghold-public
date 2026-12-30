@@ -191,7 +191,7 @@ sequenceDiagram
 | Review a plan | `plan-reviewer`, `apply-plan-review` |
 | Execute | `run-plan`, `next-step-taker`, `run-review` |
 | Ship | `git-commit`, `git-push`, `split-pr` |
-| After the PR | `pr-review`, `pr-review-fixer`, `gmas` |
+| After the PR | `pr-review`, `pr-review-fixer`, `after-merge`, `gmas` |
 | Utilities | `git-changes-summary`, `test-failure-logger`, `format-table`, `skill-creator`, `tunnel` |
 
 ---

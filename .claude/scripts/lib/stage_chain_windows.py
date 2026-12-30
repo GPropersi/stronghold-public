@@ -40,6 +40,7 @@ TMUX_TIMEOUT = 5.0
 PLANS_KEY = "plans"
 USER_NAMES = re.compile(r"^(c[1-9]|t[1-9]|maint|claude|plans)$", re.IGNORECASE)
 NAME_CHARS = re.compile(r"[^A-Za-z0-9 ._-]")
+ATTENTION_PREFIX = "! "
 LIST_FORMAT = "\t".join(("#{window_id}", "#{@chain_plan}", "#{window_active_clients}", "#{window_panes}",
                          "#{pane_dead}", "#{pane_dead_status}", "#{pane_dead_signal}", "#{pane_start_command}", "#{window_name}"))
 QUOTED = re.compile(r'^"((?:[^"\\]|\\.)*)"$')  # a command string tmux shows in one pair of double quotes
@@ -48,8 +49,13 @@ LOGGED_ONCE: set[str] = set()
 
 def _plain_name(name: str) -> bool:
     """A window name tmux can take literally: rename-window expands formats (`#{...}`) and the name is placed in a
-    command string, so only the builder's NAME_CHARS set (and no leading `-`) is accepted."""
-    return isinstance(name, str) and bool(name) and not name.startswith("-") and not NAME_CHARS.search(name)
+    command string, so only the builder's NAME_CHARS set (and no leading `-`) is accepted, after the one prefix the builder
+    adds on its own: `! ` in front of a plan that waits on the user (found on the first real run, 2026-12-28: without
+    this every window that needed the user failed to open with "not a plain name")."""
+    if not isinstance(name, str):
+        return False
+    rest = name.removeprefix(ATTENTION_PREFIX)
+    return bool(rest) and not rest.startswith("-") and not NAME_CHARS.search(rest)
 
 
 class WindowsError(Exception):
@@ -202,8 +208,7 @@ def resolve_owner(ref: str, chains: list[dict], runs: list[dict]) -> str | None:
     plan maps to its master's key). None when nothing matches."""
     if ref == PLANS_KEY:
         return PLANS_KEY
-    keys = {key for key in ({f"{r['repo']}/{r['plan']}" for r in runs}
-                            | {f"{c['repo']}/{c['plan']}" for c in chains})}
+    keys = {f"{r['repo']}/{r['plan']}" for r in runs} | {f"{c['repo']}/{c['plan']}" for c in chains}
     for run in runs:
         if ref == run.get("master_id"):
             return f"{run['repo']}/{run['plan']}"
@@ -233,7 +238,7 @@ def _plain_body(owner: dict) -> tuple[str, bool]:
     return body, bool(USER_NAMES.match(body) or body.isdigit())
 
 
-def build_names(owners: list[dict], saved_windows: dict, dead: set[str] | None = None, now: int = 0) -> dict[str, str]:
+def build_names(owners: list[dict], saved_windows: dict, dead: set[str] | None = None) -> dict[str, str]:
     """The final window name of every owner: at most 20 characters, prefixes included (the title is cut, never the
     prefixes), never starting with `-`, never a user window name, and distinct: two owners with the same name (compared
     without the `! `, case-insensitive) are numbered ` 2`, ` 3` by saved `opened_at` (no window yet counts as newest),
@@ -247,7 +252,7 @@ def build_names(owners: list[dict], saved_windows: dict, dead: set[str] | None =
             names[PLANS_KEY] = owner["name"]
             continue
         body, protect = _plain_body(owner)
-        prefix = ("! " if owner["attention"] or owner["key"] in dead else "") + ("p-" if protect else "")
+        prefix = (ATTENTION_PREFIX if owner["attention"] or owner["key"] in dead else "") + ("p-" if protect else "")
         parts[owner["key"]] = (prefix, body)
 
     def plain(key: str) -> str:
@@ -255,7 +260,7 @@ def build_names(owners: list[dict], saved_windows: dict, dead: set[str] | None =
         return body[:max(0, NAME_CAP - len(prefix))]
 
     def plain_cmp(key: str) -> str:
-        return (parts[key][0].removeprefix("! ") + plain(key)).casefold()
+        return (parts[key][0].removeprefix(ATTENTION_PREFIX) + plain(key)).casefold()
 
     def opened(key: str) -> float:
         entry = saved_windows.get(key)
@@ -277,8 +282,8 @@ def build_names(owners: list[dict], saved_windows: dict, dead: set[str] | None =
             while True:
                 suffix = f" {number}"
                 candidate = prefix + body[:max(0, NAME_CAP - len(prefix) - len(suffix))].rstrip() + suffix
-                if candidate.removeprefix("! ").casefold() not in taken:
-                    taken.add(candidate.removeprefix("! ").casefold())
+                if candidate.removeprefix(ATTENTION_PREFIX).casefold() not in taken:
+                    taken.add(candidate.removeprefix(ATTENTION_PREFIX).casefold())
                     names[key] = candidate
                     break
                 number += 1
@@ -398,9 +403,9 @@ def plan_windows(owners: list[dict], saved: dict, actual: list[dict], now: int, 
                     entry["closed_by_user"] = False
                 actions.append({"action": "open", "key": key})
         elif not is_plans:
-            _wind_down(actions, windows, entry, keep, key, subject, now)
+            _wind_down(actions, windows, entry, keep, key, now)
     # names after the state is settled
-    names = build_names(owners, windows, dead_after_cap, now)
+    names = build_names(owners, windows, dead_after_cap)
     for action in actions:
         if action["action"] == "open":
             action["name"] = names.get(action["key"], action["key"][:NAME_CAP])
@@ -425,7 +430,7 @@ def plan_windows(owners: list[dict], saved: dict, actual: list[dict], now: int, 
                 entry["window_id"] = rows[0]["window_id"]
                 if entry.get("over_since") is None:
                     entry["over_since"] = now
-                _close_if_due(actions, windows, entry, rows[0], key, now)
+                _close_if_due(actions, entry, rows[0], key, now)
             elif entry is not None:
                 if entry.get("over_since") is None:
                     entry["over_since"] = now
@@ -453,7 +458,7 @@ def _repair(actions: list[dict], entry: dict, row: dict, key: str, now: int, dea
                         "why": f"window stayed dead after {RESPAWN_MAX} respawns in an hour ({cause})"})
 
 
-def _close_if_due(actions: list[dict], windows: dict, entry: dict, row: dict, key: str, now: int) -> None:
+def _close_if_due(actions: list[dict], entry: dict, row: dict, key: str, now: int) -> None:
     if now - entry["over_since"] < CLOSE_AFTER:
         return
     if row.get("viewed") or row.get("panes", 1) != 1 or row.get("key") != key:
@@ -462,7 +467,7 @@ def _close_if_due(actions: list[dict], windows: dict, entry: dict, row: dict, ke
     actions.append({"action": "close", "window_id": row["window_id"], "key": key, "forget": True})
 
 
-def _wind_down(actions: list[dict], windows: dict, entry: dict | None, keep: dict | None, key: str, subject: str,
+def _wind_down(actions: list[dict], windows: dict, entry: dict | None, keep: dict | None, key: str,
                now: int) -> None:
     """An owner that is over: keep its window 600 s, then close it when nobody looks and it has one pane."""
     if entry is None:
@@ -473,7 +478,7 @@ def _wind_down(actions: list[dict], windows: dict, entry: dict | None, keep: dic
         if now - entry["over_since"] > DROP_AFTER:
             windows.pop(key, None)
         return
-    _close_if_due(actions, windows, entry, keep, key, now)
+    _close_if_due(actions, entry, keep, key, now)
 
 
 # ----------------------------------------------------------------------------- tmux
@@ -588,7 +593,6 @@ class RealWindows:
                 raise WindowsError("tmux listing has an unexpected shape")
             window_id, key, clients, panes, dead, status, signal_no, command, name = fields
             if window_id in rows:
-                rows[window_id]["pane_rows"] += 1
                 continue
             alive = dead != "1"
             rows[window_id] = {
@@ -596,10 +600,8 @@ class RealWindows:
                 "panes": _int_or_none(panes) or 1, "name": name, "pane_dead": not alive,
                 "pane_dead_status": None if alive else _int_or_none(status),
                 "pane_dead_signal": None if alive else _int_or_none(signal_no),
-                "start_command": _bare(command), "pane_rows": 1,
+                "start_command": _bare(command),
             }
-        for row in rows.values():
-            row.pop("pane_rows")
         return list(rows.values())
 
     def own_window(self) -> str | None:
@@ -632,7 +634,7 @@ class RealWindows:
 
     # ------------------------------------------------------------ writes
     def open(self, key: str, name: str, command: list[str]) -> str:
-        if not stage_chain.SAFE_ARG.match(key):
+        if not stage_chain.SAFE_ARG.fullmatch(key):  # fullmatch: `$` alone would let a trailing newline through
             raise WindowsError("owner key is not a plain name")
         if not _plain_name(name):
             raise WindowsError("window name is not a plain name")
@@ -673,14 +675,14 @@ class RealWindows:
             return False
 
     def _guarded(self, window_id: str, key: str, condition: str, command: str) -> None:
-        if not re.fullmatch(r"@\d+", window_id) or not stage_chain.SAFE_ARG.match(key):
+        if not re.fullmatch(r"@\d+", window_id) or not stage_chain.SAFE_ARG.fullmatch(key):
             raise WindowsError("bad window id or owner key")
         marked = f"#{{==:#{{@chain_plan}},{key}}}"
         test = marked if not condition else f"#{{&&:{marked},{condition}}}"
         self.run("if-shell", "-F", "-t", window_id, test, command)
 
     def mark(self, window_id: str, key: str) -> bool:
-        if not re.fullmatch(r"@\d+", window_id) or not stage_chain.SAFE_ARG.match(key):
+        if not re.fullmatch(r"@\d+", window_id) or not stage_chain.SAFE_ARG.fullmatch(key):
             return False
         free = "#{||:#{==:#{@chain_plan},},#{==:#{@chain_plan}," + key + "}}"
         command = f"set-option -w -t {window_id} @chain_plan {key} ; set-option -w -t {window_id} remain-on-exit failed"
@@ -921,7 +923,9 @@ def open_now(ref: str, win: Windows | None = None, titles: dict[str, str] | None
 
 
 def _open_locked(ref: str, win: Windows, titles: dict[str, str] | None) -> tuple[bool, str]:
-    chains, runs, _unreadable = read_state()
+    chains, runs, unreadable = read_state()
+    if unreadable:  # fail closed: the plan may be among the files that could not be read
+        return False, "chain state is unreadable: try again in a moment"
     key = resolve_owner(ref, chains, runs)
     if key is None:
         return False, f"no plan or master run matches {ref}"
@@ -1032,6 +1036,7 @@ def windows_pass(deadline: float, stamp: int, win: Windows | None, clock: Monoto
     except Exception as exc:  # noqa: BLE001 - a window problem must never reach a chain, an alert or the exit code
         note("window-error", "pass", f"window pass failed: {type(exc).__name__}", stamp)
 
+
 def _windows_pass(deadline: float, stamp: int, win: Windows | None, clock: MonotonicClock) -> None:
     config = store.load_config()
     if config.get("windows") != 1:
@@ -1057,7 +1062,10 @@ def _locked_pass(stamp: int, win: Windows, clock: MonotonicClock) -> None:
     def capped() -> bool:
         return clock.monotonic() - started >= PASS_CAP
 
-    chains, runs, _unreadable = read_state()
+    chains, runs, unreadable = read_state()
+    if unreadable:  # fail closed: a missing owner would read as over, and its window would be closed or dropped
+        note("window-error", "state", "chain state is unreadable: the window pass did nothing", stamp)
+        return
     saved = load_saved()
     titles = titles_for(owners_of(chains, runs), set(saved["windows"]))
     owners = owners_of(chains, runs, titles)

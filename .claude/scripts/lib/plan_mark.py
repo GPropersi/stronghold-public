@@ -3,6 +3,16 @@
 
 Usage: plan_mark.py <repo>/<plan> start|done <N>
        plan_mark.py <repo>/<plan> deployed|live-checked <N|6b>
+       plan_mark.py <repo>/<plan> after-merge-list
+       plan_mark.py <repo>/<plan> after-merge-done <box_id> --expect "<text prefix>" --result "<one line>"
+       plan_mark.py <repo>/<plan> after-merge-leave [--reason "<one line>"]
+
+`after-merge-list` prints `<box_id><TAB><text>` for each unticked `(manual, post-merge)` box and writes nothing (no
+output when none is left).
+`after-merge-done` ticks one `(manual, post-merge)` box (id `<step>:<n>` or `stray:<n>`) and appends
+` — checked <YYYY-MM-DD>: <result>`; exit 4 when the id is unknown or the box text does not start with `--expect`
+(min 12 chars). `after-merge-leave` marks every remaining such box `[~]` with ` — left by you <date>[: reason]`.
+The last two are idempotent and, on a plan reading `finished: false`, set `finished: true` once no such box is unticked.
 
 `deployed`/`live-checked` rewrite step N's first Status word (a merged step becomes `deployed — PR #1 (…); deployed
 YYYY-MM-DD`), stamping the local date; N may be lettered (`6b`). They print `recorded …` (exit 0), `already …`
@@ -48,6 +58,7 @@ from plan_lock import (  # noqa: E402,F401  (re-exported: plan_mark.locked_rewri
 
 VERBS = ("start", "done")
 RECORD_VERBS = ("deployed", "live-checked")
+AFTER_VERBS = ("after-merge-list", "after-merge-done", "after-merge-leave")
 LABELS = {"start": "Started", "done": "Done"}
 SPEC_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
 FIELD_RES = (plan_parse.SUBPLAN_RE, plan_parse.BRANCH_RE, plan_parse.STATUS_RE)
@@ -551,7 +562,181 @@ def apply_depends_rewrites(path: Path, rewrites: list[DependsRewrite]) -> Depend
     return result
 
 
+class AfterMergeRefused(ValueError):
+    """The after-merge box id is unknown or the box text does not start with `--expect`."""
+
+
+def _finished_line_index(lines: list[str]) -> int | None:
+    """Index of the first `finished:` line under `## Status` (fences and frontmatter skipped), like parse_plan."""
+    _front, body_start = plan_parse._split_frontmatter(lines)
+    fence: str | None = None
+    section = ""
+    for index in range(body_start, len(lines)):
+        line = lines[index]
+        fenced = plan_parse.FENCE_RE.match(line)
+        if fence is not None:
+            if fenced and fenced.group(1)[0] == fence[0] and len(fenced.group(1)) >= len(fence):
+                fence = None
+            continue
+        if fenced:
+            fence = fenced.group(1)
+            continue
+        if H2_RE.match(line):
+            section = line[2:].strip().lower()
+        elif section == "status" and plan_parse.FINISHED_RE.match(line.strip()):
+            return index
+    return None
+
+
+def _finish_if_settled(text: str) -> str:
+    """Set `finished: false` to `true` when the plan has after-merge boxes and none is left unticked; else unchanged."""
+    doc = plan_parse.parse_text(text, "")
+    if doc.finished is not False:
+        return text
+    if not plan_parse.after_merge_entries(doc) or plan_parse.after_merge_boxes(doc):
+        return text
+    lines = text.split("\n")
+    index = _finished_line_index(lines)
+    if index is None:
+        return text
+    lines[index] = re.sub("false", "true", lines[index], count=1, flags=re.IGNORECASE)
+    return "\n".join(lines)
+
+
+def after_merge_done(text: str, box_id: str, expect: str, result: str, today: str) -> str | None:
+    """Tick after-merge box `box_id` with a dated result; None when nothing changes (already ticked or left).
+
+    Raises AfterMergeRefused for an unknown id or a box text that does not start with `expect`.
+    """
+    doc = plan_parse.parse_text(text, "")
+    box = dict(plan_parse.after_merge_entries(doc)).get(box_id)
+    if box is None:
+        raise AfterMergeRefused(f"no after-merge box {box_id}")
+    if not box.text.startswith(expect):
+        raise AfterMergeRefused(f"box {box_id} does not start with {expect!r}")
+    if box.state != "manual-post-merge":
+        return None  # already ticked or left: no change at all, not even the finished tolerance
+    lines = text.split("\n")
+    index = _box_index(lines, box)
+    lines[index] = lines[index].replace("[ ]", "[x]", 1).rstrip() + f" — checked {today}: {result}"
+    new = _finish_if_settled("\n".join(lines))
+    return new if new != text else None
+
+
+def _box_index(lines: list[str], box: plan_parse.Box) -> int:
+    """Index of the box's line in `text.split("\\n")`; refuses when it is not that box (exotic line separators shift it)."""
+    index = box.line - 1
+    if index >= len(lines) or not lines[index].rstrip().endswith(box.text.rstrip()) or not plan_parse.BOX_RE.match(lines[index]):
+        raise AfterMergeRefused(f"line {box.line} is not the expected box line")
+    return index
+
+
+def after_merge_leave(text: str, reason: str | None, today: str) -> str | None:
+    """Mark every unticked after-merge box `[~]` with a dated `left by you` suffix; None when there is none to mark."""
+    doc = plan_parse.parse_text(text, "")
+    suffix = f" — left by you {today}" + (f": {reason}" if reason else "")
+    lines = text.split("\n")
+    for _box_id, box in plan_parse.after_merge_entries(doc):
+        if box.state == "manual-post-merge":
+            index = _box_index(lines, box)
+            lines[index] = lines[index].replace("[ ]", "[~]", 1).rstrip() + suffix
+    new = _finish_if_settled("\n".join(lines))
+    return new if new != text else None
+
+
+def _one_line(value: str, low: int, high: int) -> bool:
+    return low <= len(value) <= high and "\n" not in value and "\r" not in value
+
+
+def _after_merge_args(verb: str, rest: list[str]) -> dict[str, str] | None:
+    """Parse `<box_id> --expect X --result Y` (done), `[--reason Z]` (leave) or nothing (list); None on any usage error."""
+    flags = {"after-merge-list": (), "after-merge-done": ("--expect", "--result"), "after-merge-leave": ("--reason",)}[verb]
+    args: dict[str, str] = {}
+    if verb == "after-merge-done":
+        if not rest or rest[0].startswith("--"):
+            return None
+        args["box_id"], rest = rest[0], rest[1:]
+    if len(rest) % 2:
+        return None
+    for key, value in zip(rest[::2], rest[1::2]):
+        if key not in flags or key in args:
+            return None
+        args[key] = value
+    if verb == "after-merge-done":
+        ok = (
+            re.fullmatch(r"(?:[0-9]+|stray):[0-9]+", args["box_id"])
+            and "--expect" in args
+            and "--result" in args
+            and _one_line(args["--expect"], 12, 500)
+            and _one_line(args["--result"], 1, 200)
+        )
+        return args if ok else None
+    if "--reason" in args and not _one_line(args["--reason"], 1, 200):
+        return None
+    return args
+
+
+def _after_merge_list(path: Path) -> int:
+    """Print the unticked after-merge boxes with the ids `after-merge-done` takes."""
+    try:
+        text = path.read_text()  # not parse_plan: it reads an unreadable file as an empty plan, i.e. "nothing left"
+    except (OSError, UnicodeDecodeError) as err:
+        print(f"plan-mark: plan cannot be read: {err}", file=sys.stderr)
+        return 4
+    for box in plan_parse.after_merge_boxes(plan_parse.parse_text(text, path)):
+        print(f"{box.box_id}\t{box.text}")
+    return 0
+
+
+def _after_merge(argv: list[str]) -> int:
+    """`after-merge-list` (read-only), or `after-merge-done` / `after-merge-leave` under the plan-mark lock
+    (exit 0, 2, 4, 5, 6)."""
+    verb = argv[2]
+    args = _after_merge_args(verb, argv[3:])
+    if args is None:
+        print(__doc__, file=sys.stderr)
+        return 2
+    spec = argv[1]
+    try:
+        path = resolve_plan(default_plans_dir(), spec)
+    except ValueError as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 2
+    except AmbiguousPlan as err:
+        print(f"plan-mark: ambiguous plan name {spec}; candidates:", file=sys.stderr)
+        for candidate in err.candidates:
+            print(f"  {candidate}", file=sys.stderr)
+        return 5
+    except PlanNotFound as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 4
+    if verb == "after-merge-list":
+        return _after_merge_list(path)
+    today = now_stamp()[:10]
+    try:
+        if verb == "after-merge-done":
+            changed = locked_rewrite(
+                path, lambda text: after_merge_done(text, args["box_id"], args["--expect"], args["--result"], today)
+            )
+        else:
+            changed = locked_rewrite(path, lambda text: after_merge_leave(text, args.get("--reason"), today))
+    except AfterMergeRefused as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 4
+    except FileNotFoundError as err:
+        print(f"plan-mark: plan vanished: {err}", file=sys.stderr)
+        return 4
+    except LockError as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 6
+    target = args.get("box_id", "the remaining boxes")
+    print(f"{'recorded' if changed else 'already recorded'} {verb} {target} of {spec}")
+    return 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 3 and argv[2] in AFTER_VERBS:
+        return _after_merge(argv)
     if len(argv) != 4 or argv[2] not in (*VERBS, *RECORD_VERBS):
         print(__doc__, file=sys.stderr)
         return 2

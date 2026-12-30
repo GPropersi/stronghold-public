@@ -598,8 +598,20 @@ class _Pass:
     def unsettled(self) -> list[_StepInfo]:
         return [s for s in self.v.steps if s.rank < MERGED]
 
+    def hold_for_after_merge(self) -> bool:
+        """The run's chain still owes the after-merge stage (running it, waiting for the user, or about to launch it): the
+        step is not over even when it already reads merged, so nothing is started. The chain owns the user notice. True
+        when this settled the pass. `chain_id` and `step` stay as they are."""
+        run = self.run
+        cur = self.v.by_id.get(run["chain_id"]) if run["chain_id"] else None
+        if cur is None or run["chain_id"] in run["released"] or not stage_chain.holds_after_merge(cur):
+            return False
+        self.state("step")
+        self.event_once(f"after-merge:{cur['chain_id']}", "master-step-after-merge", step=run["step"], chain_state=cur["state"])
+        return True
+
     def decide_step(self) -> None:
-        if self.follow_current_chain() or self.finished_unmerged() or self.rule_in_flight():
+        if self.hold_for_after_merge() or self.follow_current_chain() or self.finished_unmerged() or self.rule_in_flight():
             return
         pending = self.unsettled()
         broken = [s for s in pending if s.state == "broken"]

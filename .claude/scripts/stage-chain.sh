@@ -8,6 +8,10 @@
 #                                       plan-creator; same refusals and exit codes as start; 13 = mode is observe)
 #   stage-chain.sh ls [--json | --masters [--json]] | show REF | cancel REF | resume REF [--confirm]
 #                                       (REF: chain id or <repo>/<plan>; a master run: its m-... id or <repo>/<master>)
+#   stage-chain.sh leave REF [--reason "<text>"]   leave a plan's remaining after-merge items (user only; exit 2 = not waiting on
+#                                       them, nothing changed; exit 1 = plan-mark failed, nothing changed)
+#   stage-chain.sh after-merge <repo>/<plan>   start the after-merge checks by hand for a merged plan with no live chain (user
+#                                       only; exit 2 = not enabled yet / not merged / stronghold plan; same refusals as start otherwise)
 #   stage-chain.sh off [--stop] | on | mode | live [--confirm] | observe
 #   stage-chain.sh policy <repo>/<plan> [--session ID]
 #   stage-chain.sh tick                 the watcher; cron runs it every minute (see below)
@@ -15,7 +19,7 @@
 #   stage-chain.sh window <owner key>   the program inside a plan's tmux window (chat or status screen; exits 0 only on q then y)
 #   stage-chain.sh overview [--json] [--watch]   every plan in progress on one screen (--watch is the `plans` window's program)
 #   stage-chain.sh window-open <ref|plans>   open a plan's tmux window now (user only; needs "windows": 1 in config.json; exit 21 = nothing opened)
-#   stage-chain.sh deadman           the watcher's watchdog; a systemd user timer runs it every 5 minutes
+#   stage-chain.sh deadman              the watcher's watchdog; a systemd user timer runs it every 5 minutes
 #   stage-chain.sh status [--json]      watcher age, mode, OFF, parked/shadow chains, undelivered alerts (exit 1 = warning)
 #   stage-chain.sh env-names            NAMES (never values) of the environment a launch would give `claude`
 #   stage-chain.sh test-alert
@@ -63,7 +67,9 @@
 #   12 alerts unproven | 13 mode is observe (--check only) | 14 plan already started | 15 caller is a chain session |
 #   16 the record the --from stage needs is missing or not current
 # Exit ls/show/cancel/resume: 19 no such chain | 20 launch or stop refused by the adapter | 21 nothing to do
-#   (chain over, wrong state, record no longer current, held by OFF/mode/config)
+#   (chain over, wrong state, record no longer current, held by OFF/mode/config; after-merge: no unticked items)
+# Exit leave/after-merge: 1 plan-mark failed (leave; nothing changed) | 2 refused (nothing changed or created) | 15 caller is
+#   a chain session | 17 state lock busy | 19 no such chain (leave)
 # Exit tick: 24 ended by its own 90 s watchdog | env-names: 20 environment cannot be built
 # Exit live: 22 needs --confirm (nothing changed) | on/observe/live/resume: 15 when the caller is a chain session
 # Alerts: every notice goes to an outbox (state dir, outbox/) and the tick sends ONE batched Discord message per round

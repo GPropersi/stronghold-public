@@ -499,6 +499,25 @@ def read_item(key: str) -> dict | None:
     return data if not item_problems(data, name) else None
 
 
+def refresh_needs_you(chain: dict, text: str, command: str) -> bool:
+    """Change the words of the chain's open needs-you notice in place (same episode only): new `text` and `command`, the
+    `chat` link dropped. Delivery and reminder state, `since`, `episode` and `queued_at` stay as they were, so nothing new is
+    sent. Writes nothing when the stored words already match. True when it wrote."""
+    key = f"{chain['chain_id']}.needs-you"
+    wanted_text = clean(text, stage_chain.MAX_NOTICE) or "needs you"
+    wanted_command = safe_command(command)
+    with outbox_lock():
+        old = read_item(key)
+        if old is None or old["episode"] != episode_of(chain):
+            return False
+        if old["text"] == wanted_text and old["command"] == wanted_command and "chat" not in old:
+            return False
+        item = {k: v for k, v in old.items() if k != "chat"}
+        item.update(text=wanted_text, command=wanted_command)
+        save_item(item)
+    return True
+
+
 def enqueue_all(actions: list[dict], chain: dict | None, stamp: int) -> None:
     for action in actions:
         if action.get("type") == "alert":
@@ -684,6 +703,19 @@ def plan_message(items: list[dict], meta: dict, stamp: int) -> list[tuple[dict, 
     return entries
 
 
+def cut_text(text: str, room: int) -> str:
+    """The notice text cut to `room` at a word. An after-merge notice starts with the leave command
+    (`stage_chain.LEAVE_LEAD` up to the first `;`), which is never cut inside: when `room` ends within it, the text is
+    that sentence alone."""
+    if len(text) <= room:
+        return text
+    if text.startswith(stage_chain.LEAVE_LEAD) and ";" in text:
+        lead = text.split(";", 1)[0]
+        if room - 3 <= len(lead) + 2:  # not even room for the lead plus "; ": the command alone, never cut
+            return lead
+    return text[:room - 3].rsplit(" ", 1)[0].rstrip() + "..." if " " in text[:room - 3] else text[:room - 3] + "..."
+
+
 def entry_line(item: dict, reminder: bool, stamp: int) -> str:
     """One line, plus a second one with the chat link when there is one. Only the text is ever cut (at a word), so the
     command at the end always arrives whole."""
@@ -699,9 +731,7 @@ def entry_line(item: dict, reminder: bool, stamp: int) -> str:
     if folder is not None and LINE_LIMIT - len(head) - len(tail) - len(folder) - 15 >= MIN_TEXT_ROOM:
         tail = f". View the screenshots in {folder}" + tail  # between the text and the link or command, which always arrive whole
     room = max(20, LINE_LIMIT - len(head) - len(tail))
-    text = item["text"]
-    if len(text) > room:
-        text = text[:room - 3].rsplit(" ", 1)[0].rstrip() + "..." if " " in text[:room - 3] else text[:room - 3] + "..."
+    text = cut_text(item["text"], room)
     chat = f"\n  Open the chat: {item['chat']}" if item.get("chat") else ""
     return head + text + tail + chat
 

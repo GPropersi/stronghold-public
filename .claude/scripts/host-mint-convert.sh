@@ -221,12 +221,19 @@ phase_end() { log "phase=$PH_NAME end rc=$1 duration=$(( $(date +%s) - PH_T0 ))s
 # fd 9 is busy.lock (take_busy_lock): no child is meant to inherit it, so ext closes it for every child. Without this the
 # child gate's pvs/vgs print "File descriptor 9 leaked" and the storage check reads that as red (Step 10 finding 35); the
 # m2u-run-<s> unit takes its own lock, systemd-run hands nothing over. Closing an fd that is not open is a no-op.
+# On a terminal the child gets </dev/null (Step 15 finding 64, stronghold #52): timeout (without --foreground) runs the child in a new
+# background process group, so apt-get/dpkg's tcsetattr on a tty stdin raised SIGTTOU and they stopped until the 1800 s bound. Not
+# --foreground: it stops timeout killing grandchildren, which the -k bound below relies on. A piped stdin (cmd | ext ...) is left alone.
 ext() {
   local step="$1" secs="$2" rc=0
   shift 2
   # -k: a child that ignores or defers SIGTERM (unattended-upgrade's python-apt loop took 19 min to notice it, Step 10 finding 49)
   # is SIGKILLed after the grace, so the bound is real. rc 124 = stopped by TERM, 137 = needed the KILL.
-  timeout -k "$KILL_GRACE" "$secs" "$@" 9>&- || rc=$?
+  if [ -t 0 ]; then
+    timeout -k "$KILL_GRACE" "$secs" "$@" 9>&- </dev/null || rc=$?
+  else
+    timeout -k "$KILL_GRACE" "$secs" "$@" 9>&- || rc=$?
+  fi
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then log "TIMEOUT step=$step after ${secs}s (rc=$rc): $*"; fi
   return "$rc"
 }

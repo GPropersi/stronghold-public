@@ -55,6 +55,7 @@ ALLOWED = {
     "git-push": ("pr-opened", "split-handoff", "needs-user", "blocked"),
     "split-pr": ("waiting-merge", "split-complete", "needs-user", "blocked"),
     "pr-review-fixer": ("pr-opened", "needs-user", "blocked"),
+    "after-merge": ("ready", "needs-user", "blocked"),
 }
 STAGES = tuple(ALLOWED)
 RESULTS = ("ready", "needs-user", "blocked", "pr-opened", "split-handoff", "waiting-merge", "split-complete")
@@ -80,7 +81,10 @@ EVIDENCE_TYPES = {
     "github_issue": (int, str, type(None)), "outcome": str, "passes": int, "user_accepted": bool,
     "ui_change": str, "ui_reason": str, "screenshots": str, "pr": int, "part": str, "handoff": str,
     "wait": str, "round": int, "rerun_of": str, "signature": str, "final_review": str, "ui_approved": bool,
+    "question": str, "done_items": int, "left_items": int, "checked_at": str, "boxes_sha": str,
 }
+MAX_QUESTION = 1500
+BOXES_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 UI_FIELDS = ("ui_change", "ui_reason", "screenshots")
@@ -95,6 +99,10 @@ REQUIRED_EVIDENCE = {
     ("git-push", "split-handoff"): ("handoff",),
     ("split-pr", "waiting-merge"): ("pr", "part", *UI_FIELDS),
     ("pr-review-fixer", "pr-opened"): ("pr", "round", *UI_FIELDS),  # a rerun-only record: pr, round, rerun_of
+    # Both after-merge results are enforced here AND in evaluate(): cmd_write runs evidence_gaps only for CONTINUING
+    # results, and a needs-user record lacking them would otherwise be written and then read back as Malformed.
+    ("after-merge", "ready"): ("pr", "checked_at"),
+    ("after-merge", "needs-user"): ("pr", "checked_at"),
 }
 # A stronghold plan has no /git-push after it, so its run-plan record carries what that stage would have checked.
 STRONGHOLD_RUN_EVIDENCE = (*UI_FIELDS, "final_review")
@@ -327,15 +335,39 @@ def read_manifest(plan_path: Path) -> list[dict] | None:
     return rows if header is not None else None
 
 
-def to_int(value: object) -> int | None:
-    digits = re.sub(r"\D", "", str(value or ""))
-    return int(digits) if digits else None
+def manifest_closed(text: str) -> bool:
+    """True when the manifest text carries a `## Closing block` heading after its table (the split session closed it)."""
+    seen_table = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("|"):
+            seen_table = True
+        elif seen_table and re.match(r"^#{2,}\s+closing block\b", line.strip(), re.IGNORECASE):
+            return True
+    return False
+
+
+def all_merged(rows: list[dict]) -> bool:
+    """True when there is at least one row and every row's status is merged."""
+    return bool(rows) and all(row.get("status") == "merged" for row in rows)
+
+
+def manifest_is_closed(plan_path: Path) -> bool:
+    try:
+        return manifest_closed((plan_path.parent / "split" / "split-manifest.md").read_text())
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def pr_number(cell: object) -> int | None:
+    """The PR a manifest `PR#` cell starts with (`12`, `#12`, `[#12](url)`, `#12 (issue #10)`), None for anything else."""
+    found = re.match(r"\s*\[?#?([0-9]+)\b", str(cell or ""))
+    return int(found.group(1)) if found else None
 
 
 def row_for_pr(rows: list[dict] | None, pr: int | None) -> dict | None:
     if rows is None or pr is None:
         return None
-    return next((row for row in rows if to_int(row.get("pr#")) == pr), None)
+    return next((row for row in rows if pr_number(row.get("pr#")) == pr), None)
 
 
 def row_for_part(rows: list[dict] | None, part: str | None) -> dict | None:
@@ -509,8 +541,8 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
         gaps.append("evidence.ui_change is not yes, no or unsure")
     if "ui_reason" in evidence and not one_line(evidence["ui_reason"]):
         gaps.append("evidence.ui_reason is not one non-empty line")
-    if shots is not None and not (shots in ("captured", "not-ui") or (shots.startswith("missing:") and one_line(shots[8:]))):
-        gaps.append("evidence.screenshots is not captured, not-ui or missing:<reason>")
+    if shots is not None and not screenshots_valid(shots):
+        gaps.append("evidence.screenshots is not captured, not-ui, missing:<reason> or reused:<where>")
     if evidence.get("ui_approved") is True and shots != "captured":
         gaps.append("evidence.ui_approved needs captured screenshots")
     if change in ("yes", "unsure") and "screenshots" in required and shots in (None, "not-ui"):
@@ -529,6 +561,21 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
             gaps.append("evidence.outcome is not clean or capped")
         if outcome == "capped" and evidence.get("user_accepted") is not True:
             gaps.append("a capped review was not accepted by the user")
+    if stage == "after-merge":
+        gaps += after_merge_evidence_gaps(evidence)
+    return gaps
+
+
+def after_merge_evidence_gaps(evidence: dict) -> list[str]:
+    """Shape of the after-merge evidence fields that are present (their presence is `REQUIRED_EVIDENCE`'s job)."""
+    gaps: list[str] = []
+    if "checked_at" in evidence and not SHA_RE.match(evidence["checked_at"]):
+        gaps.append("evidence.checked_at is not a 40-hex commit id")
+    if "boxes_sha" in evidence and not BOXES_SHA_RE.match(evidence["boxes_sha"]):
+        gaps.append("evidence.boxes_sha is not a 64-hex hash")
+    if "question" in evidence and not 1 <= len(evidence["question"]) <= MAX_QUESTION:
+        gaps.append(f"evidence.question is not 1-{MAX_QUESTION} characters")
+    gaps += [f"evidence.{field} is negative" for field in ("done_items", "left_items") if evidence.get(field, 0) < 0]
     return gaps
 
 
@@ -644,6 +691,23 @@ def one_line(value: str) -> bool:
     return bool(value.strip()) and "\n" not in value and "\r" not in value
 
 
+REUSED_MAX = 200
+
+
+def screenshots_valid(value: object) -> bool:
+    """The screenshots grammar: captured | not-ui | missing:<reason> | reused:<where> (one line, 1-200 chars)."""
+    if not isinstance(value, str):
+        return False
+    if value in ("captured", "not-ui"):
+        return True
+    if value.startswith("missing:"):
+        return one_line(value[8:])
+    if value.startswith("reused:"):
+        where = value[7:]
+        return one_line(where) and len(where.strip()) <= REUSED_MAX
+    return False
+
+
 def final_review_path(plan_path: Path) -> Path:
     return plan_path.parent / "reviews" / f"{plan_path.stem}-final-review.md"
 
@@ -725,8 +789,8 @@ def ui_problems(args: argparse.Namespace, evidence: dict, bind: Binding, head: s
         problems.append("ui_reason must be one non-empty line")
     else:
         evidence["ui_reason"] = reason.strip()
-    if shots is not None and not (shots in ("captured", "not-ui") or (shots.startswith("missing:") and one_line(shots[8:]))):
-        problems.append("screenshots must be captured, not-ui or missing:<reason>")
+    if shots is not None and not screenshots_valid(shots):
+        problems.append("screenshots must be captured, not-ui, missing:<reason> or reused:<where>")
         shots = None
     if shots is None and change == "no":
         shots = "not-ui"
@@ -746,6 +810,8 @@ def ui_problems(args: argparse.Namespace, evidence: dict, bind: Binding, head: s
 def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], dict]:
     """(evidence, problems, overrides for branch/head) for the claimed stage and result."""
     stage, result = args.stage, args.result
+    if stage == "after-merge":
+        return (*after_merge_claim(args, bind), {})  # starts from no problems: the merged branch's worktree is gone
     evidence: dict = {}
     problems: list[str] = list(bind.problems)
     over: dict = {}
@@ -862,7 +928,7 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             problems.append(f"manifest has no row for part {args.part}")
         else:
             over["branch"] = row.get("branch") or None
-            if to_int(row.get("pr#")) != args.pr:
+            if pr_number(row.get("pr#")) != args.pr:
                 problems.append("manifest row has a different PR number")
             if row.get("status") != "pushed":
                 problems.append(f"manifest row status is {row.get('status')!r}, not pushed")
@@ -912,6 +978,51 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             problems += nothing_to_fix_problems(args, bind, head, repo_path, over)
 
     return evidence, problems, over
+
+
+def after_merge_claim(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str]]:
+    """(evidence, problems) of an after-merge claim. Never reads `bind.problems`: once the PR has merged the plan's
+    branch and worktree are normally gone, so a broken branch resolution says nothing about this stage."""
+    result = args.result
+    evidence: dict = {}
+    problems: list[str] = []
+    if args.pr is not None:
+        evidence["pr"] = args.pr
+    if args.checked_at is not None:
+        if SHA_RE.match(args.checked_at):
+            evidence["checked_at"] = args.checked_at
+        else:
+            problems.append("--checked-at is not a 40-hex commit id")
+    if args.done_items is not None:
+        evidence["done_items"] = args.done_items
+    if args.left_items is not None:
+        evidence["left_items"] = args.left_items
+    if args.question is not None:
+        evidence["question"] = args.question
+    try:
+        bind.plan_path.read_bytes()
+    except OSError:
+        problems.append("the plan file cannot be read")
+        boxes = None
+    else:
+        boxes = plan_parse.after_merge_boxes(bind.doc)
+        evidence["boxes_sha"] = plan_parse.after_merge_boxes_sha(bind.doc)
+    if result in ("ready", "needs-user"):
+        if args.pr is None:
+            problems.append("--pr is required")
+        if args.checked_at is None:
+            problems.append("--checked-at is required")
+    if result == "ready" and boxes:
+        problems.append(f"{len(boxes)} after-merge boxes are still unticked")
+    if result == "needs-user":
+        if "question" not in evidence:
+            problems.append("--question is required")
+        count = len(boxes) if boxes is not None else 0
+        if count < 1:
+            problems.append("needs-user needs at least one unticked after-merge box")
+        elif not (args.open_items == args.left_items == count):
+            problems.append(f"--open-items and --left-items must both equal the {count} unticked after-merge boxes")
+    return evidence, problems
 
 
 def require_ui_approval(args: argparse.Namespace, bind: Binding) -> None:
@@ -1019,7 +1130,8 @@ def validate_write_args(args: argparse.Namespace) -> None:
             raise Usage(f"--signature must be one line of at most {MAX_SIGNATURE} characters")
     if args.rerun_of is not None and args.stage != "pr-review-fixer":
         raise Usage("--rerun-of is only for pr-review-fixer records")
-    for name in ("open_items", "passes", "pr", "round", "since"):
+    validate_after_merge_args(args)
+    for name in ("open_items", "passes", "pr", "round", "since", "done_items", "left_items"):
         value = getattr(args, name)
         if value is not None and value < 0:
             raise Usage(f"--{name.replace('_', '-')} must not be negative")
@@ -1036,6 +1148,18 @@ def validate_write_args(args: argparse.Namespace) -> None:
             raise Usage("--wait ui-push needs --ui-change yes or unsure")
         if args.ui_reason is None or not one_line(args.ui_reason):
             raise Usage("--wait ui-push needs a one-line --ui-reason")
+
+
+def validate_after_merge_args(args: argparse.Namespace) -> None:
+    """The after-merge-only flags: refused for any other stage; `--question` is bounded here (newlines are allowed)."""
+    flags = {"--question": args.question, "--done-items": args.done_items, "--left-items": args.left_items,
+             "--checked-at": args.checked_at}
+    if args.stage != "after-merge":
+        for flag, value in flags.items():
+            if value is not None:
+                raise Usage(f"{flag} is only for after-merge records")
+    if args.question is not None and not 1 <= len(args.question) <= MAX_QUESTION:
+        raise Usage(f"--question must be 1-{MAX_QUESTION} characters")
 
 
 def cmd_write(args: argparse.Namespace) -> int:
@@ -1137,6 +1261,8 @@ def write_record(record: dict) -> Path:
 
 def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
     """Why a valid record no longer describes the world; empty when current."""
+    if record["stage"] == "after-merge":
+        return after_merge_stale(record, bind, plan_path)
     reasons: list[str] = []
     if record["plan_sha256"] is None or record["plan_sha256"] != plan_body_sha(plan_path):
         reasons.append("plan text changed since the record")
@@ -1152,7 +1278,11 @@ def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
             if not rows or any(row.get("status") != "merged" for row in rows):
                 reasons.append("a manifest row is no longer merged")
             return reasons
+        if evidence.get("part") is None and result in ("needs-user", "blocked"):
+            return reasons  # a part-less stop names no row, so no row can be gone
         part = row_for_part(rows, evidence.get("part"))
+        if part is None and evidence.get("part") is not None and manifest_is_closed(plan_path) and all_merged(rows):
+            return reasons  # the split closed with every part merged: the row's absence is not an error
         return reasons + part_reasons(record, part, "pushed" if result == "waiting-merge" else None)
     if stage == "pr-review-fixer":
         part = row_for_pr(read_manifest(plan_path), evidence.get("pr"))
@@ -1166,13 +1296,30 @@ def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
     return reasons
 
 
+def after_merge_stale(record: dict, bind: Binding, plan_path: Path) -> list[str]:
+    """An after-merge record is current while the plan's after-merge boxes are what they were when it was written.
+
+    Nothing else counts: the merge already happened, so the branch and worktree may be gone and the plan may sit in
+    `completed/`, and an unrelated plan edit must not stop the chain. A record with no hash fails closed."""
+    recorded = record["evidence"].get("boxes_sha")
+    if not recorded:
+        return ["record has no boxes_sha"]
+    try:
+        plan_path.read_bytes()
+    except OSError:
+        return ["the plan file cannot be read"]
+    if recorded != plan_parse.after_merge_boxes_sha(bind.doc):
+        return ["after-merge boxes changed since the record"]
+    return []
+
+
 def part_reasons(record: dict, row: dict | None, status: str | None) -> list[str]:
     if row is None:
         return ["manifest row is gone"]
     reasons: list[str] = []
     if (row.get("branch") or None) != record["branch"]:
         reasons.append("manifest row branch changed")
-    if to_int(row.get("pr#")) != record["evidence"].get("pr"):
+    if pr_number(row.get("pr#")) != record["evidence"].get("pr"):
         reasons.append("manifest row PR number changed")
     if status is not None and row.get("status") != status:
         reasons.append(f"manifest row status is {row.get('status')!r}, not {status}")
@@ -1301,6 +1448,10 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--ui-change", dest="ui_change")
     write.add_argument("--ui-reason", dest="ui_reason")
     write.add_argument("--screenshots")
+    write.add_argument("--question", help="after-merge only: the consolidated ask with copyable steps, 1-1500 chars")
+    write.add_argument("--done-items", dest="done_items", type=int, help="after-merge only")
+    write.add_argument("--left-items", dest="left_items", type=int, help="after-merge only")
+    write.add_argument("--checked-at", dest="checked_at", help="after-merge only: 40-hex sha of the default branch checked")
     write.add_argument("--ui-approved", dest="ui_approved", action="store_true",
                        help="the user approved the screenshots of the built app in this session")
     check = sub.add_parser("check", help="validate the newest record of a stage")

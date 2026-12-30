@@ -5,6 +5,7 @@
     stage_chain_cli.py plan <repo>/<plan> --request <file> [--check]
     stage_chain_cli.py ls [--json | --masters [--json]] | show REF | cancel REF | resume REF
                                            (REF: chain id, <repo>/<plan>, or for a master run its m-... id or <repo>/<master>)
+    stage_chain_cli.py leave REF [--reason TEXT] | after-merge <repo>/<plan>   (the after-merge stage's two user commands)
     stage_chain_cli.py off [--stop] | on | mode | live [--confirm] | observe
     stage_chain_cli.py policy <repo>/<plan> [--session ID]
     stage_chain_cli.py tick
@@ -25,6 +26,7 @@ import json
 import os
 import re
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -42,14 +44,15 @@ import stage_chain_pr  # noqa: E402
 import stage_chain_sessions  # noqa: E402
 import stage_chain_steps  # noqa: E402
 import stage_chain_store as store  # noqa: E402
-import stage_chain_text  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
 import stage_chain_world as world  # noqa: E402
 import stage_result  # noqa: E402
 from stage_chain_text import (  # noqa: E402,F401  (moved; same names)
     age,
     master_next_action,
+    master_where,
     next_action,
+    step_total,
     unconfirmed_launch,
 )
 
@@ -204,14 +207,47 @@ def _observations(chain: dict, chains: list[dict], stamp: int, listing: list[dic
               "plan-reviewer"}
     if chain.get("from_stage") == stage_chain.FIRST_STAGE:
         stages.add(stage_chain.FIRST_STAGE)  # the plan may not exist yet: its record reads `missing`
+    if isinstance(chain.get("after_merge"), dict):
+        stages.add(stage_chain.AFTER_MERGE)  # a split chain still linked to split-pr reads the stage's record too
     launches, others = store.global_counts(chains, chain["chain_id"], stamp)
-    return {
+    obs = {
         "off": store.read_off(), "mode": store.read_mode(), "last_tick_at": store.read_heartbeat(),
         "records": {stage: check_record(plan_arg, stage) for stage in sorted(s for s in stages if s)},
         "plan_ok": not isinstance(open_plan(plan_arg), str),
         "capacity": safe_capacity(chain, listing) if capacity is _UNSET else capacity, "other_active": others,
         "launches_24h": launches, "session": None, "pr": None, "usage_hold_until": usage_hold_until(chains),
     }
+    if chain["repo"] != "stronghold" and chain["state"] not in stage_chain.TERMINAL:
+        obs["after_merge"] = after_merge_observation(chain)  # every path that builds an observation gets it
+    return obs
+
+
+def after_merge_observation(chain: dict) -> dict:
+    """{"count", "error", "pr"}: how many unticked `(manual, post-merge)` boxes the plan (open or completed) still has,
+    and for a split the LAST manifest part's PR number. A read or parse failure is `count None` with the error; a split
+    whose manifest has no readable last PR has `pr None` (the machine holds like an unreadable count)."""
+    found = open_plan(f"{chain['repo']}/{chain['plan']}", completed_ok=True)
+    if isinstance(found, str):
+        return {"count": None, "error": found, "pr": None}
+    try:
+        count = len(plan_parse.after_merge_boxes(found[1]))
+    except Exception as exc:  # noqa: BLE001 - an unreadable plan is "unknown", never "no items"
+        return {"count": None, "error": f"after-merge boxes unreadable: {type(exc).__name__}", "pr": None}
+    pr = last_part_pr(chain) if stage_chain.is_split(chain) else None
+    error = "the split manifest has no readable last part PR" if stage_chain.is_split(chain) and pr is None else None
+    return {"count": count, "error": error, "pr": pr}
+
+
+def last_part_pr(chain: dict) -> int | None:
+    """The PR number of the split manifest's last part, None when the manifest or that row's number cannot be read."""
+    rows = manifest_rows(chain)
+    return last_row_pr(rows) if rows else None
+
+
+def last_row_pr(rows: list[dict]) -> int | None:
+    """The PR number of the last manifest row (a hardening part has no part number, so row order decides), or None."""
+    number = stage_result.pr_number(rows[-1].get("pr#"))
+    return number if stage_chain.is_int(number) and number > 0 else None
 
 
 HOLD_FOREVER = 2 ** 62
@@ -360,7 +396,7 @@ def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_
             raise Refusal(NO_PLAN, stage_chain.step_notice(asked, answer)[0])
     else:
         # a finished build moves its plan to completed/, so the stages after it start from there (with a current record)
-        found = open_plan(plan_arg, completed_ok=from_stage in ("git-push", "split-pr"))
+        found = open_plan(plan_arg, completed_ok=from_stage in ("git-push", "split-pr", stage_chain.AFTER_MERGE))
         if isinstance(found, str):
             raise Refusal(NO_PLAN, found)
         _path, doc = found
@@ -648,18 +684,24 @@ def refuse_review_only(chain: dict) -> None:
                          f"use {named} (make chain-show/chain-cancel/chain-resume PLAN={owner or '<repo>/<master>'})")
 
 
-def step_total(run: dict) -> str:
-    return stage_chain_text.step_total(run)
-
-
 def master_row(run: dict, stamp: int) -> tuple[str, ...]:
-    where = stage_chain_text.master_where(run)
+    where = master_where(run)
     waiting = where + (f": {run['reason']}" if run["reason"] else "")
     return (run["master_id"], f"{run['repo']}/{run['plan']}", run["state"], age(stamp - run["state_since"]), waiting[:60], "-",
             master_next_action(run))
 
 
-def cmd_ls(args: argparse.Namespace) -> int:
+def gone_facts(chains: list[dict], adapter: stage_chain_sessions.Sessions | None) -> dict[str, bool | None]:
+    """`chain_id -> waiting_session_gone` for the chains stopped on their stage's own question, from ONE session listing.
+    No such chain: no listing at all. An unreadable listing gives None for each (today's text)."""
+    waiting = [chain for chain in chains if stage_chain.waiting_session(chain) is not None]
+    if not waiting:
+        return {}
+    listing = safe_list(adapter or stage_chain_sessions.RealSessions())
+    return {chain["chain_id"]: stage_chain_sessions.waiting_session_gone(chain, listing) for chain in waiting}
+
+
+def cmd_ls(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None) -> int:
     only_runs = getattr(args, "masters", False)
     try:
         chains = load_all(lenient=True)
@@ -680,11 +722,12 @@ def cmd_ls(args: argparse.Namespace) -> int:
         return OK
     rows = [("ID", "PLAN", "STATE", "AGE", "WAITING", "SESSION", "NEXT")]
     listed = [(run["created_at"], run["master_id"], master_row(run, stamp)) for run in runs]
+    gone = gone_facts(chains, adapter)
     for chain in chains:
         listed.append((chain["created_at"], chain["chain_id"],
                        (chain["chain_id"], f"{chain['repo']}/{chain['plan']}", chain["state"],
                         age(stamp - chain["state_since"]), (chain["reason"] or "-")[:60], last_session_name(chain),
-                        next_action(chain))))
+                        next_action(chain, gone.get(chain["chain_id"])))))
     rows += [row for _created, _id, row in sorted(listed, key=lambda item: item[:2])]
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     for row in rows:
@@ -720,7 +763,7 @@ def show_master(run: dict, chains: list[dict]) -> int:
     return OK
 
 
-def cmd_show(args: argparse.Namespace) -> int:
+def cmd_show(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None) -> int:
     try:
         chains = load_all(lenient=True)
         run = find_run(args.ref, load_runs_lenient())
@@ -731,8 +774,12 @@ def cmd_show(args: argparse.Namespace) -> int:
     except Refusal as exc:
         return fail(exc.code, str(exc))
     say(stage_chain.dumps(chain).rstrip())
+    say("next: " + next_action(chain, gone_facts([chain], adapter).get(chain["chain_id"])))
     if unconfirmed_launch(chain):
         say("NOTE: " + intent_advice(chain))
+    if chain["repo"] != "stronghold" and (isinstance(chain.get("after_merge"), dict)
+                                          or chain.get("link") == stage_chain.AFTER_MERGE):
+        show_after_merge_question(chain)
     lines: list[str] = []
     with contextlib.suppress(OSError):
         for line in (store.state_dir() / "events.jsonl").read_text().splitlines():
@@ -742,6 +789,19 @@ def cmd_show(args: argparse.Namespace) -> int:
     for line in lines[-10:]:
         say("  " + line)
     return OK
+
+
+def show_after_merge_question(chain: dict) -> None:
+    """The newest after-merge record's `question` (the steps the user is asked to do, in full: the notice only counts
+    them). Read through the record check; a stale record is shown as well, since its text is what the user last saw."""
+    verdict = check_record(f"{chain['repo']}/{chain['plan']}", stage_chain.AFTER_MERGE)
+    record = verdict.get("record")
+    question = record.get("evidence", {}).get("question") if isinstance(record, dict) \
+        and isinstance(record.get("evidence"), dict) else None
+    if isinstance(question, str) and question:
+        say("after-merge question:")
+        for line in question.splitlines():
+            say("  " + line)
 
 
 def mark_cancelled(chain: dict, stamp: int) -> str:
@@ -836,6 +896,252 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     return OK
 
 
+# ----------------------------------------------------------------------------- after-merge: leave, and start by hand
+
+LEAVE_STATES = ("needs-user", "blocked", "parked")  # where an after-merge chain waits for the user
+LEAVE_REASON_MAX = 200  # plan-mark's own bound on one --reason
+MARK_TIMEOUT, SYNC_TIMEOUT, KILL_GRACE = 30, 30, 2  # seconds: the plan edit, the plans sync, collecting a killed call
+
+
+def stamped() -> str:
+    """The wall-clock stamp that starts a logged external-call line."""
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def run_call(what: str, argv: list[str], timeout: float, cwd: Path) -> dict:
+    """One external call in its own process group with a hard timeout (a hung child is killed with its group), logged
+    with its result code and duration. Returns {"code", "error"} and never raises; a timeout has code None."""
+    limit = min(timeout, stage_result.cmd_timeout())
+    started = time.monotonic()
+    print(f"{stamped()} stage-chain: {what}: start (timeout {limit:g}s)", file=sys.stderr)
+    try:
+        proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                start_new_session=True)
+    except OSError as exc:
+        print(f"{stamped()} stage-chain: {what}: could not run ({type(exc).__name__})", file=sys.stderr)
+        return {"code": 127, "error": f"could not run: {type(exc).__name__}"}
+    try:
+        output, _ = proc.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        with contextlib.suppress(subprocess.TimeoutExpired, OSError, ValueError):
+            proc.communicate(timeout=KILL_GRACE)
+        print(f"{stamped()} stage-chain: {what}: timed out after {limit:g}s", file=sys.stderr)
+        return {"code": None, "error": f"timed out after {limit:g}s"}
+    error = stage_result.mask(" ".join((output or "").split())[-300:]) if proc.returncode else ""
+    print(f"{stamped()} stage-chain: {what}: rc={proc.returncode} in {time.monotonic() - started:.1f}s"
+          + (f": {error}" if error else ""), file=sys.stderr)
+    return {"code": proc.returncode, "error": error}
+
+
+class LeaveCalls:
+    """The two outside calls of `chain-leave`: the plan edit and the plans sync. Each answers {"code", "error"}."""
+
+    def mark_left(self, plan_arg: str, reason: str | None) -> dict:
+        raise NotImplementedError
+
+    def sync(self, message: str) -> dict:
+        raise NotImplementedError
+
+
+class RealLeaveCalls(LeaveCalls):
+    def mark_left(self, plan_arg: str, reason: str | None) -> dict:
+        argv = [str(stage_result.SCRIPTS_DIR / "plan-mark.sh"), plan_arg, "after-merge-leave"]
+        if reason:
+            argv += ["--reason", reason]
+        return run_call("plan-mark after-merge-leave", argv, MARK_TIMEOUT, stage_result.stronghold_root())
+
+    def sync(self, message: str) -> dict:
+        script = str(stage_result.SCRIPTS_DIR / "stronghold-sync.sh")
+        if stage_result.test_mode():  # never the real sync under the test seams: a stub, or nothing
+            script = stage_result.seam_env("STAGE_CHAIN_SYNC") or ""
+            if not script:
+                return {"code": 0, "error": ""}
+        return run_call("stronghold-sync", [script, message], SYNC_TIMEOUT, stage_result.stronghold_root())
+
+
+class FakeLeaveCalls(LeaveCalls):
+    """Test double: scripted answers (default: success); every call is recorded."""
+
+    def __init__(self, mark: dict | None = None, sync: dict | None = None) -> None:
+        self.mark, self.synced = mark or {"code": 0, "error": ""}, sync or {"code": 0, "error": ""}
+        self.calls: list[tuple] = []
+
+    def mark_left(self, plan_arg: str, reason: str | None) -> dict:
+        self.calls.append(("mark", plan_arg, reason))
+        return dict(self.mark)
+
+    def sync(self, message: str) -> dict:
+        self.calls.append(("sync", message))
+        return dict(self.synced)
+
+
+def leave_refusal(chain: dict) -> str | None:
+    """Why `chain-leave` does not apply to this chain, or None when it waits on after-merge items: stopped for the
+    user (needs-user, blocked, parked) and carrying a usable `after_merge` marker with the link at the stage or, for a
+    split-path hold, still at split-pr (the marker, not the link, says the stage was reached)."""
+    label = f"chain {chain['chain_id']} for {chain['repo']}/{chain['plan']}"
+    if chain["state"] in stage_chain.TERMINAL:
+        return f"{label} is already {chain['state']}: there is nothing to leave"
+    if chain["state"] not in LEAVE_STATES:
+        return f"{label} is {chain['state']}, not waiting for you; chain-leave answers a needs-user, blocked or parked chain"
+    marker = chain.get("after_merge")
+    if not isinstance(marker, dict) or stage_chain.after_merge_problems(marker):
+        return f"{label} is not waiting on after-merge items"
+    if chain["link"] not in (stage_chain.AFTER_MERGE, "split-pr"):
+        return f"{label} is not at the after-merge stage (it is at {chain['link']})"
+    return None
+
+
+def left_chain(chain: dict, stamp: int) -> str:
+    """The chain as `chain-leave` leaves it (changed in place): finished. Returns its state before."""
+    was = chain["state"]
+    chain.update(state="finished", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
+                 reason="after-merge items left by the user", held_state=None, resume_to=None, last_hold=None)
+    chain["after_merge"].pop("answered_at", None)
+    return was
+
+
+def left_alert(chain: dict) -> dict:
+    return {"type": "alert", "kind": "info", "plan": f"{chain['repo']}/{chain['plan']}", "stage": chain["link"],
+            "text": "after-merge items left by you; the chain is finished"}
+
+
+def cmd_leave(args: argparse.Namespace, calls: LeaveCalls | None = None) -> int:
+    """`leave REF [--reason TEXT]`: mark the plan's remaining after-merge items left (plan-mark, under the chain lock)
+    and finish the chain. A refusal, or a plan-mark failure, changes neither the chain nor the plan."""
+    calls = calls or RealLeaveCalls()
+    reason = args.reason.strip() if isinstance(args.reason, str) else None
+    if reason is not None and not (1 <= len(reason) <= LEAVE_REASON_MAX and "\n" not in reason and "\r" not in reason):
+        return fail(USAGE, f"--reason must be one line of 1 to {LEAVE_REASON_MAX} characters; nothing changed")
+    try:
+        require_user()
+        with store.locked():
+            chain = pick_chain(args.ref, load_all())
+            why = leave_refusal(chain)
+            if why:
+                raise Refusal(USAGE, f"{why}; nothing changed")
+            plan_arg = f"{chain['repo']}/{chain['plan']}"
+            marked = calls.mark_left(plan_arg, reason)
+            if marked.get("code") != 0:
+                raise Refusal(DENIED, f"plan-mark could not mark the items left ({marked.get('error') or 'failed'}); "
+                                      "the chain and the plan are unchanged")
+            stamp = store.now()
+            was = left_chain(chain, stamp)
+            store.save_chain(chain)
+            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "after-merge-left", "from": was,
+                                  "reason": reason or ""}])
+            enqueue_alerts([left_alert(chain)], chain, stamp)
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    synced = calls.sync(f"plans({chain['repo']}): after-merge leave {chain['plan']}")
+    if synced.get("code") != 0:
+        print(f"stage-chain: the plans sync did not finish ({synced.get('error') or 'failed'}); the plan edit is saved "
+              "locally and goes out with the next sync", file=sys.stderr)
+    say(f"chain {chain['chain_id']} finished: the remaining after-merge items of {plan_arg} are marked left")
+    return OK
+
+
+def manifest_present(bucket: str, name: str) -> bool:
+    """True when the plan has a split manifest file, readable or not (an unreadable one must never read as "no split")."""
+    try:
+        plan_path = stage_result.find_plan(bucket, name)
+        return bool(plan_path) and (plan_path.parent / "split" / "split-manifest.md").exists()
+    except Exception:  # noqa: BLE001 - cannot tell: treat as present so the caller refuses
+        return True
+
+
+def merged_pr_evidence(plan_arg: str, chains: list[dict], reader: stage_chain_pr.PrReader) -> int:
+    """The merged PR number the after-merge stage will name, or a Refusal. A split's manifest decides alone: every row
+    merged, and the LAST row's PR. Otherwise the plan's newest finished chain with a PR, read as MERGED through
+    `pr-state.sh --json` (a read that fails or times out is a refusal, never a guess)."""
+    bucket, name = stage_result.split_plan_arg(plan_arg)
+    rows = manifest_rows({"repo": bucket, "plan": name})
+    if not rows and manifest_present(bucket, name):
+        raise Refusal(USAGE, f"the split manifest of {plan_arg} exists but cannot be read: nothing created")
+    if rows:
+        if not stage_result.all_merged(rows):
+            raise Refusal(USAGE, f"{plan_arg} is a split with parts that are not merged yet")
+        number = last_row_pr(rows)
+        if number is None:
+            raise Refusal(USAGE, f"the split manifest of {plan_arg} has no readable last part PR")
+        return number
+    finished = [c for c in chains if (c["repo"], c["plan"]) == (bucket, name) and c["state"] == "finished"
+                and stage_chain.is_int(c.get("pr")) and isinstance(c.get("pr_repo_dir"), str)]
+    if not finished:
+        raise Refusal(USAGE, f"no merged PR is on record for {plan_arg} (no finished chain with a PR, no fully merged split)")
+    newest = max(finished, key=lambda c: (c["created_at"], c["chain_id"]))
+    try:
+        answer = reader.read(newest["pr_repo_dir"], newest["pr"], stage_chain_pr.timeout_for(None) or 60.0)
+    except Exception as exc:  # noqa: BLE001 - a crash in the reader reads as "cannot tell", never as merged
+        answer = stage_chain_pr.failed(f"reader failed: {type(exc).__name__}")
+    answer = answer if isinstance(answer, dict) else stage_chain_pr.failed("reader gave no answer")
+    if not merged_answer({"event": "poll", "exit": answer.get("exit"), "data": answer.get("data")}):
+        why = answer.get("error") or "it does not read as merged"
+        raise Refusal(USAGE, f"PR {newest['pr']} of {plan_arg} is not confirmed merged: {why}")
+    return newest["pr"]
+
+
+def after_merge_checks(plan_arg: str, chains: list[dict], reader: stage_chain_pr.PrReader) -> tuple[int, int]:
+    """(merged PR, item count) for a by-hand after-merge start, or a Refusal; nothing is written here."""
+    if store.read_mode() != "live":
+        raise Refusal(OBSERVE_MODE, "chaining is not live (mode is observe): nothing created")
+    if store.load_config().get("valid") is not True:
+        raise Refusal(BAD_STATE, "config.json is unreadable or has a bad value: nothing created")
+    start_checks(plan_arg, stage_chain.AFTER_MERGE, chains)
+    found = open_plan(plan_arg, completed_ok=True)
+    if isinstance(found, str):
+        raise Refusal(NO_PLAN, found)
+    try:
+        count = len(plan_parse.after_merge_boxes(found[1]))
+    except Exception as exc:  # noqa: BLE001 - an unreadable plan is "unknown", never "no items"
+        raise Refusal(BAD_STATE, f"the after-merge items of {plan_arg} cannot be read ({type(exc).__name__})") from exc
+    if count < 1:
+        raise Refusal(NOTHING, f"{plan_arg} has no unticked after-merge items: nothing to check")
+    return merged_pr_evidence(plan_arg, chains, reader), count
+
+
+def cmd_after_merge(args: argparse.Namespace, reader: stage_chain_pr.PrReader | None = None) -> int:
+    """`after-merge <repo>/<plan>`: start the after-merge checks by hand for a plan that already merged and has no live
+    chain. Every refusal leaves nothing created."""
+    if stage_chain.AFTER_MERGE_ROWS not in stage_chain.ENABLED_STEPS:
+        return fail(USAGE, "after-merge chaining is not enabled yet")
+    try:
+        bucket, name = stage_result.split_plan_arg(args.plan)
+    except stage_result.Usage as exc:
+        return fail(USAGE, str(exc))
+    if bucket == "stronghold":
+        return fail(USAGE, "after-merge checks do not run for stronghold plans")
+    reader = reader or stage_chain_pr.RealPrReader()
+    try:
+        number, count = after_merge_checks(args.plan, load_all(), reader)  # the PR read happens outside the lock
+        with store.locked():
+            chains = load_all()
+            start_checks(args.plan, stage_chain.AFTER_MERGE, chains)  # an active chain made meanwhile refuses here
+            if store.read_mode() != "live":  # chain-observe typed since the first check
+                raise Refusal(OBSERVE_MODE, "chaining is not live (mode is observe): nothing created")
+            stamp = store.now()
+            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, stage_chain.AFTER_MERGE, False, stamp)
+            chain["after_merge"] = {"pr": number, "since": stamp, "boxes": count}
+            store.save_chain(chain)
+            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": args.plan,
+                                  "from": stage_chain.AFTER_MERGE, "shadow": False, "pr": number, "boxes": count}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    say(f"chain {chain['chain_id']} started for {args.plan}: after-merge checks of PR {number} ({count} item(s)); "
+        "the watcher launches the session within a minute")
+    return OK
+
+
 # ----------------------------------------------------------------------------- resume
 
 def launch_prompt(chain: dict, stage: str, records: dict | None, record_id: str | None = None) -> str:
@@ -864,7 +1170,21 @@ def launch_prompt(chain: dict, stage: str, records: dict | None, record_id: str 
         raise stage_chain_sessions.LaunchRefused("no plain repo directory and branch for the PR this chain follows")
     if stage == "split-pr":
         return split_prompt(chain, records, record_id)
+    if stage == stage_chain.AFTER_MERGE:
+        return after_merge_prompt(chain, plan)
     raise stage_chain_sessions.LaunchRefused(f"no launch prompt exists for {stage} yet")
+
+
+def after_merge_prompt(chain: dict, plan: str) -> str:
+    """`/after-merge <repo>/<plan> --pr <N>`, plus ` --answered` only when the chain saved `after_merge.answered_at`
+    (set by an accepted `chain-resume`, so only the session that follows the user's answer may take the user's word).
+    LaunchRefused when the chain has no merged PR number to name."""
+    state = chain.get("after_merge")
+    state = state if isinstance(state, dict) else {}
+    if not stage_chain.is_int(state.get("pr")) or state["pr"] < 1:
+        raise stage_chain_sessions.LaunchRefused("the chain has no merged PR number for the after-merge stage")
+    suffix = " --answered" if stage_chain.is_int(state.get("answered_at")) else ""
+    return f"/after-merge {plan} --pr {state['pr']}{suffix}"
 
 
 def plan_creator_prompt(chain: dict) -> str:
@@ -903,12 +1223,9 @@ def request_prompt(chain: dict) -> str:
     request = chain["request"]
     topic = request.split("/")[-3]
     plan_file = f"{chain['repo']}/{chain['plan']}.md"
-    if not all(SAFE_ARG.match(part) for part in (repo_dir, plan_file, topic)) or not SAFE_PATH.match(request):
-        raise stage_chain_sessions.LaunchRefused("the repo, plan, topic or request path is not a plain argument")
+    if not all(SAFE_ARG.match(part) for part in (repo_dir, plan_file, topic)):  # the request path was checked by request_problems
+        raise stage_chain_sessions.LaunchRefused("the repo, plan or topic is not a plain argument")
     return f"/plan-creator (repo {repo_dir}) {plan_file} from the request in {request} in topic {topic}"
-
-
-SAFE_PATH = re.compile(r"^/[A-Za-z0-9._/-]+\.md$")
 
 
 def split_prompt(chain: dict, records: dict | None, record_id: str | None) -> str:
@@ -928,7 +1245,7 @@ def split_prompt(chain: dict, records: dict | None, record_id: str | None) -> st
             handoff = str(beside) if beside is not None and beside.is_file() else None
         except Exception:  # noqa: BLE001 - nothing found means the launch is refused below
             handoff = None
-    if isinstance(handoff, str) and SAFE_PATH.match(handoff) and ".." not in handoff:
+    if isinstance(handoff, str) and stage_chain.REQUEST_PATH.match(handoff) and ".." not in handoff:
         if not Path(handoff).is_relative_to(stage_result.plans_dir()):
             raise stage_chain_sessions.LaunchRefused("the handoff file is not under the plans folder")
         return f"/split-pr --pre-pr --handoff {handoff}"
@@ -1292,6 +1609,31 @@ def _pushed_message(chain: dict) -> str | None:
             "(confirming skips this check for the parts already pushed)")
 
 
+def newer_split_record(chain: dict) -> str | None:
+    """Why a `split-pending-idle` launch must not start after all: the earlier split session left a `split-pr` record
+    written at or after the wait began (read again right before the call), which the machine reads as its answer. The
+    wait's start is the one the launch decision saved in the intent. Fails closed: an unreadable record store or a
+    wait without a start time is a reason."""
+    intent = chain.get("intent")
+    pending = intent.get("from_split_pending") if isinstance(intent, dict) else None
+    since = pending.get("since") if isinstance(pending, dict) else None
+    if not stage_chain.is_int(since):
+        return "the wait for the earlier split session has no start time, so no part is started"
+    verdict = check_record(f"{chain['repo']}/{chain['plan']}", "split-pr")
+    status = verdict.get("status")
+    if status == "missing":
+        return None
+    record = verdict.get("record")
+    written = stage_chain.written_at(verdict)
+    if written is None:
+        return "the split-pr records could not be checked right before the launch"
+    if isinstance(record, dict) and record.get("record_id") in chain.get("used", {}):
+        return None  # a record this chain already acted on is history
+    if written >= since or stage_chain.split_gap_record(chain, verdict, pending.get("pr"), intent.get("from_link_since")):
+        return "the earlier split session left a new result just before the launch; the chain reads it first"
+    return None
+
+
 def _split_called_off(chain: dict, why: str, stamp: int) -> dict:
     """A merge launch called off at the last moment: the chain goes back to watching the PR and reads it again at once,
     so the machine decides afresh (it may now be `continued` by the user's session) instead of launching late."""
@@ -1366,13 +1708,18 @@ def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Ses
     except Exception as exc:  # noqa: BLE001 - nothing was started yet
         return _called_off(chain, f"sessions could not be listed ({type(exc).__name__})", stamp)
     if action["type"] == "launch" and action["stage"] == "split-pr" \
-            and action.get("observation") in ("pr-merged-split", "user-resume"):
+            and action.get("observation") in ("pr-merged-split", "split-pending-idle", "user-resume"):
         # the sessions and the manifest are read again right before the call: the user may have carried on by hand, or
         # another session may have opened the next part, since the decision
-        merge = action.get("observation") == "pr-merged-split"
+        merge = action.get("observation") in ("pr-merged-split", "split-pending-idle")
         pushed = pushed_other_part(chain)
         if pushed:
             return stage_chain.stop_split(chain, pushed, stamp)
+        if action.get("observation") == "split-pending-idle" \
+                or (merge and isinstance((chain.get("intent") or {}).get("from_split_pending"), dict)):
+            newer = newer_split_record(chain)
+            if newer:
+                return _called_off(chain, newer, stamp)
         gate = split_gate(chain, adapter, listing, stamp, action.get("caller"))
         if gate["kind"] == "stop":
             try:
@@ -1538,10 +1885,22 @@ def cmd_resume(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions 
             stamp = store.now()
             listing = safe_list(adapter)
             obs = build_observations(chain, chains, stamp, listing=listing, step_gate=step_gate, resuming=True)
+            waiting = None
             if chain["state"] == "parked":
-                obs["conversation"] = conversation_observation(chain, adapter)
+                obs["conversation"] = conversation_observation(chain.get("parked_session"), adapter)
                 obs["confirmed"] = bool(getattr(args, "confirm", False))
+            else:
+                waiting = stage_chain.waiting_session(chain)  # its stage's own question; the session may be retired
+                if waiting is not None:
+                    obs["session_gone"] = stage_chain_sessions.waiting_session_gone(chain, listing)
+                    if obs["session_gone"] is True:
+                        obs["conversation"] = conversation_observation(waiting[1], adapter)
             decision = stage_chain.user_resume(chain, obs, stamp, store.load_config())
+            if waiting is not None and obs.get("conversation", {}).get("found") is not True \
+                    and obs.get("session_gone") is True and any(a.get("type") == "launch" for a in decision.launches):
+                print(f"stage-chain: the {waiting[0]} conversation cannot be reopened (it is gone or could not be "
+                      f"checked); starting {waiting[0]} fresh instead. To ask yourself: "
+                      f"{stage_chain.stage_command(chain, waiting[0])}", file=sys.stderr)
             if decision.chain is None or decision.held:
                 return fail(NOTHING, decision.message or decision.held or "nothing to resume")
             working = busy_in_own_session(chain, listing) if decision.launches else None
@@ -1773,9 +2132,9 @@ def execute_park(chain: dict, action: dict, adapter: stage_chain_sessions.Sessio
     return new
 
 
-def conversation_observation(chain: dict, adapter: stage_chain_sessions.Sessions) -> dict:
-    """Whether the conversation a parked chain would resume still exists: {"found": True|False|None}."""
-    sid = chain.get("parked_session")
+def conversation_observation(sid: object, adapter: stage_chain_sessions.Sessions) -> dict:
+    """Whether the conversation of session `sid` (a parked chain's, or a retired stage's) still exists:
+    {"found": True|False|None}."""
     if not isinstance(sid, str):
         return {"found": False}
     try:
@@ -1845,6 +2204,24 @@ def merged_answer(poll: object) -> bool:
         and data.get("state") == "MERGED" and bool(data.get("merged_at"))
 
 
+def refresh_gone_reminder(chain: dict, listing: list[dict] | None, stamp: int) -> bool:
+    """A chain stopped on its stage's question whose session was closed: its open needs-you notice (same episode) now names
+    `chain-resume` instead of "its chat", in place, so nothing new is sent and the reminder count stays. Only for a chain
+    that waits on a session (which already means no pending intent). A failure never stops the chain; logged like
+    `enqueue_alerts`. True when the notice was rewritten."""
+    if chain.get("link") not in stage_chain.GONE_LINE_STAGES or stage_chain.waiting_session(chain) is None \
+            or stage_chain_sessions.waiting_session_gone(chain, listing) is not True:
+        return False  # a plan-creator chain keeps its own text (as `next_action` does)
+    try:
+        return alerts.refresh_needs_you(chain, stage_chain.gone_notice(chain), stage_chain.resume_command(chain))
+    except Exception as exc:  # noqa: BLE001
+        text = f"outbox not refreshed: {type(exc).__name__}: {alerts.URL_RE.sub('link', stage_result.mask(' '.join(str(exc).split())))[:120]}"
+        if store.should_log("outbox", text, stamp):
+            print(f"stage-chain: {text}", file=sys.stderr)
+            store.append_events_quietly([{"ts": stamp, "event": "outbox-error", "error": text}])
+        return False
+
+
 def tick_chain(chain: dict, chains: list[dict], adapter: stage_chain_sessions.Sessions, listing: list[dict] | None,
                capacity: object, boot: str | None, stamp: int, config: dict, deadline: float,
                poll: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None) -> dict:
@@ -1855,6 +2232,7 @@ def tick_chain(chain: dict, chains: list[dict], adapter: stage_chain_sessions.Se
     chain = reconcile_intent(chain, listing, stamp, events)
     if chain is not original:
         store.save_chain(chain)
+    refresh_gone_reminder(chain, listing, stamp)
     if chain["intent"] is not None and chain["intent"].get("phase") in ("launching", "launched"):
         store.save_chain(chain)
         store.append_events(events)
@@ -1862,10 +2240,18 @@ def tick_chain(chain: dict, chains: list[dict], adapter: stage_chain_sessions.Se
     obs = build_observations(chain, chains, stamp, listing=listing, capacity=capacity, step_gate=step_gate)
     obs["session"], watch = session_observation(chain, listing, stamp, boot)
     attach_session_facts(obs["session"], chain, adapter)
+    intent = chain["intent"]
+    if isinstance(intent, dict) and intent.get("phase") == "queued" and intent.get("kind") == "resume" \
+            and isinstance(intent.get("resume"), dict) and intent["resume"].get("ask_again") is True:
+        # a queued ask-again resume: is its session still ended right now (this tick's own listing)? a revived one is not
+        obs["resume_ended"] = stage_chain_sessions.session_ended(listing, intent["resume"].get("session_id"))
     obs["pr"] = poll
     answer = poll.get("data") if isinstance(poll, dict) else None
     if chain.get("state") == "waiting-merge" and stage_chain.is_split(chain) and merged_answer(poll):
         obs["split_gate"] = split_gate(chain, adapter, listing, stamp)  # only when a part has just been seen merged
+    elif chain.get("state") in stage_chain.WATCHING and stage_chain.is_split(chain) \
+            and stage_chain.split_pending_of(chain) is not None:
+        obs["split_gate"] = split_gate(chain, adapter, listing, stamp)  # the merge is already known: no PR read
     if chain.get("state") == "waiting-merge" and poll is not None and not (isinstance(answer, dict) and answer.get("ready") is True):
         held = fixer_hold(chain, listing)  # only a PR that is not ready can get a fixer: a ready one costs no git reads
         # (unknown counts as busy: fail closed)
@@ -2910,6 +3296,10 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("show", "cancel", "resume"):
         sub.add_parser(name).add_argument("ref")
     sub.choices["resume"].add_argument("--confirm", action="store_true")
+    leave = sub.add_parser("leave")
+    leave.add_argument("ref")
+    leave.add_argument("--reason", default=None, help="one line (1 to 200 characters) written beside each item left")
+    sub.add_parser("after-merge").add_argument("plan")
     off = sub.add_parser("off")
     off.add_argument("--stop", action="store_true")
     sub.add_parser("on")
@@ -2931,6 +3321,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 COMMANDS = {"start": cmd_start, "plan": cmd_plan, "ls": cmd_ls, "show": cmd_show, "cancel": cmd_cancel, "resume": cmd_resume,
+            "leave": cmd_leave, "after-merge": cmd_after_merge,
             "off": cmd_off, "on": cmd_on, "mode": cmd_mode, "live": cmd_live, "observe": cmd_observe,
             "policy": cmd_policy, "tick": cmd_tick, "test-alert": cmd_test_alert, "deadman": cmd_deadman,
             "status": cmd_status, "env-names": cmd_env_names, "window-open": cmd_window_open}

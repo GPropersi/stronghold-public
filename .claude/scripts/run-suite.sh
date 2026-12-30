@@ -24,7 +24,8 @@
 # allowlist, the VAR=value-only argument rule and the stronghold-root jail keep that narrow.
 #
 # Env (test seams): RUN_SUITE_OUT_DIR (output dir), RUN_SUITE_ROOT (jail root, default: the stronghold),
-#   RUN_SUITE_MEM_NEED (hostq --mem-need for queued test targets, default 2G)
+#   RUN_SUITE_MEM_NEED (hostq --mem-need for queued test targets, default 2G; a full scripts-test run with no
+#   PATTERN=/K= argument defaults to FULL_SCRIPTS_TEST_MEM_NEED below; an explicit value always wins)
 # Exit: make's exit code (75 = still queued; 90 = too big alone, a host-pressure STOP) | 2 usage/refused | 3 branch mismatch
 set -uo pipefail
 
@@ -32,6 +33,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 STRONGHOLD="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ROOT="${RUN_SUITE_ROOT:-$STRONGHOLD}"
 OUT_DIR="${RUN_SUITE_OUT_DIR:-/tmp/claude}"
+# Admission need of a full parallel scripts-test run (the runner auto-picks the worker count, up to 6 and capped at cpu_count//2). Measured hostq peak 2026-12-29: 508M
+# (scripts-check path: 886M); peak + 512M rounds up to 1G, so the 2G default already covers it with margin and the
+# need stays 2G (never below the global default). Re-measure and raise it if the suite's peak grows.
+FULL_SCRIPTS_TEST_MEM_NEED="2G"
 
 die() {
   echo "run-suite.sh: $1" >&2
@@ -112,7 +117,16 @@ queue=()
 hostq_bin="${RUN_SUITE_HOSTQ-$(dirname "${BASH_SOURCE[0]}")/hostq.sh}"
 if printf '%s' "$target" | grep -Eq '^([A-Za-z0-9_]+-)*(test|tests|e2e|integration)(-[A-Za-z0-9_]+)*$' \
   && [ -n "$hostq_bin" ] && [ -x "$hostq_bin" ]; then
-  queue=("$hostq_bin" run --label "run-suite $slug $target" --weight 1 --mem-need "${RUN_SUITE_MEM_NEED:-2G}" --)
+  # Default need is 2G; a FULL scripts-test run (no PATTERN=/K= argument) runs the whole parallel suite and needs
+  # the measured peak plus margin (stronghold-test-suite-speed step 4). An explicit RUN_SUITE_MEM_NEED always wins.
+  default_need="2G"
+  if [ "$target" = "scripts-test" ]; then
+    default_need="$FULL_SCRIPTS_TEST_MEM_NEED"
+    for arg in "$@"; do
+      case "$arg" in PATTERN=* | K=*) default_need="2G" ;; esac
+    done
+  fi
+  queue=("$hostq_bin" run --label "run-suite $slug $target" --weight 1 --mem-need "${RUN_SUITE_MEM_NEED:-$default_need}" --)
 fi
 # Non-test targets (lint, build, typecheck) run under a hard memory cap (capped.sh, which also queues them in
 # hostq inline); test targets are capped by hostq.

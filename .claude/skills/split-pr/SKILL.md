@@ -111,7 +111,7 @@ interactive approval *every time it runs*, dozens of times across N parts. So:
 
 ## Workflow
 
-Every ending of this skill (a STOP and report, a declined split, the finished split) goes to 6f for its result record, once the plan file is known.
+Every ending of this skill (a STOP and report, a declined split, the finished split) goes to 6f for its result record, once the plan file is known. That includes a rerun on an already fully merged split (every manifest row `merged`, 6a-6d already done): it skips straight to 6f and writes the record, never ending silently.
 
 ### 1. Preconditions and provenance capture
 
@@ -315,7 +315,7 @@ the user must see **here**, not discover after the first merge. Last in the list
 **operator checklist** as a final non-PR entry, **R — manual rollout**: every unticked box whose text
 starts `(manual` (any qualifier) or `(post-merge)`, from
 `grep -n -E '^[[:space:]]*- \[ \] \((manual|post-merge)' <plan-file>` (one line per item; say `none`
-when it prints nothing). R has no branch and no PR; Step 6d walks it after the last part merges.
+when it prints nothing). R has no branch and no PR; Step 6d walks it after the last part merges, except `(manual, post-merge)` after-merge boxes, which it hands to the chain's after-merge stage.
 *Why:* the birthdays split merged all five PRs while Step 13's secrets and host-install items sat
 unread in the plan, and both surfaced later as production failures. Options: **accept** / **adjust the
 boundaries** (re-run 2b with the correction) / **abort**. **Never cut a branch before acceptance.**
@@ -527,12 +527,12 @@ does not persist in a subagent.
   Step 11 (`SendUserFile` first; when absent, print the `<plan-dir>/screenshots/` path instead) **before**
   the hand-back. **Reuse approved images, without asking:** when the user already approved images of the
   unsplit branch that show this part's states, and nothing visible changed since that approval, send those
-  again instead of capturing, and write `--screenshots "missing:reused the images approved at <sha>"` (never
+  again instead of capturing, and write `--screenshots "reused:<plans-relative screenshots folder> approved at <sha>"` (never
   `captured`: the writer refuses images older than the head commit). A state the approved images do not show,
   or a visible change since, needs a fresh capture. For `no` the status is `not-ui`. The user's own `/git-push` was the go-ahead for the
   split, so no second wait is added. Then write the part's `waiting-merge` record (the command is in 6f's
   per-part bullet), as its own Bash call, once the PR is open and green and its manifest row is `pushed`.
-  A part judged `yes` or `unsure` never gets this record without `captured` or `missing:<reason>` (the
+  A part judged `yes` or `unsure` never gets this record without `captured`, `reused:<where>` or `missing:<reason>` (the
   writer refuses it). The record binds to the part branch and the PR head. A failed write changes
   nothing else; no record means a chain stops, never that it continues.
 - **5h. Check the record, then hand back to the user for the merge.** With a plan file, first run
@@ -550,7 +550,7 @@ does not persist in a subagent.
   stop-and-report rule when neither a changed SHA nor an explicit "nothing to commit" holds. §9.
 - **5j. Hardening part (HP) — the final PR, whenever `<plan-dir>/split/flakes.md` is non-empty.** A
   flake found by any gate or CI run of any part (see 4d) is fixed here, never left for "a follow-up".
-  Once the last original part is merged and confirmed, add an `HP` row to the manifest (`status:
+  Once the last original part is merged and confirmed, add an `HP` row as the manifest's last row (`status:
   planned`, `plan-steps: none (flake hardening)`, branch `split/<topic>-hp-flake-hardening`), cut it
   fresh from the updated `origin/<default-branch>` (5a), and have one subagent fix every logged flake at
   its root cause (explicit readiness wait or deterministic interaction; a timeout bump only when
@@ -588,7 +588,7 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   Then close out the manifest and finish the plan's own bookkeeping, **when every plan step is verifiably
   done** (never assume): tick a "split the PR" to-do the plan carries (this split fulfils it), set
   `finished: true` **in the plan's `## Status` section** (the line the lifecycle reads, never a new
-  frontmatter key; only after 6d leaves no unticked, undeferred manual item), and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
+  frontmatter key; only after 6d leaves no unticked, undeferred manual item other than the after-merge boxes it hands to the chain), and drop a `worktree:` frontmatter key whose worktree `make wt-rm` removed. Then
   close the topic by which kind of plan it is:
   - **A phase of a master plan:** run `make plan-reconcile REPO=<repo-dir> MERGED=1`
     (it ticks the step's boxes and writes `merged — PRs #A–#B (date, sha)`; a plan not yet `finished: true`
@@ -600,31 +600,42 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
 
   Finally **sync** via 1g's five-call sequence. §3-§4.
 - **6d. Walk the manual rollout (R) before reporting the split done.** Rerun 2d's `grep` on the plan
-  (it is the source of truth; the manifest's `## Manual rollout` section is only the index). Take the
-  items in plan order:
-  - **Run it yourself** when it is a read-only check, or a non-destructive host command the repo's
+  (it is the source of truth for R; the manifest's `## Manual rollout` section is only the index), then take
+  the after-merge boxes out of it (next bullet) and walk the rest in plan order:
+  - **Hand an after-merge box to the chain; never run or ask it here.** An after-merge box is exactly what
+    `plan_parse.after_merge_boxes` returns: an unticked box whose text starts `(manual, post-merge)` and that is
+    not `[ci:]`. A bare `(post-merge)` box or a `[ci:]` box is not one (plan-status.sh lists no ids and counts
+    both as held; judge each line by this rule, never by 2d's looser `grep`). The
+    after-merge stage does them after the last part merges, so 6d does not run them, ask about them or tick
+    them. List each in the hand-back as `left for the after-merge stage: step N: <item>`.
+  - **Run it yourself** (any other R item) when it is a read-only check, or a non-destructive host command the repo's
     standing rules let you run.
-  - **Ask via `AskUserQuestion`** for anything only the user can do or must approve: secrets and
+  - **Ask via `AskUserQuestion`** (any other R item) for anything only the user can do or must approve: secrets and
     tokens (always ask before any is set), admin-UI approvals, phone or visual checks, destructive
     commands.
   - **Tick the plan box only with evidence** (command output, a run URL, the user's confirmation),
     citing it on the item. This is the one plan-checkbox edit §3 allows. An item the user postpones
     becomes `- [~]` only with their agreement.
-  - Sync, write the 6f result record, then hand back with every item still open listed as `waiting on you: step N: <item>`.
-    The plan is not `finished: true` while any R item is unticked and not deferred.
+  - Sync, write the 6f result record, then hand back with every item still open listed as `waiting on you: step N: <item>`
+    and every after-merge box as `left for the after-merge stage: step N: <item>`. When any after-merge box is
+    left and no chain runs this split (2d's `stage-chain.sh policy` exits 1), the hand-back also prints
+    `/after-merge <repo>/<plan-name> --pr <last part PR>` to run by hand, since a manual `/split-pr` has no one else
+    to start the stage; with a chain, the `split-complete` record starts it and nothing is printed.
+    The plan is not `finished: true` while any R item other than an after-merge box is unticked and not deferred.
 - **6e. Warn about the one-PR assumptions** when handing back: parts go strictly **one at a time** (one
   fixed-name topic `tmp/`, shared and wiped); `/pr-review` usually lands on a picker where **"Skip plan
   conformance"** is right, and flags every step missed if a plan *is* resolved; `/git-push`'s
   plan-`branch:` prompt gets **"push anyway and update `branch:`"**. Fix: a tracked companion. §5-§6.
 
 - **6f. Result record (after 6d's final sync, just before the hand-back text; also the one place every other ending of this skill is recorded).** The record is written after the sync so it also proves the sync finished. Manual runs write it too; it does nothing without a chain. Run it as its own Bash call, with `<repo>` the `Plans bucket` value and `<plan-name>` the basename of the plan file resolved in 1a. Write the one that matches how the run ended:
-  - **Every part merged and Step 6 finished with no manual-rollout item left waiting on the user:**
+  - **A rerun on a fully merged, already closed-out split** (every manifest row `merged`, 6a-6d already done): skip to 6f and write the record with `--result split-complete` using the same command below (or `needs-user` when non-after-merge items remain), exactly as 6f decides; never end without a record when a plan file exists. Exit 7 (downgraded to blocked because a row is not merged) is relayed as today.
+  - **Every part merged and Step 6 finished with no manual-rollout item left waiting on the user** (after-merge boxes handed to the chain by 6d do not count: only they left means this case, so the chain launches the after-merge stage):
 
     ```
     ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result split-complete --plan <repo>/<plan-name> --reason "<one line: every part merged and closed out>" --open-items 0
     ```
 
-  - **Step 6 finished but 6d left `<N>` items `waiting on you`** (a `split-complete` record cannot carry open items):
+  - **Step 6 finished but 6d left `<N>` items `waiting on you`** (`<N>` counts only the items that are not after-merge boxes; a `split-complete` record cannot carry open items):
 
     ```
     ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result needs-user --plan <repo>/<plan-name> --reason "<one line: N manual rollout items wait on the user>" --open-items <N>
@@ -639,7 +650,7 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   - **A part that is green and waits for its merge** (written by 5h-ui for every part, in manual splits too, never at the end of the skill; `<part>` is the manifest row's part and the row's `status` is already `pushed`):
 
     ```
-    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result waiting-merge --plan <repo>/<plan-name> --reason "<one line: part N of M is green and waits for the merge>" --pr <part-PR#> --part <part> --ui-change <yes|no|unsure> --ui-reason "<the one-line reason>" --screenshots "<captured|not-ui|missing:reason>"
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result waiting-merge --plan <repo>/<plan-name> --reason "<one line: part N of M is green and waits for the merge>" --pr <part-PR#> --part <part> --ui-change <yes|no|unsure> --ui-reason "<the one-line reason>" --screenshots "<captured|not-ui|missing:reason|reused:where>"
     ```
 
   - **Any STOP and report** (a failed check, a red local gate, a sync SHA mismatch, the union invariant not holding, CI not green, a missing seam key) once the plan file is known:

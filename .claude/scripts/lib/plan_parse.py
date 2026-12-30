@@ -11,6 +11,7 @@ CLI: python3 plan_parse.py <plan.md>  prints a JSON summary.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
+from typing import NamedTuple
 
 STEP_RE = re.compile(r"^###[ \t]+(?:Step[ \t]+)?([0-9]+)[.:)][ \t]+(.*)$")
 LETTERED_STEP_RE = re.compile(r"^###[ \t]+(?:Step[ \t]+)?([0-9]+[a-z])[.:)][ \t]+(.*)$")
@@ -43,7 +45,15 @@ SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 MANUAL_TAG_RE = re.compile(r"^\(manual,[ \t]*post-merge\)")
 POST_TAG_RE = re.compile(r"^\(post-merge\)")
 CI_TAG_RE = re.compile(r"^\(post-merge\)[ \t]*\[ci:[ \t]*([^\]]+?)[ \t]*\]")  # the CI step that proves the item
+# Any `[ci:]`-tagged post-merge box, plain or manual: only the PR's own CI proves it, so it is never an after-merge item.
+CI_TAG_ANY_RE = re.compile(r"^\((?:manual,[ \t]*)?post-merge\)[ \t]*\[ci:")
 STATES = ("open", "completed")
+
+
+class AfterBox(NamedTuple):
+    box_id: str  # `<step label>:<n>` or `stray:<n>`; n counts the step's after-merge boxes, ticked or not
+    step: str | None  # the step label (`8`), None for a stray box
+    text: str
 
 
 @dataclass
@@ -120,6 +130,50 @@ def ci_steps(doc: PlanDoc) -> list[str]:
     found = [CI_TAG_RE.match(b.text) for b in [*doc.stray_boxes, *(b for step in doc.steps for b in step.boxes)]
              if b.state == "post-merge"]
     return list(dict.fromkeys(match.group(1) for match in found if match))
+
+
+def is_after_merge_text(text: str) -> bool:
+    """True for a `(manual, post-merge)` box text that no CI step proves, whatever the box's tick state.
+
+    A plain `(post-merge)` box is not one: `plan_lifecycle.convert_post_merge` ticks those during reconcile --merged.
+    """
+    return bool(MANUAL_TAG_RE.match(text)) and not CI_TAG_ANY_RE.match(text)
+
+
+def after_merge_entries(doc: PlanDoc) -> list[tuple[str, Box]]:
+    """Every after-merge box with its stable id, in plan order, whatever its state (ticked and deferred included)."""
+    found: list[tuple[str, Box]] = []
+    for step in doc.steps:
+        count = 0
+        for box in step.boxes:
+            if is_after_merge_text(box.text):
+                count += 1
+                found.append((f"{step.n}:{count}", box))
+    count = 0
+    for box in doc.stray_boxes:
+        if is_after_merge_text(box.text):
+            count += 1
+            found.append((f"stray:{count}", box))
+    return sorted(found, key=lambda pair: pair[1].line)
+
+
+def after_merge_boxes(doc: PlanDoc) -> list[AfterBox]:
+    """The unticked `(manual, post-merge)` boxes (step and stray) that still wait for the after-merge stage."""
+    return [
+        AfterBox(box_id, None if box_id.startswith("stray:") else box_id.split(":", 1)[0], box.text)
+        for box_id, box in after_merge_entries(doc)
+        if box.state == "manual-post-merge"
+    ]
+
+
+def after_merge_boxes_sha(doc: PlanDoc) -> str:
+    """sha256 hex of the after-merge box set (id, mark and full text of each, any state), in plan order.
+
+    The one value both the record writer and the record checker compute: a tick, edit or leave of an after-merge box
+    changes it; nothing else in the plan does. No boxes gives the sha of the empty string.
+    """
+    rows = "".join(f"{box_id}\t[{box.checkbox.lower()}]\t{box.text}\n" for box_id, box in after_merge_entries(doc))
+    return hashlib.sha256(rows.encode("utf-8")).hexdigest()
 
 
 def _issue(raw: str | None) -> int | str | None:
