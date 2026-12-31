@@ -13,8 +13,10 @@
 #                      create-ahead  `git checkout -b` allowed only on the default branch when it
 #                                    is ahead of origin/<default> (the confirm-gated /git-push
 #                                    exception); an unresolvable count is 0, so it is denied
-#                    The stronghold (judged on the resolved toplevel, so a subdirectory counts)
-#                    works directly on main and is exempt.
+#                    The stronghold (judged on the resolved toplevel, so a subdirectory counts):
+#                    its primary clone (~/code) stays on main, so every checkout/switch there is
+#                    denied except `git checkout|switch main` (`git branch <name>` and
+#                    `git worktree add` stay allowed); its linked worktrees are exempt.
 #
 # Fails OPEN (exit 0, no output) on a missing jq/python3, an unparsable payload, an absent or
 # unknown tool_name, or an unresolvable directory: a guard must never block on its own error.
@@ -71,7 +73,20 @@ while IFS= read -r item; do
 
   top=$(repo_toplevel "$target") || continue
   # The stronghold is judged on the resolved checkout, not the raw cwd (a subdirectory cwd).
-  is_stronghold_root "$top" && continue
+  # A stronghold linked worktree stays exempt (it is where stronghold code is built). The primary
+  # clone (~/code itself) stays on main: only its checkout/switch forms are denied below;
+  # `git branch <name>` and `git worktree add` stay allowed there.
+  if is_stronghold_root "$top"; then
+    repo_is_linked_worktree "$top" && continue
+    case "$hint" in
+      "git checkout"*|"git switch"*) ;;
+      *) continue ;;
+    esac
+    if [ "$form" = "default-ok" ] && [ "$name" = "main" ]; then
+      continue
+    fi
+    emit_deny "branch-switching: \`$hint\` is blocked in ~/code: ~/code stays on main: use \`make wt-new REPO=stronghold BRANCH=stronghold/<topic>\` from ~/code (its own Bash call) and work in that worktree. To restore files use \`git checkout -- <path>\`. \`git checkout main\` is allowed."
+  fi
 
   default_branch=$(seam_first_token "$top/CLAUDE.md" 'Default branch' 2>/dev/null)
   [ -n "$default_branch" ] || default_branch="main"

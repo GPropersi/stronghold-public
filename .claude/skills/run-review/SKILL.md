@@ -185,9 +185,9 @@ After the execution loop finishes (all review items resolved) and the completion
 
 - Run `.claude/scripts/stronghold-sync.sh "<MESSAGE>"` — it is declared in `sandbox.excludedCommands`, so it runs unsandboxed for the SSH push automatically. Do **not** pass `dangerouslyDisableSandbox` (the DDS flag forces an un-suppressible permission prompt; the exclusion achieves the same unsandboxed run silently).
 - `<MESSAGE>` = `plans(<repo>): run-review <review-name> tracking update` — fill in the resolved `<repo>` (the `Plans bucket` value) and the `<review-name>` run this session.
-- The script operates on the stronghold (`~/code`) regardless of your current working directory, stages only `plans/ changelog/ .claude/ CLAUDE.md` etc. (never a blanket add), and **skips cleanly if nothing changed** — so it is always safe to call even if this run wrote nothing to the stronghold.
+- The script operates on the stronghold (`~/code`) regardless of your current working directory, stages only docs paths (`plans/ changelog/ misc/*.md`, root `*.md` except `CLAUDE.md`; never a blanket add; it lists changed code it leaves behind), and **skips cleanly if nothing changed** — so it is always safe to call even if this run wrote nothing to the stronghold.
 - This runs **once at the very end**, not per item. Each delegated `/next-step-taker` may itself call this same sync as its own final step; because the script is idempotent (it skips when nothing is staged), that redundancy is intentional and this end-of-run call is a cheap no-op if the per-item syncs already pushed everything.
-- Do NOT open a PR or feature branch for this — the stronghold pushes direct to `main`. (This syncs only the stronghold; the sub-repo code changes committed during the run keep their own normal git-commit/git-push/PR flow.)
+- Do NOT open a PR or feature branch for this — the docs sync pushes direct to `main` (stronghold code lands through `/git-push stronghold:<branch>`). (This syncs only the stronghold; the sub-repo code changes committed during the run keep their own normal git-commit/git-push/PR flow.)
 
 ## Key Differences from Related Skills
 

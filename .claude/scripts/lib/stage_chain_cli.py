@@ -29,6 +29,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 LIB_DIR = Path(__file__).resolve().parent
@@ -39,6 +40,8 @@ import plan_parse  # noqa: E402
 import push_gate  # noqa: E402
 import stage_chain  # noqa: E402
 import stage_chain_alerts as alerts  # noqa: E402
+import stage_chain_background  # noqa: E402
+import stage_chain_landing as landing  # noqa: E402
 import stage_chain_master as masters  # noqa: E402
 import stage_chain_pr  # noqa: E402
 import stage_chain_sessions  # noqa: E402
@@ -47,6 +50,7 @@ import stage_chain_store as store  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
 import stage_chain_world as world  # noqa: E402
 import stage_result  # noqa: E402
+import stronghold_landed  # noqa: E402
 from stage_chain_text import (  # noqa: E402,F401  (moved; same names)
     age,
     master_next_action,
@@ -219,7 +223,24 @@ def _observations(chain: dict, chains: list[dict], stamp: int, listing: list[dic
     }
     if chain["repo"] != "stronghold" and chain["state"] not in stage_chain.TERMINAL:
         obs["after_merge"] = after_merge_observation(chain)  # every path that builds an observation gets it
+    elif chain["state"] not in stage_chain.TERMINAL:
+        obs["stronghold_after_merge"] = stronghold_after_merge(chain)  # only counted: the stage itself never starts
     return obs
+
+
+def stronghold_after_merge(chain: dict) -> dict:
+    """{"count", "error"}: unticked after-merge boxes of a stronghold plan, for the finished notice. Only
+    `(manual, post-merge)` boxes are after-merge entries (a plain `(post-merge)` box is ticked by the reconciler and
+    never counted). An unreadable plan is `count None`, never zero."""
+    found = open_plan(f"{chain['repo']}/{chain['plan']}", completed_ok=True)
+    if isinstance(found, str):
+        return {"count": None, "error": found}
+    try:
+        count = sum(1 for _id, box in plan_parse.after_merge_entries(found[1])
+                    if box.state in ("post-merge", "manual-post-merge"))
+    except Exception as exc:  # noqa: BLE001 - an unreadable plan is "unknown", never "no items"
+        return {"count": None, "error": f"after-merge boxes unreadable: {type(exc).__name__}"}
+    return {"count": count, "error": None}
 
 
 def after_merge_observation(chain: dict) -> dict:
@@ -691,14 +712,53 @@ def master_row(run: dict, stamp: int) -> tuple[str, ...]:
             master_next_action(run))
 
 
-def gone_facts(chains: list[dict], adapter: stage_chain_sessions.Sessions | None) -> dict[str, bool | None]:
-    """`chain_id -> waiting_session_gone` for the chains stopped on their stage's own question, from ONE session listing.
-    No such chain: no listing at all. An unreadable listing gives None for each (today's text)."""
+def stop_listing(chains: list[dict], adapter: stage_chain_sessions.Sessions | None) -> list[dict] | None:
+    """The ONE session listing `chain-ls`/`chain-show` read for every stopped chain whose line depends on its session
+    (`gone_facts`, `resume_facts_of`). No such chain: no listing at all. An unreadable listing is None."""
+    if not any(stage_chain.waiting_session(chain) is not None or (
+            chain.get("state") in ("needs-user", "blocked") and stage_chain.resume_subject(chain) is not None)
+            for chain in chains):
+        return None
+    return safe_list(adapter or stage_chain_sessions.RealSessions())
+
+
+def gone_facts(chains: list[dict], adapter: stage_chain_sessions.Sessions | None,
+               listing: object = _UNSET) -> dict[str, bool | None]:
+    """`chain_id -> waiting_session_gone` for the chains stopped on their stage's own question, from ONE session listing
+    (`stop_listing`; read here when the caller passes none). No such chain: no listing at all. An unreadable listing gives
+    None for each (today's text)."""
     waiting = [chain for chain in chains if stage_chain.waiting_session(chain) is not None]
     if not waiting:
         return {}
-    listing = safe_list(adapter or stage_chain_sessions.RealSessions())
+    if listing is _UNSET:
+        listing = safe_list(adapter or stage_chain_sessions.RealSessions())
     return {chain["chain_id"]: stage_chain_sessions.waiting_session_gone(chain, listing) for chain in waiting}
+
+
+def resume_facts(chain: dict, subject: str, listing: list[dict] | None, adapter: stage_chain_sessions.Sessions,
+                 stamp: int) -> dict:
+    """`session_facts` of the session `chain-resume` would act on, read-only (the chain's saved watch is used and the new one
+    discarded). An ended session also gets its conversation read: `reopen` needs to know it is still there."""
+    facts = session_facts(chain, listing, adapter, stamp, subject)
+    if facts.get("session_gone") is True and facts["conversation"].get("found") is not True:
+        facts["conversation"] = conversation_observation(subject, adapter)
+    return facts
+
+
+def resume_facts_of(chains: list[dict], adapter: stage_chain_sessions.Sessions | None,
+                    listing: object = _UNSET) -> dict[str, dict]:
+    """`chain_id -> session facts` for the chains whose `next:` line depends on their session (one listing for all, the
+    caller's `stop_listing`). No such chain: no listing. An unreadable listing gives facts that read `unread`."""
+    wanted = [(chain, stage_chain.resume_subject(chain)) for chain in chains
+              if chain.get("state") in ("needs-user", "blocked")]
+    wanted = [(chain, subject) for chain, subject in wanted if subject is not None]
+    if not wanted:
+        return {}
+    real = adapter or stage_chain_sessions.RealSessions()
+    if listing is _UNSET:
+        listing = safe_list(real)
+    stamp = store.now()
+    return {chain["chain_id"]: resume_facts(chain, subject, listing, real, stamp) for chain, subject in wanted}
 
 
 def cmd_ls(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | None = None) -> int:
@@ -722,12 +782,14 @@ def cmd_ls(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | No
         return OK
     rows = [("ID", "PLAN", "STATE", "AGE", "WAITING", "SESSION", "NEXT")]
     listed = [(run["created_at"], run["master_id"], master_row(run, stamp)) for run in runs]
-    gone = gone_facts(chains, adapter)
+    listing = stop_listing(chains, adapter)
+    gone = gone_facts(chains, adapter, listing)
+    session_of = resume_facts_of(chains, adapter, listing)
     for chain in chains:
         listed.append((chain["created_at"], chain["chain_id"],
                        (chain["chain_id"], f"{chain['repo']}/{chain['plan']}", chain["state"],
                         age(stamp - chain["state_since"]), (chain["reason"] or "-")[:60], last_session_name(chain),
-                        next_action(chain, gone.get(chain["chain_id"])))))
+                        next_action(chain, gone.get(chain["chain_id"]), session_of.get(chain["chain_id"])))))
     rows += [row for _created, _id, row in sorted(listed, key=lambda item: item[:2])]
     widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
     for row in rows:
@@ -774,7 +836,9 @@ def cmd_show(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | 
     except Refusal as exc:
         return fail(exc.code, str(exc))
     say(stage_chain.dumps(chain).rstrip())
-    say("next: " + next_action(chain, gone_facts([chain], adapter).get(chain["chain_id"])))
+    listing = stop_listing([chain], adapter)
+    say("next: " + next_action(chain, gone_facts([chain], adapter, listing).get(chain["chain_id"]),
+                               resume_facts_of([chain], adapter, listing).get(chain["chain_id"])))
     if unconfirmed_launch(chain):
         say("NOTE: " + intent_advice(chain))
     if chain["repo"] != "stronghold" and (isinstance(chain.get("after_merge"), dict)
@@ -809,6 +873,8 @@ def mark_cancelled(chain: dict, stamp: int) -> str:
     was = chain["state"]
     chain.update(state="cancelled", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
                  reason="cancelled by the user", held_state=None)
+    for key in stage_chain.RETRY_KEYS:  # no retry outlives its chain
+        chain.pop(key, None)
     return was
 
 
@@ -908,15 +974,17 @@ def stamped() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def run_call(what: str, argv: list[str], timeout: float, cwd: Path) -> dict:
+def run_call(what: str, argv: list[str], timeout: float, cwd: Path,
+             env_for_limit: Callable[[float], dict[str, str]] | None = None) -> dict:
     """One external call in its own process group with a hard timeout (a hung child is killed with its group), logged
-    with its result code and duration. Returns {"code", "error"} and never raises; a timeout has code None."""
+    with its result code and duration. Returns {"code", "error"} and never raises; a timeout has code None.
+    `env_for_limit`, when given, maps the clamped timeout to the child's environment (a sync that bounds its own steps)."""
     limit = min(timeout, stage_result.cmd_timeout())
     started = time.monotonic()
     print(f"{stamped()} stage-chain: {what}: start (timeout {limit:g}s)", file=sys.stderr)
     try:
         proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                start_new_session=True)
+                                start_new_session=True, env=env_for_limit(limit) if env_for_limit else None)
     except OSError as exc:
         print(f"{stamped()} stage-chain: {what}: could not run ({type(exc).__name__})", file=sys.stderr)
         return {"code": 127, "error": f"could not run: {type(exc).__name__}"}
@@ -958,7 +1026,8 @@ class RealLeaveCalls(LeaveCalls):
             script = stage_result.seam_env("STAGE_CHAIN_SYNC") or ""
             if not script:
                 return {"code": 0, "error": ""}
-        return run_call("stronghold-sync", [script, message], SYNC_TIMEOUT, stage_result.stronghold_root())
+        return run_call("stronghold-sync", [script, message], SYNC_TIMEOUT, stage_result.stronghold_root(),
+                        env_for_limit=stage_result.sync_env)
 
 
 class FakeLeaveCalls(LeaveCalls):
@@ -1000,6 +1069,8 @@ def left_chain(chain: dict, stamp: int) -> str:
     chain.update(state="finished", state_since=stamp, updated_at=max(stamp, chain["updated_at"]),
                  reason="after-merge items left by the user", held_state=None, resume_to=None, last_hold=None)
     chain["after_merge"].pop("answered_at", None)
+    for key in stage_chain.RETRY_KEYS:
+        chain.pop(key, None)
     return was
 
 
@@ -1405,6 +1476,38 @@ def _activity(entry: dict, sid: str, chain: dict, adapter: stage_chain_sessions.
     return "recent" if stamp - seen < SPLIT_QUIET else "quiet"
 
 
+def _idle_work_hold(chain: dict, adapter: stage_chain_sessions.Sessions, sid: str, stamp: int) -> dict | None:
+    """For the earlier split-pr session, idle and silent: a `hold` verdict when its login expired, or when it still has
+    its own background job (`working` before BACKGROUND_HUNG of silence, `hung` after). None when it has neither, or
+    when its work could not be read (today's rule then decides). Never `stop`, never `continued`, never `busy`."""
+    facts = read_background_and_login(adapter, sid)
+    short, background = str(sid)[:8], facts["background"]
+    live = background.get("live") if background.get("found") is True else 0
+    if facts["login_expired"] is True:
+        cause, why = "login", f"the earlier split session {short} login expired; run /login in it"
+    elif isinstance(live, int) and live > 0:
+        kinds = ", ".join(str(k) for k in background.get("kinds") or [])
+        try:
+            seen = whole_seconds(adapter.progress_at(sid, hostq_outputs(chain)))
+        except Exception:  # noqa: BLE001 - unknown progress: the job's own start is the only sign of life
+            seen = None
+        stamps = [v for v in (seen, whole_seconds(background.get("oldest_at"))) if v is not None]
+        if not stamps:
+            return None
+        if stamp - max(stamps) < stage_chain.BACKGROUND_HUNG:
+            cause, why = "working", f"the earlier split session {short} is waiting on its background job ({kinds})"
+        else:
+            cause = "hung"
+            why = f"the earlier split session {short} waited more than {stage_chain.BACKGROUND_HUNG // 60} minutes " \
+                  f"on its background job ({kinds})"
+    else:
+        return None
+    store.append_events_quietly([{"ts": stamp, "chain": chain.get("chain_id"), "event": "split-gate-work-hold",
+                                  "session": short, "cause": cause, "live": live,
+                                  "kinds": list(background.get("kinds") or [])}])
+    return {"kind": "hold", "why": why, "busy": False}
+
+
 def manifest_rows(chain: dict) -> list[dict] | None:
     """Rows of the plan's split manifest, None when there is no readable one."""
     try:
@@ -1495,6 +1598,9 @@ def split_gate(chain: dict, adapter: stage_chain_sessions.Sessions, listing: lis
         if activity in ("recent", "unknown"):  # idle but active a moment ago, or unreadable: wait, never launch or give up
             return {"kind": "hold", "why": f"the earlier split session {short} was active a moment ago", "busy": False}
         if activity == "quiet":
+            held = _idle_work_hold(chain, adapter, old, stamp)  # read for this one session only
+            if held is not None:
+                return held
             if entry.get("kind") == "background":
                 verdict = {"kind": "stop", "session_id": old, "busy": False,
                            "why": f"the idle split session {short} is stopped first"}
@@ -1746,7 +1852,7 @@ def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Ses
             prompt = launch_prompt(chain, action["stage"], records, action.get("record_id"))
             model = stage_chain_sessions.stage_model(action["stage"])
         else:
-            prompt = stage_chain.resume_prompt(action.get("ask_again"))
+            prompt = stage_chain.resume_prompt(action.get("ask_again"), action.get("recheck"))
     except stage_chain_sessions.LaunchRefused as exc:
         return stage_chain.fail_launch(chain, f"{type(exc).__name__}: {exc}", stamp)
     why = launch_allowed()  # the last read before the call; a seconds-wide window after it remains (chain-off STOP=1)
@@ -1769,8 +1875,12 @@ def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Ses
     try:
         if action["type"] == "launch":
             short = adapter.launch(action["name"], str(stage_result.stronghold_root()), prompt, model)
+        elif action.get("recheck"):  # an idle session is stopped and resumed; it re-reads everything itself
+            adapter.continue_session(action["session_id"], prompt, deadline)
         else:  # a resumed session keeps its own model
             adapter.resume(action["session_id"], prompt)
+    except stage_chain_sessions.LaunchCalledOff as exc:  # a benign race: nothing was stopped, nothing failed
+        return _called_off(chain, f"the session is no longer ready for a re-check: {exc}", stamp)
     except stage_chain_sessions.LaunchRefused as exc:  # a definite refusal: nothing was started
         return stage_chain.fail_launch(chain, f"{type(exc).__name__}: {exc}", stamp)
     except Exception as exc:  # noqa: BLE001 - it may have started: keep the intent so nothing relaunches blindly
@@ -1895,6 +2005,9 @@ def cmd_resume(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions 
                     obs["session_gone"] = stage_chain_sessions.waiting_session_gone(chain, listing)
                     if obs["session_gone"] is True:
                         obs["conversation"] = conversation_observation(waiting[1], adapter)
+            subject = stage_chain.resume_subject(chain)
+            if subject is not None:  # the same facts `next:` reads, from the same builder the tick uses (read-only here)
+                obs["session_facts"] = resume_facts(chain, subject, listing, adapter, stamp)
             decision = stage_chain.user_resume(chain, obs, stamp, store.load_config())
             if waiting is not None and obs.get("conversation", {}).get("found") is not True \
                     and obs.get("session_gone") is True and any(a.get("type") == "launch" for a in decision.launches):
@@ -2009,6 +2122,7 @@ def hostq_outputs(chain: dict) -> list[Path]:
     if root is None or found is None:
         return []
     repo = str(found[1])
+    worktree = stronghold_worktree(chain, found[1])
     try:
         jobs = sorted((entry for entry in (root / "jobs").iterdir() if entry.is_dir()),
                       key=lambda entry: entry.stat().st_mtime, reverse=True)[:HOSTQ_JOBS_MAX]
@@ -2021,9 +2135,30 @@ def hostq_outputs(chain: dict) -> list[Path]:
         except OSError:
             continue
         inside = cwd == repo or (chain["repo"] != "stronghold" and cwd.startswith(repo.rstrip("/") + "/"))
+        if worktree is not None and (cwd == worktree or cwd.startswith(worktree + "/")):
+            inside = True  # a stronghold branch plan's gate and tests run in its worktree, not in ~/code
         if inside and (job / "out").is_file():
             out.append(job / "out")
     return out
+
+
+def stronghold_worktree(chain: dict, root: Path) -> str | None:
+    """The absolute worktree folder of a stronghold plan that has a `branch:` (from its `worktree:` frontmatter, which
+    names `stronghold/.claude/worktrees/<slug>`), None for another repo, a branchless plan or an unreadable plan."""
+    if chain["repo"] != "stronghold" or not chain.get("plan"):
+        return None
+    found = open_plan(f"{chain['repo']}/{chain['plan']}", completed_ok=True)
+    if isinstance(found, str):
+        return None
+    front = found[1].frontmatter
+    value = str(front.get("worktree") or "").strip()
+    if not (front.get("branch") or "").strip() or not value:
+        return None
+    prefix = stronghold_landed.LANDING_PREFIX  # the same `stronghold/` as a plan's branch prefix and `worktree:` value
+    relative = value[len(prefix):] if value.startswith(prefix) else value
+    if not relative.startswith(".claude/worktrees/") or ".." in relative.split("/"):
+        return None
+    return str(root / relative).rstrip("/")
 
 
 def attach_session_facts(session: dict | None, chain: dict, adapter: stage_chain_sessions.Sessions) -> None:
@@ -2048,6 +2183,94 @@ def attach_session_facts(session: dict | None, chain: dict, adapter: stage_chain
         if kind in stage_chain.LOST_KINDS:
             session["transcript"] = {"found": None, "last": None}
         else:
+            session["progress_at"] = None
+    if kind == "unknown":
+        attach_idle_facts(session, chain, adapter, sid)
+
+
+def read_background_and_login(adapter: stage_chain_sessions.Sessions, sid: str) -> dict:
+    """{"background": <adapter.background_work answer>, "login_expired": bool} for one session. Every failed look reads
+    as unknown (`found` None, login not expired): callers then behave as they did before these facts existed. The one
+    builder of these two facts (the chain's observation and any later reader share it)."""
+    try:
+        background = adapter.background_work(sid)
+        if not isinstance(background, dict) or background.get("found") is not True:
+            background = stage_chain_background.unknown()
+    except Exception:  # noqa: BLE001 - an unreadable file must read as "unknown", never as "no background work"
+        background = stage_chain_background.unknown()
+    try:
+        expired = world.login_expired(adapter.transcript_info(sid).get("last"))
+    except Exception:  # noqa: BLE001 - same rule: unknown is "not expired", today's behaviour
+        expired = False
+    return {"background": background, "login_expired": expired}
+
+
+def session_facts(chain: dict, listing: list[dict] | None, adapter: stage_chain_sessions.Sessions, stamp: int,
+                  session_id: str, observed: object = _UNSET) -> dict:
+    """What a re-check needs to know about one session, from the listing plus the background, login and conversation
+    reads: `{listed, kind, entry_kind, status, why, background {found, live, kinds, oldest_at}, login_expired,
+    session_gone, conversation {found}}`. The one builder: the tick (which passes the classification it already made as
+    `observed`, so `odd_since` and `lost_since` advance once) and `chain-resume` (which classifies read-only with the
+    chain's saved watch and discards the new one) cannot disagree. `listed` None (the listing could not be read) and
+    `kind` None (a vanished session still inside its grace) both mean: no conclusion."""
+    facts: dict = {"listed": None, "kind": None, "entry_kind": None, "status": None, "why": None,
+                   "background": stage_chain_background.unknown(), "login_expired": False, "session_gone": None,
+                   "conversation": {"found": None}}
+    if listing is None:
+        return facts
+    facts["listed"] = True
+    entry = next((e for e in listing if e.get("sessionId") == session_id), None)
+    if entry is not None:
+        facts["entry_kind"], facts["status"] = entry.get("kind"), entry.get("status")
+    if observed is _UNSET:
+        observed, _watch = world.classify_session(session_id, entry, chain.get("watch"), stamp, world.boot_id(),
+                                                  epoch=len(chain["sessions"]))
+    if isinstance(observed, dict):
+        facts["kind"] = observed.get("kind")
+        facts["why"] = observed.get("why")
+    facts["session_gone"] = stage_chain_sessions.session_ended(listing, session_id)
+    read = read_background_and_login(adapter, session_id)
+    facts["background"], facts["login_expired"] = read["background"], read["login_expired"]
+    if facts["kind"] in (*stage_chain.LOST_KINDS, "finished"):
+        facts["conversation"] = conversation_observation(session_id, adapter)
+    return facts
+
+
+def attach_retry_facts(obs: dict, chain: dict, listing: list[dict] | None, adapter: stage_chain_sessions.Sessions,
+                       stamp: int) -> None:
+    """`obs["session_facts"]` for a chain that waits to re-check a block (`waiting-retry`, at and after `retry.next_at`)
+    or whose queued re-check waits for room (`waiting-capacity`, every tick)."""
+    retry, intent = chain.get("retry"), chain.get("intent")
+    if chain.get("state") == "waiting-retry" and isinstance(retry, dict) and stage_chain.is_int(retry.get("next_at")) \
+            and stamp >= retry["next_at"] and isinstance(retry.get("session_id"), str):
+        sid = retry["session_id"]
+    elif chain.get("state") == "waiting-capacity" and isinstance(intent, dict) and intent.get("phase") == "queued" \
+            and isinstance(intent.get("resume"), dict) and intent["resume"].get("recheck") \
+            and isinstance(intent["resume"].get("session_id"), str):
+        sid = intent["resume"]["session_id"]
+    else:
+        return
+    same = sid == stage_chain.stage_session(chain, chain["link"]) and "session" in obs  # the tick's own classification of the link's session
+    obs["session_facts"] = session_facts(chain, listing, adapter, stamp, sid, obs["session"] if same else _UNSET)
+
+
+def whole_seconds(value: object) -> int | None:
+    return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def attach_idle_facts(session: dict, chain: dict, adapter: stage_chain_sessions.Sessions, sid: str) -> None:
+    """For a live session that is not busy, in any chain state: its background work (only when it could be read), whether
+    its login expired, and the time of its last sign of life. Decides nothing here; the state machine reads them."""
+    facts = read_background_and_login(adapter, sid)
+    session["login_expired"] = facts["login_expired"]
+    background = facts["background"]
+    if background.get("found") is True:
+        session["background"] = {"live": background["live"], "kinds": list(background["kinds"]),
+                                 "oldest_at": whole_seconds(background.get("oldest_at"))}
+    if "progress_at" not in session:
+        try:
+            session["progress_at"] = whole_seconds(adapter.progress_at(sid, hostq_outputs(chain)))
+        except Exception:  # noqa: BLE001 - unknown progress never parks and never clears a stop
             session["progress_at"] = None
 
 
@@ -2240,6 +2463,7 @@ def tick_chain(chain: dict, chains: list[dict], adapter: stage_chain_sessions.Se
     obs = build_observations(chain, chains, stamp, listing=listing, capacity=capacity, step_gate=step_gate)
     obs["session"], watch = session_observation(chain, listing, stamp, boot)
     attach_session_facts(obs["session"], chain, adapter)
+    attach_retry_facts(obs, chain, listing, adapter, stamp)
     intent = chain["intent"]
     if isinstance(intent, dict) and intent.get("phase") == "queued" and intent.get("kind") == "resume" \
             and isinstance(intent.get("resume"), dict) and intent["resume"].get("ask_again") is True:
@@ -2591,6 +2815,10 @@ def cmd_tick(_args: argparse.Namespace, adapter: stage_chain_sessions.Sessions |
     working. The whole tick, alert round included, ends after its budget (90 s): see `arm_watchdog`. With no chain in
     a non-final state it never runs `claude` or `gh`, but still sends alerts, prunes and writes the heartbeat. The plan
     windows pass runs last (see `run_windows`); the real tmux adapter is built only when the config key `windows` is 1."""
+    paused = landing.pause_reason()  # `stronghold-land.sh` is updating the live tree (or left it unfinished)
+    if paused:
+        print(f"stage-chain: tick skipped: {paused}", file=sys.stderr)
+        return OK
     adapter = adapter or stage_chain_sessions.RealSessions()
     sender = sender or alerts.RealSender()
     windows = windows if windows is not None else windows_if_on()

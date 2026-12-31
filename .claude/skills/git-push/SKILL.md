@@ -33,7 +33,7 @@ fall back to the ambient value and note the assumption rather than erroring.
 
 Resolve `<worktree>` **once** with `~/code/.claude/scripts/wt-resolve.sh <repo-dir> --branch <branch> [--assert]` (`<branch>` = the branch you were asked to push, else, with no argument, the branch of the sub-repo checkout you are already in via `git branch --show-current`; an empty result means detached HEAD, so STOP and report; the script's header documents the rules and it prints JSON with `kind`, `worktree_abs` and `problems`). Consequences: `kind=none` means the branch is checked out nowhere, so there is nothing to push from a worktree: STOP and report (a new worktree is `make wt-new REPO=<repo-dir> BRANCH=<branch>` from `~/code`, orchestrator only; `has no worktree support` means use the primary clone `~/code/<repo-dir>`); `kind=primary` means `<worktree>` is the primary clone; an `--assert` mismatch (the checkout is not on the branch you were asked to push) means STOP and report. Never check out, switch or invent a branch. Use bare `git ...` instead of `git -C ~/code/<repo-dir> ...` when that path is already the cwd, because a redundant `-C` is blocked by a hook.
 
-**Orchestrator-only cwd rule:** Steps 0, 7d, 8 and 9 (`push-gate.sh`, the bot push script and `pr-finish.sh`) run ONLY at orchestrator level, each after a standalone `cd` into `<worktree>` as its own Bash call (never compound `cd … && …`), never from a subagent: the review subagents, `/run-review` and the design-decision implementations stay subagents and never call them. If the orchestrator cannot set the cwd to the checkout, STOP and report. Every other git command can run as `git -C <worktree> …`, because Bash cwd does not persist between calls in subagents. If `git rev-parse --show-toplevel` resolves to `~/code` (equivalently, `git remote get-url origin` is the stronghold's `OWNER/stronghold`), you are in the stronghold: STOP and target `<worktree>`. (If the user genuinely intends to push the stronghold itself, that goes direct to `main` via `stronghold-sync.sh`, not this skill.)
+**Orchestrator-only cwd rule:** Steps 0, 7d, 8 and 9 (`push-gate.sh`, the bot push script and `pr-finish.sh`) run ONLY at orchestrator level, each after a standalone `cd` into `<worktree>` as its own Bash call (never compound `cd … && …`), never from a subagent: the review subagents, `/run-review` and the design-decision implementations stay subagents and never call them. If the orchestrator cannot set the cwd to the checkout, STOP and report. Every other git command can run as `git -C <worktree> …`, because Bash cwd does not persist between calls in subagents. If `git rev-parse --show-toplevel` resolves to `~/code` (equivalently, `git remote get-url origin` is the stronghold's `OWNER/stronghold`) and the checkout is the primary clone, you are in the stronghold's primary clone: STOP and target `<worktree>`. A stronghold CODE branch in its own worktree is the one stronghold case this skill handles (see "Stronghold mode" below); documents (`plans/`, `changelog/`, `misc/*.md`, root `*.md`) still go direct to `main` via `stronghold-sync.sh`.
 
 Then check the current branch (now the sub-repo checkout's). This skill never runs `git checkout` or `git switch` to reach a branch:
 1. If on the repo's **Default branch** (or another protected/`master` branch):
@@ -42,6 +42,31 @@ Then check the current branch (now the sub-repo checkout's). This skill never ru
    - Ask the user: "You're on `<default-branch>` with already-committed local commits. Want me to create and switch to `<suggested-branch>` from this HEAD?"
    - Do NOT proceed until the user confirms and the branch is created. With no already-committed local commits, there is nothing to push: STOP and point to Worktree Discipline (`make wt-new REPO=<repo-dir> BRANCH=<branch>` creates a worktree + branch).
 2. If already on a feature branch: proceed normally
+
+## Stronghold mode (plans bucket `stronghold`, branch `stronghold/<slug>`)
+
+Entered when the working repo is the stronghold (`<repo-dir>` is `stronghold`, or the plan's `repo:` is `stronghold`) and `<worktree>` is a linked worktree under `~/code/.claude/worktrees/`. There is no PR and no remote branch: the branch lands on `main` through the gate and `stronghold-land.sh`. Every step below that is not named here runs as written, with the full 5-reviewer panel.
+
+- **Orchestrator rule.** The gate and land calls run at orchestrator level after a standalone `cd` into `<worktree>`, never from a subagent, and always as `~/code/.claude/scripts/stronghold-gate.sh` and `~/code/.claude/scripts/stronghold-land.sh` (the live copies).
+- **Step 0 is** `git fetch origin main`, then `git merge --no-edit origin/main` in `<worktree>`, then `stronghold-gate.sh precheck <branch>` (exit 0 proceeds; any other exit is a STOP with a `needs-user` record).
+- **Moved-main rounds (at most 3 per run).** When `origin/main` moved after the review, merge it again; `stronghold-gate.sh review-check <branch>` exit 0 keeps the review, otherwise re-review (Step 7c) and `stronghold-gate.sh review-record <branch> --review <file>` again. A merge conflict (run `git merge --abort`) or a fourth "main moved" STOPs with a `needs-user` record. Any other exit 1 or 3 STOPs with `needs-user`. Exit 4 is retried once.
+- **Step 1 range is always `origin/main...HEAD`** (log `origin/main..HEAD`), never `origin/<branch>`. Steps 1b and 2d are skipped. Steps 2, 2c and 3-7c run as written.
+- **Verdict block.** The push-review file always ends with the Contract's block, also when there are no findings (template below, filled with the reviewed `HEAD` sha, each line on its own line). `lib/stronghold_gate.py` parses it.
+- **Re-review rule.** When a re-review is needed and no reviewer returned FAIL, all 5 reviewers run. Any commit after `review-record` other than a merge that `review-check` accepts is re-reviewed and recorded again before the gate.
+- **Chain authority.** Step 7d's Chain check (`stage-chain.sh policy`) runs unchanged. A `chain-launched` run re-runs `policy` immediately before every `land` call. Anything but exit 0 with valid JSON means no `land`: run Step 10 (sync) and write Step 10b's `needs-user` record with the reason "chain authority withdrawn". Step 8's PR-state comparison is skipped.
+- **Step 7d:** `stronghold-gate.sh review-record <branch> --review <file>` right after the last clean review, then `stronghold-gate.sh run <branch>` in the background (exit 75 retry, exit 90 STOP).
+- **Step 7d-ii:** the same UI judgment and approval before landing. There is no PR, so PR and remote-branch lookups are skipped; `ui_approved_head` is reused.
+- **Steps 7e and 9 are skipped.** Step 8 is `stronghold-land.sh land <branch> --plan <repo>/<plan>`; it also closes the plan's issue (a failed close warns with the retry command and does not fail the landing).
+- **Chain-owned session refused by `land`.** When `land` exits 2 with the planless-chain-land refusal, or exits 1 with "policy denied for a chain session", this session is chain-owned and its authority is gone or never covered a bare land. Do not retry or work around it (no env tricks). Print the exact copyable `stronghold-land.sh land <branch> --plan <repo>/<plan>` command for the user to run in their own terminal (one with no chain session id), run Step 10 (sync), write Step 10b's `needs-user` record with that reason, and stop.
+- **Steps 9b, 10, 10b and 11 run as written.** The `ready` record is written only after `land` exits 0, with `--landed-sha <the landed commit>` as evidence. The final report states the count of unticked after-merge boxes.
+
+Verdict block template (the push-review file's last lines):
+
+```
+## Stronghold verdict
+Verdict: CLEAN
+Reviewed-HEAD: <40-char sha>
+```
 
 ## Workflow
 
@@ -774,6 +799,14 @@ The record is written after the sync so it also proves the sync finished. Manual
 
   Pass Step 7d-ii's answer as `--ui-change` and `--ui-reason`. `--screenshots` is `captured` when Step 9b saved images, `not-ui` when the answer was `no`, and `missing:<one-line reason>` when the answer was `yes` or `unsure` and the capture failed (say why in the final report too). Never pass `--branch`, `--repo-dir` or `--head`: the writer fills `branch`, `repo_dir` and `head` itself from the plan and the checkout, for typed and chain-launched pushes alike, and checks that the PR head is that `head`. A `--no-record` caller (`/pr-review-fixer`) writes none and reads the PR number, `ui_change`, `ui_reason` and screenshots status from the final report, which therefore always names all four (also for a typed run).
 
+- **Stronghold landed** (Stronghold mode, only after `stronghold-land.sh land` exited 0), unless `--no-record`:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result ready --plan <repo>/<plan-name> --landed-sha <landed-sha>
+  ```
+
+  `<repo>` is `stronghold` and `<landed-sha>` is the 40-hex commit `stronghold-land.sh` put on `main` (it prints it). A stronghold run never writes `pr-opened` (there is no PR); a sub-repo run never writes `ready`. The writer refuses `ready` unless a landing record names this branch, this plan and the sha, and the sha is on `origin/main`.
+
 - **UI stop** (Step 7d-ii, `chain-launched` or the `chain-unclear` stop), after Step 10's sync, with the judgment and reason from Step 7d-ii (`yes` or `unsure`):
 
   ```
@@ -785,6 +818,8 @@ The record is written after the sync so it also proves the sync finished. Manual
   ```
   ~/code/.claude/scripts/stage-result.sh write --stage git-push --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
   ```
+
+  Self-clearing blocks: add `--retry outside-check` only when every failing check is in files the plan's own changes did not touch, `--retry low-memory` only after `wait-capacity.sh` itself gave up, `--retry lock-busy` only for a lock another process holds; never for a question, a decision, a failing check in the plan's own changes, or an unclear cause.
 
 - **A question the user declines or dismisses once `<plan-file>` is known** (the plan-branch mismatch question in Step 2c, a design-decision question, the default-branch confirmation, the capacity question of Step 7d; "Abort push" in Step 0 comes before the plan is known and writes none):
 

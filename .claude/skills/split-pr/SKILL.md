@@ -659,6 +659,8 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
     ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
     ```
 
+    Self-clearing blocks: add `--retry outside-check` only when every failing check is in files the plan's own changes did not touch, `--retry low-memory` only after `wait-capacity.sh` itself gave up, `--retry lock-busy` only for a lock another process holds; never for a question, a decision, a failing check in the plan's own changes, or an unclear cause.
+
   A declined 6b branch-delete question is not an end of the split (the split is already complete) and changes nothing here. No record on a split with no plan file, on a STOP before 1a resolved the plan, and on the per-part hand-back for a merge in 5h (that `waiting-merge` record comes with the UI judgment in 5h-ui, not here); the absence of a record means a chain stops. Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example a manifest row not `merged`): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
 
 ## References

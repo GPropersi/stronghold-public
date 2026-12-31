@@ -54,10 +54,20 @@ def usable(block: dict) -> bool:
     return not block["prunable"] and os.path.isdir(block["path"])
 
 
-def expand(value: str, stronghold: str) -> str:
-    """`~` expands via $HOME; any other relative value is stronghold-relative."""
+STRONGHOLD_PREFIX = "stronghold/"
+
+
+def expand(value: str, stronghold: str, is_stronghold: bool = False, root: str = "") -> str:
+    """`~` expands via $HOME; any other relative value is stronghold-relative.
+
+    A stronghold plan writes its worktree as `stronghold/.claude/worktrees/<slug>`: the leading
+    `stronghold/` names the stronghold itself, so it is stripped and the rest maps under `root`
+    (the stronghold's primary checkout), never under `<stronghold>/stronghold/`.
+    """
     value = os.path.expanduser(value)
-    if not os.path.isabs(value):
+    if is_stronghold and value.startswith(STRONGHOLD_PREFIX):
+        value = os.path.join(root, value[len(STRONGHOLD_PREFIX) :])
+    elif not os.path.isabs(value):
         value = os.path.join(stronghold, value)
     return os.path.realpath(value)
 
@@ -87,7 +97,9 @@ def resolve(opts: argparse.Namespace) -> tuple[dict, str]:
 
     def result(kind: str, branch_value: str, source: str, abs_path: str | None) -> dict:
         rel = None
-        if kind == "linked" and abs_path:
+        if kind == "linked" and abs_path and is_stronghold:
+            rel = STRONGHOLD_PREFIX + os.path.relpath(abs_path, primary_path)
+        elif kind == "linked" and abs_path:
             rel = os.path.relpath(abs_path, stronghold)
         return {
             "repo": opts.repo,
@@ -104,14 +116,14 @@ def resolve(opts: argparse.Namespace) -> tuple[dict, str]:
         current = git_out(primary, "branch", "--show-current")
         return result("primary", current, "current-branch", primary_path), current
 
-    if is_stronghold or branch == opts.default_branch:
+    if branch == opts.default_branch:
         if worktree:
             problems.append("stale-worktree")
         return result("primary", branch, "porcelain", primary_path), branch
 
     linked = [b for b in blocks[1:] if usable(b)]
     if worktree:
-        wanted = expand(worktree, stronghold)
+        wanted = expand(worktree, stronghold, is_stronghold, primary_path)
         if any(os.path.realpath(b["path"]) == wanted and b["branch"] == branch for b in linked):
             return result("linked", branch, "plan-frontmatter", wanted), branch
         problems.append("stale-worktree")

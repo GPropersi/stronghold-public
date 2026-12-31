@@ -41,6 +41,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import plan_parse  # noqa: E402  (layering: plan_deps sits directly above plan_parse)
+import stronghold_landed  # noqa: E402  (stdlib only: reads the landing records)
 
 RANKS = {"todo": 0, "in-progress": 1, "done": 2, "merged": 3, "deployed": 4, "live-checked": 5}
 MOVED_RANK = 99
@@ -281,6 +282,35 @@ def status_rank(status: str | None, no_pr: bool) -> int:
     return RANKS.get(word, 0)
 
 
+def step_branches(plan_path: Path, doc: plan_parse.PlanDoc, step: plan_parse.Step) -> list[str]:
+    """The branch names that decide whether a step lands through the stronghold landing command: its plan's own
+    frontmatter `branch:`, the step's `**Branch:**` line and its sub-plan's frontmatter `branch:`."""
+    found = [str(doc.frontmatter.get("branch") or ""), str(step.branch or "")]
+    link = step.sub_plan_link
+    if link and link != "none":
+        target = plan_parse.resolve_link(plan_path, link).path
+        if target is not None and target.is_file():
+            found.append(str(plan_parse.parse_plan(target).frontmatter.get("branch") or ""))
+    return found
+
+
+def step_no_pr(bucket_no_pr: bool, plan_path: Path, doc: plan_parse.PlanDoc, step: plan_parse.Step) -> bool:
+    """Whether a bare `done` counts as merged for this step. The bucket rule (`bucket_no_pr`) holds except for a
+    landing-gated step: any of `step_branches` starts with `stronghold/`, so its work counts only after the landing
+    (`**Status:** merged — landed ...`). Every other branch value, `main` included, keeps the bucket rule."""
+    if not bucket_no_pr:
+        return False
+    return not any(stronghold_landed.is_landing_branch(name) for name in step_branches(plan_path, doc, step))
+
+
+def plan_awaits_landing(bucket: str, stem: str, plan_path: Path, doc: plan_parse.PlanDoc, bucket_no_pr: bool) -> bool:
+    """True for a no-PR-bucket plan with a `stronghold/` branch whose landing record does not exist yet."""
+    branch = str(doc.frontmatter.get("branch") or "").strip()
+    if not bucket_no_pr or not stronghold_landed.is_landing_branch(branch):
+        return False
+    return not stronghold_landed.is_plan_landed(plan_path, branch, bucket, stem)
+
+
 def lettered_steps(lines: list[str]) -> list[plan_parse.Step]:
     """Steps whose heading carries a letter suffix (`### 5b. ...`), which `plan_parse` does not see.
 
@@ -406,7 +436,7 @@ class Resolver:
         step = plan.steps.get(label)
         if step is None:
             return None
-        return plan.doc, step, status_rank(step.status, plan.no_pr)
+        return plan.doc, step, status_rank(step.status, step_no_pr(plan.no_pr, plan.path, plan.doc, step))
 
     # -- loading -----------------------------------------------------------------------------------------------
     def _load(self, plan_index: Iterable[IndexEntry]) -> None:
@@ -427,7 +457,7 @@ class Resolver:
             self._by_path[path.resolve()] = (bucket, path.stem)
             if state == "open" and is_master:
                 for step in sorted(steps.values(), key=lambda s: s.start):
-                    rank = status_rank(step.status, plan.no_pr)
+                    rank = status_rank(step.status, step_no_pr(plan.no_pr, plan.path, plan.doc, step))
                     if rank < RANKS["merged"] and (step.branch or step.sub_plan_link):
                         self._pending.append((plan, step))
 
@@ -441,6 +471,11 @@ class Resolver:
             if found:
                 return found[0], None
         return None, f"unknown plan {bucket}/{stem}"
+
+    @staticmethod
+    def _awaits_landing(plan: _Plan) -> bool:
+        """A stronghold plan with a `stronghold/` branch counts as done only once its landing record exists."""
+        return plan_awaits_landing(plan.bucket, plan.stem, plan.path, plan.doc, plan.no_pr)
 
     def _sub_plan_key(self, plan: _Plan, step: plan_parse.Step) -> PlanKey | None:
         link = step.sub_plan_link
@@ -457,8 +492,9 @@ class Resolver:
         for plan, step in self._pending:
             if len(self._by_key[(plan.bucket, plan.stem)].get("open", [])) > 1:
                 # Two open copies of one stem: neither is trustworthy, so neither contributes nodes or edges.
+                own_rank = status_rank(step.status, step_no_pr(plan.no_pr, plan.path, plan.doc, step))
                 result = StepResult(
-                    plan.bucket, plan.stem, str(step.n), step.title, plan.path, step.status, status_rank(step.status, plan.no_pr), "broken"
+                    plan.bucket, plan.stem, str(step.n), step.title, plan.path, step.status, own_rank, "broken"
                 )
                 result.reasons.append(f"ambiguous plan {plan.bucket}/{plan.stem}")
                 self.results.append(result)
@@ -491,7 +527,8 @@ class Resolver:
         edges: set[StepKey],
     ) -> StepResult:
         label = str(step.n)
-        result = StepResult(plan.bucket, plan.stem, label, step.title, plan.path, step.status, status_rank(step.status, plan.no_pr), "ready")
+        own_rank = status_rank(step.status, step_no_pr(plan.no_pr, plan.path, plan.doc, step))
+        result = StepResult(plan.bucket, plan.stem, label, step.title, plan.path, step.status, own_rank, "ready")
         deps: list[Dep] = []
         if step.depends is None:
             result.reasons.append("no Depends-on line")
@@ -547,8 +584,10 @@ class Resolver:
         if key in nodes:
             edges.add(key)
         if target_plan.state == "completed":
+            if self._awaits_landing(target_plan):
+                result.unmet.append(Unmet(dep, "awaiting landing", dep.level, key))
             return
-        rank = status_rank(target.status, target_plan.no_pr)
+        rank = status_rank(target.status, step_no_pr(target_plan.no_pr, target_plan.path, target_plan.doc, target))
         if rank < LEVEL_MIN[dep.level or DEFAULT_LEVEL] and rank != MOVED_RANK:
             result.unmet.append(Unmet(dep, _status_word(target.status), dep.level, key))
 
@@ -561,6 +600,9 @@ class Resolver:
             result.reasons.append(f"{bucket}/{stem}: {error}")
             return
         edges.update(owners.get((bucket, stem), []))
+        if self._awaits_landing(target_plan):
+            result.unmet.append(Unmet(dep, "awaiting landing", dep.level, (bucket, stem)))
+            return
         if target_plan.state == "completed" or target_plan.doc.finished is True:
             return
         result.unmet.append(Unmet(dep, "not finished", dep.level, (bucket, stem)))

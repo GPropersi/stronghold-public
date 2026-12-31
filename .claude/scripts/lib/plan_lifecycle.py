@@ -14,6 +14,11 @@ Commands (<repo> is a sub-repo DIRECTORY name or `stronghold`, mapped to a bucke
                                         also named by a plan still in open/, or by an OPEN PR's closing references, is
                                         left open. In a PR repo an issue is closed only once a MERGED PR is found for the
                                         plan's `branch:` or closing the issue (finished plans are archived before merging).
+                                        A stronghold plan whose `branch:` starts with `stronghold/` keeps its issue open
+                                        (here and in close-issues, audit) until a landing record names its branch and plan.
+  close-plan <repo> <plan>              close that one plan's issue and run `reconcile --merged` for its topic (status
+                                        `merged — landed <sha7> (date)`); works while the topic is still in open/. Exit 3
+                                        when the plan's branch has not landed, 4 when the issue could not be closed.
   audit [<repo>]                        report drift, exit 1 when any: a completed plan whose issue is still open
                                         (ISSUE-OPEN) and a review-only open/ topic: no plan file, a push review, no research/mocks (ORPHAN). Info only: a
                                         closed issue on a still-open plan (ISSUE-CLOSED), an open issue awaiting an open
@@ -78,6 +83,7 @@ import plan_backfill  # noqa: E402
 import plan_deps  # noqa: E402
 import plan_mark  # noqa: E402
 import plan_parse  # noqa: E402
+import stronghold_landed  # noqa: E402
 import wf_frontmatter  # noqa: E402
 import wf_lint_base as base  # noqa: E402
 
@@ -270,7 +276,7 @@ def master_phases_merged(plan: Path, no_pr: bool) -> bool:
     except OSError:
         return False
     phases = [s for s in (*doc.steps, *lettered_steps(lines)) if s.sub_plan_link is not None or s.branch is not None]
-    return bool(phases) and all(step_settled(s, no_pr) for s in phases)
+    return bool(phases) and all(step_settled(s, plan_deps.step_no_pr(no_pr, plan, doc, s)) for s in phases)
 
 
 def close_for_plans(
@@ -318,6 +324,13 @@ def close_for_plans(
     return closed, failed
 
 
+def awaits_landing(store: Store, bucket: str, plan: Path) -> bool:
+    """A stronghold plan with a `stronghold/` branch whose landing record does not exist yet: its issue stays open."""
+    return plan_deps.plan_awaits_landing(
+        bucket, plan.stem, plan, plan_parse.parse_plan(plan), bucket in store.ctx.cfg["fixed_buckets"].values()
+    )
+
+
 def completed_plans(store: Store, bucket: str, topic_name: str | None) -> list[tuple[Path, int]]:
     out: list[tuple[Path, int]] = []
     for topic in store.topics(bucket, "completed"):
@@ -325,6 +338,9 @@ def completed_plans(store: Store, bucket: str, topic_name: str | None) -> list[t
             continue
         for plan in store.plan_files(topic):
             if wf_frontmatter.parse(plan).get("finished") is False:
+                continue
+            if awaits_landing(store, bucket, plan):
+                print(f"issue    {plan.stem} left open: its branch has not landed on main yet")
                 continue
             number = store.issue_of(plan, bucket)
             if number is not None:
@@ -355,7 +371,14 @@ def cmd_complete(store: Store, args: argparse.Namespace) -> int:
     for p, v in states.items():
         if v is None:
             print(f"note     {p.name} has no `finished:` line; ignored")
-    pairs = [(dst / p.name, n) for p in plans if (n := store.issue_of(p, bucket)) is not None]
+    pairs = []
+    for p in plans:
+        if (n := store.issue_of(p, bucket)) is None:
+            continue
+        if awaits_landing(store, bucket, p):  # the landing closes it (`close-plan`), never this finish
+            print(f"issue    #{n} left open: {p.stem}'s branch has not landed on main yet")
+            continue
+        pairs.append((dst / p.name, n))
     if args.dry_run:
         print(f"would move {src.relative_to(store.root)} -> {dst.relative_to(store.root)}")
     else:
@@ -384,6 +407,49 @@ def cmd_close_issues(store: Store, args: argparse.Namespace) -> int:
         return OK
     _, failed = close_for_plans(store, bucket, pairs, args.dry_run)
     return UNAVAILABLE if failed else OK
+
+
+def find_plan_file(store: Store, bucket: str, name: str) -> tuple[Path, str] | None:
+    """(plan file, state) of the plan named `name` (stem, open before completed); None when unknown or ambiguous."""
+    for state in STATES:
+        found = [p for topic in store.topics(bucket, state) for p in store.plan_files(topic) if p.stem == name]
+        if len(found) == 1:
+            return found[0], state
+        if found:
+            return None
+    return None
+
+
+def cmd_close_plan(store: Store, args: argparse.Namespace) -> int:
+    """Close one landed plan's issue and update its master status, while its topic is still in `open/`.
+
+    Needs the plan's landing record (branch and plan both match); without one nothing is closed or marked. A failed
+    issue close exits 4 so the caller can print the retry; the status update is a separate, idempotent reconcile."""
+    bucket = store.bucket_for(args.repo)
+    found = find_plan_file(store, bucket, args.plan)
+    if found is None:
+        print(f"close-plan: no single plan named `{args.plan}` in {bucket}", file=sys.stderr)
+        return USAGE
+    plan, state = found
+    if awaits_landing(store, bucket, plan):
+        print(f"close-plan: {args.plan} has not landed on main (no landing record for its branch and plan): nothing closed", file=sys.stderr)
+        return UNFINISHED
+    number = store.issue_of(plan, bucket)
+    failed = 0
+    if number is None:
+        print(f"issue    {args.plan} has no usable github_issue; nothing to close")
+    else:
+        try:
+            _, failed = close_for_plans(store, bucket, [(plan, number)], False,
+                                        ignore_topic=plan.parent.name if state == "open" else None)
+        except Unavailable as exc:
+            print(f"plan-lifecycle: {exc}", file=sys.stderr)
+            failed = 1
+    reconciled = cmd_reconcile(store, argparse.Namespace(repo=args.repo, topic=plan.parent.name, merged=True, dry_run=False))
+    if failed:
+        print(f"close-plan: issue not closed: rerun `plan-lifecycle.sh close-plan {args.repo} {args.plan}`", file=sys.stderr)
+        return UNAVAILABLE
+    return LOCKED if reconciled == LOCKED else OK
 
 
 PLAN_IN_PROGRESS_DIRS = ("research", "mocks", "mockup", "mockups")
@@ -700,6 +766,15 @@ class Reconciler:
         self._lookups[key] = found
         return found
 
+    def landed_hit(self, sub: Path, bucket: str, branch: str) -> dict | None:
+        """The `merged_pr`-shaped answer for a landing-gated plan: its landing record, read in place of a PR lookup."""
+        record = stronghold_landed.landing_for(self.store.root, branch, f"{bucket}/{sub.stem}")
+        if record is None:
+            return None
+        self.lookups_ok += 1
+        return {"number": 0, "label": f"landed {str(record.get('sha') or '')[:7]}",
+                "mergedAt": record.get("landed_at") or "", "mergeCommit": {"oid": ""}}
+
     def merged_split(self, prs: list[int], bucket: str) -> dict | None:
         key = f"{bucket}:split:" + ",".join(map(str, prs))
         if key in self._lookups:
@@ -770,6 +845,9 @@ class Reconciler:
         # phase whose work merged by PR in a sub-repo.
         sub_bucket = self.sub_bucket(sub)
         no_pr = sub_bucket in self.store.ctx.cfg["fixed_buckets"].values()
+        # A landing-gated step (a `stronghold/` branch) is not done-and-merged at once: it waits for its landing record.
+        gated = no_pr and not plan_deps.step_no_pr(True, master, plan_parse.parse_plan(master), step)
+        no_pr = no_pr and not gated
         current = step.status
         new_status: str | None = None
         if current is None or current.startswith(("todo", "in-progress")):
@@ -784,6 +862,8 @@ class Reconciler:
             split_prs = split_pr_numbers(sub)
             if settled:
                 hit = None
+            elif gated:
+                hit = self.landed_hit(sub, sub_bucket, branch)
             elif split_prs:
                 hit = self.merged_split(split_prs, sub_bucket)
             else:
@@ -913,7 +993,7 @@ def next_actions(store: Store, bucket: str, repo: str, topic_name: str | None) -
             steps = sorted([*doc.steps, *lettered_steps(lines)], key=lambda s: s.start)
             # `moved` is the closed-out status (dropped or moved elsewhere): nothing to start, nothing to wait on.
             moved = {str(s.n) for s in steps if (s.status or "").lower().startswith("moved")}
-            settled = moved | {str(s.n) for s in steps if step_settled(s, no_pr)}
+            settled = moved | {str(s.n) for s in steps if step_settled(s, plan_deps.step_no_pr(no_pr, master, doc, s))}
             pending = [s for s in steps if str(s.n) not in settled and (s.branch or s.sub_plan_link)]
             if not pending:
                 out.append(f"NEXT [{master.stem}]: every step is merged; complete the master with plan-lifecycle.sh complete")
@@ -1416,7 +1496,7 @@ class _Board:
             title = self.plan_title(bucket, path.stem, doc.frontmatter)
             if reason is None:
                 for step in steps:
-                    rank = plan_deps.status_rank(step.status, bucket in self.no_pr)
+                    rank = plan_deps.status_rank(step.status, plan_deps.step_no_pr(bucket in self.no_pr, path, doc, step))
                     count = sum(1 for b in step.boxes if b.state == "manual-post-merge")
                     if plan_deps.RANKS["merged"] <= rank < plan_deps.MOVED_RANK and count:
                         manual.append(self.manual_entry(bucket, path, title, _step_value(str(step.n)), step.title, count))
@@ -1550,6 +1630,9 @@ def build_parser() -> argparse.ArgumentParser:
     close.add_argument("repo")
     close.add_argument("topic", nargs="?")
     close.add_argument("--dry-run", action="store_true")
+    close_plan = sub.add_parser("close-plan")
+    close_plan.add_argument("repo")
+    close_plan.add_argument("plan")
     audit = sub.add_parser("audit")
     audit.add_argument("repo", nargs="?")
     sweep = sub.add_parser("sweep")
@@ -1578,6 +1661,7 @@ def build_parser() -> argparse.ArgumentParser:
 COMMANDS = {
     "complete": cmd_complete,
     "close-issues": cmd_close_issues,
+    "close-plan": cmd_close_plan,
     "audit": cmd_audit,
     "sweep": cmd_sweep,
     "reconcile": cmd_reconcile,

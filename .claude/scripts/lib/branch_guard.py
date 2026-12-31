@@ -8,14 +8,16 @@ Prints one JSON object {"items": [...]}; each item is a git invocation that is N
   {"dir": <checkout dir to judge>, "form": "deny|default-ok|create-ahead",
    "name": <branch name or null>, "hint": <the offending git form, for the message>}
 
-  deny          always refused (outside the stronghold): creating or detaching forms
+  deny          always refused (in a sub-repo): creating or detaching forms
   default-ok    `git checkout|switch <name>`: allowed iff <name> is the repo's default branch
                 (gmas / squash-merge cleanup); the hook reads the default branch from the seam
   create-ahead  `git checkout -b <name>`: allowed ONLY when the current branch is the default
                 branch and it is ahead of origin/<default> (the confirm-gated /git-push exception)
 
-Allowed forms produce no item. The stronghold exemption, the default-branch seam lookup and the
-rev-list count need git/seam access in the target checkout and are done by the hook, not here.
+Allowed forms produce no item. The stronghold rules (its primary clone ~/code stays on main, so every
+checkout/switch item there is denied except `main`; `git branch` and `git worktree add` items are
+ignored there; its linked worktrees are exempt), the default-branch seam lookup and the rev-list
+count need git/seam access in the target checkout and are done by the hook, not here.
 
 `git -C <dir>` only SELECTS the checkout to judge (the same token walk as push_gate_cmd.py); the
 same rules are then applied to that target. A git token must be in command position (only

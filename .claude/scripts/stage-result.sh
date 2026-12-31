@@ -8,6 +8,7 @@
 #       [--round N] [--rerun-of RUN_ID] [--signature T] [--since EPOCH] [--wait ui-push]
 #       [--ui-change yes|no|unsure] [--ui-reason T] [--screenshots captured|not-ui|missing:R|reused:W]
 #       [--question T] [--done-items N] [--left-items N] [--checked-at SHA40]      (after-merge only)
+#       [--retry outside-check|low-memory|lock-busy]      (blocked only: a cause that can clear by itself)
 #   after-merge shapes:
 #     write --stage after-merge --result ready --plan <repo>/<plan> --pr N --checked-at SHA40
 #     write --stage after-merge --result needs-user --plan <repo>/<plan> --pr N --checked-at SHA40 --reason "<one line>"

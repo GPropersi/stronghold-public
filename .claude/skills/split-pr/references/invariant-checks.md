@@ -79,8 +79,8 @@ One Bash call each (commands are shown as a list, not a table, because the first
 not allowlisted. `.claude/hooks/block-branch-switching.sh` is a registered `PreToolUse(Bash)` hook; it
 classifies the command with its `lib/branch_guard.py` helper, whose `judge_worktree()` returns
 `{"form": "deny", "hint": "git worktree add"}` for **every** `git worktree add` — no exception for
-`-b`, for `--detach`, or for a bare commit-ish. The hook exempts only the stronghold
-(`is_stronghold_root` on the resolved toplevel). A hook `deny` **wins over** any `permissions.allow`
+`-b`, for `--detach`, or for a bare commit-ish. The hook exempts only the stronghold's
+linked worktrees (the stronghold's primary clone `~/code` is judged like any primary clone: it stays on `main`). A hook `deny` **wins over** any `permissions.allow`
 entry, so `Bash(git worktree:*)` in `settings.json` does not rescue it.
 
 The same classifier also blocks the hand-rolled alternatives: `git branch <name> <start-point>` is

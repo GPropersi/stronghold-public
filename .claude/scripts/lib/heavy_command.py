@@ -51,7 +51,7 @@ BUILTIN_LIGHT = (
 # its own RAM/PSI admission gate). Its heavy targets (scripts-check, scripts-test, check-all, cloudflared-image,
 # bootstrap, dev-ready, onboard, host-mint-convert: its pull-image streams a whole disk image) are deliberately absent.
 STRONGHOLD_LIGHT = (
-    "doctor bot-verify settings facts wt-new wt-ls wt-rm wt-capacity disk-report queue-leaks queue-report host-health host-guard host-verify host-base "
+    "doctor githooks bot-verify settings facts wt-new wt-ls wt-rm wt-capacity disk-report queue-leaks queue-report host-health host-guard host-verify host-base "
     "host-cloudflared host-nginx host-nginx-site host-os-upgrade m2u-* cloudflared-drift "
     "nginx-drift cloudflared-probe tailscale tailscale-isolated clone-repos sync tunnel tunnel-stop tunnels mocks "
     "mocks-stop plans-ui plans-ui-stop emu-* plan-* chain-* scripts-history"
@@ -350,7 +350,10 @@ def light_globs(make_dir: str) -> list[str]:
         return globs
     common = git(make_dir, "rev-parse", "--path-format=absolute", "--git-common-dir")
     primary = Path(common).parent if common else Path(top)
-    if primary.resolve() == STRONGHOLD:
+    own_common = git(str(STRONGHOLD), "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common and own_common and Path(common).resolve() == Path(own_common).resolve():
+        return globs + STRONGHOLD_LIGHT
+    if not common and primary.resolve() == STRONGHOLD:
         return globs + STRONGHOLD_LIGHT
     md = primary / "CLAUDE.md"
     if not md.is_file():

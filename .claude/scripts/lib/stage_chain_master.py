@@ -67,6 +67,8 @@ RECONCILE_EVERY = 300  # a reconcile (and a sync) is tried at most this often
 RECONCILE_TIMEOUT = 120
 RECONCILE_ATTEMPTS = 6  # counted attempts (30 minutes) before the user is told the master does not show the merge
 LOCK_LIMIT = 1800  # consecutive "locked" answers this long: the user is told
+SYNC_BUSY_CODE = 4  # stronghold-sync.sh "could not run" (land lock held, fetch failed, push timeout): worth a quick retry
+SYNC_BUSY_RETRY = 60  # seconds before that retry, in place of RECONCILE_EVERY
 SYNC_REPORT_AFTER = 1800  # a sync that keeps failing this long is reported once
 RECONCILE_KEYS = ("next_at", "attempts", "last_error", "locked_since")
 CHAIN_KEYS = ("chain_id", "repo", "plan", "state")
@@ -519,7 +521,8 @@ class _Pass:
             self.run["sync_pending"] = False
             self.run["sync"] = {"last_at": result["at"]}
         else:
-            sync["next_at"] = result["at"] + RECONCILE_EVERY
+            busy = result.get("code") == SYNC_BUSY_CODE and not result.get("timeout")
+            sync["next_at"] = result["at"] + (SYNC_BUSY_RETRY if busy else RECONCILE_EVERY)
             sync["last_error"] = "timeout" if result.get("timeout") else (result.get("error") or f"exit {result.get('code')}")
 
     def maybe_sync(self) -> None:

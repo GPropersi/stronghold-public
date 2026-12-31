@@ -5,6 +5,7 @@ stage_chain, stage_result, plan_parse, plan_naming and the standard library (nev
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -29,9 +30,20 @@ def unconfirmed_launch(chain: dict) -> bool:
         and chain.get("state") not in stage_chain.TERMINAL
 
 
-def next_action(chain: dict, session_gone: bool | None = None) -> str:
+def retry_text(chain: dict) -> str:
+    """What a `waiting-retry` chain does by itself: when it checks again (local time) and which try that is."""
+    retry = chain.get("retry")
+    if not isinstance(retry, dict) or not stage_chain.is_int(retry.get("next_at")) or not stage_chain.is_int(retry.get("count")):
+        return "checks again by itself"
+    when = time.strftime("%H:%M", time.localtime(retry["next_at"]))
+    return f"rechecks by itself at {when}, try {retry['count'] + 1} of {stage_chain.LIMITS['max_retries_per_stage']}"
+
+
+def next_action(chain: dict, session_gone: bool | None = None, facts: dict | None = None) -> str:
     """What the user does next. `session_gone` True (the listing shows the waiting session was closed) swaps "settle it in
-    its chat" for the resume command; None (unknown) and False keep the usual text."""
+    its chat" for the resume command; None (unknown) and False keep the usual text. `facts` (the session facts of
+    `stage_chain.resume_subject`, as `chain-resume` reads them) makes a stopped chain name `chain-resume` only when it will
+    act (`stage_chain.resume_help`); without them (the listing could not be read) the text is the one it always was."""
     state, link = chain["state"], chain["link"]
     if unconfirmed_launch(chain):
         return "launch never confirmed: check claude agents, cancel, then start again (make chain-resume is refused)"
@@ -43,12 +55,22 @@ def next_action(chain: dict, session_gone: bool | None = None) -> str:
         "waiting-ui-push": "run /git-push yourself",
         "waiting-merge": f"merge PR {chain.get('pr')}",
         "waiting-capacity": "starts by itself when there is room",
+        "waiting-retry": retry_text(chain),
         "needs-user": f"decide, then {stage_chain.resume_command(chain)}",
         "blocked": f"fix the cause, then {stage_chain.resume_command(chain)}",
         "parked": f"{stage_chain.resume_command(chain)} when ready",
     }
     text = table.get(state, "-")
-    if chain["link"] in stage_chain.GONE_LINE_STAGES and chain.get("reason") in (
+    named = stage_chain.named_stop_line(chain) if state in ("needs-user", "blocked") else None
+    mode, why = stage_chain.resume_help(chain, facts) if isinstance(facts, dict) and state in ("needs-user", "blocked") \
+        else ("fresh", "")
+    if mode == "none":  # `chain-resume` would only be refused: the user's own action instead
+        text = why
+    elif named is not None and mode in ("continue", "reopen"):
+        text = f"{stage_chain.resume_command(chain)} asks its session to check again"
+    elif named is not None:  # an open session that can still go on: `chain-resume` would only be refused
+        text = named
+    elif chain["link"] in stage_chain.GONE_LINE_STAGES and chain.get("reason") in (
             f"{chain['link']} reported blocked", f"{chain['link']} needs a decision"):
         text = stage_chain.gone_line(chain) if session_gone is True else \
             f"settle it in its chat (goes on by itself when the stage finishes), or {stage_chain.resume_command(chain)}"

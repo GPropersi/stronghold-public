@@ -40,6 +40,7 @@ import plan_parse  # noqa: E402
 import stage_chain  # noqa: E402
 import stage_chain_alerts as alerts  # noqa: E402
 import stage_chain_cli as cli  # noqa: E402
+import stage_chain_landing as landing  # noqa: E402
 import stage_chain_master as master  # noqa: E402
 import stage_chain_steps  # noqa: E402
 import stage_chain_store as store  # noqa: E402
@@ -233,13 +234,14 @@ class RealMasterReader(MasterReader):
 
 # ----------------------------------------------------------------------------- calls out
 
-def run_logged(what: str, command: list[str], timeout: float, cwd: Path | None = None) -> dict:
+def run_logged(what: str, command: list[str], timeout: float, cwd: Path | None = None,
+               env: dict[str, str] | None = None) -> dict:
     """One external call with its own timeout, logged with its result code and duration. Never raises."""
     started = time.monotonic()
     log(f"{what}: start (timeout {timeout:g}s)")
     try:
         proc = subprocess.Popen(command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                start_new_session=True)
+                                start_new_session=True, env=env)
     except OSError as exc:
         log(f"{what}: could not run ({type(exc).__name__})")
         return {"code": 127, "timeout": False, "error": f"could not run: {type(exc).__name__}"}
@@ -274,7 +276,8 @@ class Syncer:
 
 class RealSyncer(Syncer):
     def sync(self, message: str, timeout: float) -> dict:
-        return run_logged("sync", [str(SCRIPTS / "stronghold-sync.sh"), message], timeout, stage_result.stronghold_root())
+        return run_logged("sync", [str(SCRIPTS / "stronghold-sync.sh"), message], timeout, stage_result.stronghold_root(),
+                          env=stage_result.sync_env(timeout))
 
 
 class FakeCalls:
@@ -404,6 +407,10 @@ class MastersPass:
 
     # ---- the pass
     def run_pass(self) -> int:
+        paused = landing.pause_reason()  # `stronghold-land.sh` is updating the live tree (or left it unfinished)
+        if paused:
+            log(f"masters pass skipped: {paused}")
+            return 0
         try:
             with store.locked(0, "masters-lock"):
                 self.walk()

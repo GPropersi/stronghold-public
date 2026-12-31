@@ -128,6 +128,14 @@ def measure_capacity(listing: list[dict] | None, repo_dir: Path | None, repo_ok:
     return True
 
 
+LOGIN_ERRORS = ("authentication_failed",)  # the `error` of a conversation entry written when the login expired
+
+
+def login_expired(transcript_last: object) -> bool:
+    """True only when the last complete conversation entry (`transcript_info()["last"]`) carries a login error."""
+    return isinstance(transcript_last, dict) and transcript_last.get("error") in LOGIN_ERRORS
+
+
 # ----------------------------------------------------------------------------- session classification
 
 def _fresh_watch(session_id: str) -> dict:

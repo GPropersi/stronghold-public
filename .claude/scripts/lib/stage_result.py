@@ -35,6 +35,8 @@ SCRIPTS_DIR = LIB_DIR.parent
 sys.path.insert(0, str(LIB_DIR))
 
 import plan_parse  # noqa: E402
+import stronghold_landed  # noqa: E402
+import stronghold_paths  # noqa: E402
 import wf_lint_base as base  # noqa: E402
 
 SCHEMA = 1
@@ -52,7 +54,8 @@ ALLOWED = {
     "master-plan-creator": ("ready", "blocked"),
     "plan-reviewer": ("ready", "needs-user", "blocked"),
     "run-plan": ("ready", "needs-user", "blocked"),
-    "git-push": ("pr-opened", "split-handoff", "needs-user", "blocked"),
+    # `ready` is the stronghold landing result only (no PR exists): the writer and `load_record` refuse it elsewhere.
+    "git-push": ("pr-opened", "split-handoff", "ready", "needs-user", "blocked"),
     "split-pr": ("waiting-merge", "split-complete", "needs-user", "blocked"),
     "pr-review-fixer": ("pr-opened", "needs-user", "blocked"),
     "after-merge": ("ready", "needs-user", "blocked"),
@@ -81,8 +84,11 @@ EVIDENCE_TYPES = {
     "github_issue": (int, str, type(None)), "outcome": str, "passes": int, "user_accepted": bool,
     "ui_change": str, "ui_reason": str, "screenshots": str, "pr": int, "part": str, "handoff": str,
     "wait": str, "round": int, "rerun_of": str, "signature": str, "final_review": str, "ui_approved": bool,
-    "question": str, "done_items": int, "left_items": int, "checked_at": str, "boxes_sha": str,
+    "question": str, "done_items": int, "left_items": int, "checked_at": str, "boxes_sha": str, "retry": str,
+    "landed_sha": str,
 }
+# Causes a blocked record may name when the block can clear by itself; the chain re-checks only those.
+RETRY_CAUSES = ("outside-check", "low-memory", "lock-busy")
 MAX_QUESTION = 1500
 BOXES_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -97,6 +103,7 @@ REQUIRED_EVIDENCE = {
     ("run-plan", "ready"): ("ui_change", "ui_reason"),
     ("git-push", "pr-opened"): ("pr", *UI_FIELDS),
     ("git-push", "split-handoff"): ("handoff",),
+    ("git-push", "ready"): ("landed_sha",),  # stronghold only: the commit `stronghold-land.sh` put on main
     ("split-pr", "waiting-merge"): ("pr", "part", *UI_FIELDS),
     ("pr-review-fixer", "pr-opened"): ("pr", "round", *UI_FIELDS),  # a rerun-only record: pr, round, rerun_of
     # Both after-merge results are enforced here AND in evaluate(): cmd_write runs evidence_gaps only for CONTINUING
@@ -104,11 +111,12 @@ REQUIRED_EVIDENCE = {
     ("after-merge", "ready"): ("pr", "checked_at"),
     ("after-merge", "needs-user"): ("pr", "checked_at"),
 }
-# A stronghold plan has no /git-push after it, so its run-plan record carries what that stage would have checked.
+# A branchless stronghold plan has no /git-push after it, so its run-plan record carries what that stage would have
+# checked. A stronghold plan with a `branch:` follows the sub-repo rule (`/git-push` reviews and lands it).
 STRONGHOLD_RUN_EVIDENCE = (*UI_FIELDS, "final_review")
 # Continuing results that name a pushed commit: `head` must be a commit id (and `branch` set off stronghold).
-HEAD_BOUND = (("git-push", "pr-opened"), ("git-push", "split-handoff"), ("split-pr", "waiting-merge"),
-              ("pr-review-fixer", "pr-opened"))
+HEAD_BOUND = (("git-push", "pr-opened"), ("git-push", "split-handoff"), ("git-push", "ready"),
+              ("split-pr", "waiting-merge"), ("pr-review-fixer", "pr-opened"))
 # Results that rest on a PR having been UI-checked, which a rerun-only record may inherit.
 UI_BASIS_RESULTS = ("pr-opened", "waiting-merge")
 
@@ -175,6 +183,20 @@ def cmd_timeout() -> float:
     return int(value) / 10 if value and value.isdigit() and int(value) > 0 else float(CMD_TIMEOUT)
 
 
+SYNC_ENV_SHARES = (
+    ("STRONGHOLD_SYNC_LOCK_WAIT", 0.05),
+    ("PLAN_ACTIVITY_SYNC_TIMEOUT", 0.25),
+    ("STRONGHOLD_SYNC_FETCH_TIMEOUT", 0.15),
+    ("STRONGHOLD_SYNC_PUSH_TIMEOUT", 0.25),
+)  # their sum is 0.7 of the caller's timeout, leaving room for the local lint and git work
+
+
+def sync_env(timeout: float) -> dict[str, str]:
+    """The environment for a programmatic `stronghold-sync.sh` call that must finish inside `timeout` seconds:
+    a short lock wait plus the reconcile, fetch and push bounds, whose sum stays below `timeout`."""
+    return {**os.environ, **{name: f"{max(0.1, timeout * share):g}" for name, share in SYNC_ENV_SHARES}}
+
+
 def mask(text: str) -> str:
     """Hide anything that looks like a credential before it reaches a log or a reason."""
     return SECRET_RE.sub("***", text)
@@ -235,11 +257,23 @@ def find_plan(bucket: str, name: str) -> Path | None:
     return None
 
 
-def find_repo_dir(bucket: str) -> tuple[str, Path] | None:
-    """(repo_dir field, primary checkout). `stronghold` is `~/code`; others by their `Plans bucket` seam key."""
+def plan_branch(plan_path: Path | None) -> str | None:
+    """The plan's frontmatter `branch:` (None when absent or the plan cannot be read)."""
+    if plan_path is None:
+        return None
+    try:
+        return (plan_parse.parse_plan(plan_path).frontmatter.get("branch") or "").strip() or None
+    except OSError:
+        return None
+
+
+def find_repo_dir(bucket: str, plan_path: Path | None = None) -> tuple[str, Path] | None:
+    """(repo_dir field, primary checkout). `stronghold` is `~/code` (named `stronghold` for a plan with a `branch:`,
+    like a sub-repo's directory, so `/git-push stronghold:<branch>` is a valid command); others by their `Plans bucket`
+    seam key."""
     root = stronghold_root()
     if bucket == "stronghold":
-        return "~/code", root
+        return ("stronghold" if plan_branch(plan_path) else "~/code"), root
     try:
         children = sorted(child for child in root.iterdir() if (child / "CLAUDE.md").is_file())
     except OSError:
@@ -278,17 +312,20 @@ class Binding:
         self.head: str | None = None
         self.worktree: Path | None = None
         self.problems: list[str] = []
-        if bucket == "stronghold":
+        self.landed: dict | None = None  # the landing record of a stronghold branch plan whose worktree is gone
+        self.branch = (self.doc.frontmatter.get("branch") or "").strip() or None
+        if bucket == "stronghold" and self.branch is None:
             self.worktree = repo_path
             rc, out = git(repo_path, "rev-parse", "main")
             self.head = out if rc == 0 and out else None
             if self.head is None:
                 self.problems.append(f"cannot read main (git rc {rc})")
             return
-        self.branch = (self.doc.frontmatter.get("branch") or "").strip() or None
         if self.branch is None:
             return
-        rc, out, err = run_full([str(SCRIPTS_DIR / "wt-resolve.sh"), repo_path.name, "--plan", str(plan_path)])
+        # A stronghold plan with a `branch:` resolves like a sub-repo's (repo name `stronghold`; its primary clone is ~/code)
+        repo_name = "stronghold" if bucket == "stronghold" else repo_path.name
+        rc, out, err = run_full([str(SCRIPTS_DIR / "wt-resolve.sh"), repo_name, "--plan", str(plan_path)])
         # wt-resolve.sh reads STRONGHOLD_DIR from the environment; it is inherited by run_full().
         try:
             data = json.loads(out)
@@ -296,16 +333,22 @@ class Binding:
             data = None
         if not isinstance(data, dict):
             self.problems.append(f"wt-resolve.sh gave no result (rc {rc}): {mask(err.strip())[:100]}")
-            return
-        if rc != 0:
-            self.problems.append(f"wt-resolve.sh exited {rc}")
-        worktree = data.get("worktree_abs")
-        if isinstance(worktree, str) and worktree and data.get("kind") != "none":
-            self.worktree = Path(worktree)
-            rc, out = git(self.worktree, "rev-parse", "HEAD")
-            self.head = out if rc == 0 and out else None
-            if self.head is None:
-                self.problems.append(f"cannot read the branch commit (git rc {rc})")
+        else:
+            if rc != 0:
+                self.problems.append(f"wt-resolve.sh exited {rc}")
+            worktree = data.get("worktree_abs")
+            if isinstance(worktree, str) and worktree and data.get("kind") != "none":
+                self.worktree = Path(worktree)
+                rc, out = git(self.worktree, "rev-parse", "HEAD")
+                self.head = out if rc == 0 and out else None
+                if self.head is None:
+                    self.problems.append(f"cannot read the branch commit (git rc {rc})")
+        if bucket == "stronghold" and self.worktree is None:
+            # `make wt-rm` after the landing: the landing record, which names this branch and this plan, stands in
+            landing = stronghold_landed.landing_for(repo_path, self.branch, f"{bucket}/{plan_path.stem}")
+            if landing is not None and SHA_RE.match(str(landing.get("sha", ""))):
+                self.landed, self.head = landing, str(landing["sha"])
+                self.problems.clear()
 
 
 # ----------------------------------------------------------------------------- split manifest
@@ -507,6 +550,11 @@ def load_record(path: Path, bucket: str, name: str, now_epoch: int) -> dict:
     signature = data["evidence"].get("signature")
     if signature is not None and (len(signature) > MAX_SIGNATURE or "\n" in signature or "\r" in signature):
         raise Malformed(f"{path.name}: evidence.signature is not one short line")
+    if "retry" in data["evidence"]:
+        if data["result"] != "blocked":
+            raise Malformed(f"{path.name}: evidence.retry is only allowed on a blocked record")
+        if data["evidence"]["retry"] not in RETRY_CAUSES:
+            raise Malformed(f"{path.name}: evidence.retry is not one of {', '.join(RETRY_CAUSES)}")
     match = FILE_RE.match(path.name)
     if not match or (int(match.group(1)), match.group(2), match.group(3)) != (
         data["written_at"], data["stage"], data["record_id"]
@@ -524,7 +572,7 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
     gaps: list[str] = []
     key = (stage, result)
     required = REQUIRED_EVIDENCE.get(key, ())
-    if key == ("run-plan", "ready") and bucket == "stronghold":
+    if key == ("run-plan", "ready") and bucket == "stronghold" and not branch:
         required = STRONGHOLD_RUN_EVIDENCE
         if evidence.get("final_review", "clean") != "clean":
             gaps.append("evidence.final_review is not clean")
@@ -534,8 +582,13 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
     if key in HEAD_BOUND:
         if not (isinstance(head, str) and SHA_RE.match(head)):
             gaps.append("head is not a commit id")
-        if bucket != "stronghold" and not branch:
+        if (bucket != "stronghold" or key == ("git-push", "ready")) and not branch:
             gaps.append("branch is missing")
+    if key == ("git-push", "ready"):
+        if bucket != "stronghold":
+            gaps.append("a git-push ready record exists only for stronghold plans")
+        if not SHA_RE.match(str(evidence.get("landed_sha", ""))):
+            gaps.append("evidence.landed_sha is not a commit id")
     change, shots = evidence.get("ui_change"), evidence.get("screenshots")
     if change is not None and change not in UI_VALUES:
         gaps.append("evidence.ui_change is not yes, no or unsure")
@@ -767,14 +820,41 @@ def stronghold_run_problems(args: argparse.Namespace, evidence: dict, bind: Bind
     change has screenshots. Fills the final_review and UI evidence."""
     root, review = bind.repo_path, final_review_path(bind.plan_path)
     files, problems = read_final_review(review)
+    code_files = [name for name in files if stronghold_paths.classify(name) == "code"]
     if not problems:
         evidence["final_review"] = "clean"
         own = [str(path.relative_to(root)) for path in (bind.plan_path, review) if path.is_relative_to(root)]
         problems += not_on_main(root, sorted({*files, *own}))
+        if code_files and not problems:  # only a branch plan is built in a worktree, reviewed by /git-push and landed
+            evidence.pop("final_review", None)
+            problems.append(f"a code change needs a `branch:` (final review lists code: {', '.join(code_files[:3])})")
     # main moves with every sync, so screenshots are compared with the last commit of the plan's own code
     code = [name for name in files if not name.startswith(("plans/", "changelog/"))]
     rc, last = git(root, "--literal-pathspecs", "log", "-1", "--format=%H", "main", "--", *code) if code else (0, "")
     return problems + ui_problems(args, evidence, bind, last if rc == 0 and last else bind.head, root)
+
+
+def stronghold_push_problems(args: argparse.Namespace, evidence: dict, bind: Binding) -> list[str]:
+    """A stronghold `git-push ready` claim: the plan's branch landed. The landing record must name this branch and plan
+    and `--landed-sha`, the branch head must be that sha (a plan whose worktree was removed takes the landing's sha),
+    and the sha must be on the stronghold's origin/main."""
+    sha = args.landed_sha
+    if bind.bucket != "stronghold":
+        return ["a git-push ready record exists only for stronghold plans"]
+    if bind.branch is None:
+        return ["the stronghold plan has no branch"]
+    if sha is None or not SHA_RE.match(sha):
+        return ["--landed-sha must be the 40-hex commit that landed"]
+    evidence["landed_sha"] = sha
+    problems: list[str] = []
+    if stronghold_landed.landing_for(bind.repo_path, bind.branch, f"{bind.bucket}/{bind.plan_path.stem}", sha) is None:
+        problems.append(f"no landing record for branch {bind.branch} and this plan at {sha[:7]}")
+    if bind.head != sha:
+        problems.append("the branch head is not the landed commit")
+    rc, _ = git(bind.repo_path, "merge-base", "--is-ancestor", sha, "origin/main")
+    if rc != 0:
+        problems.append(f"{sha[:7]} is not on origin/main")
+    return problems
 
 
 def ui_problems(args: argparse.Namespace, evidence: dict, bind: Binding, head: str | None, repo_path: Path) -> list[str]:
@@ -863,7 +943,7 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
                           for box in [*doc.stray_boxes, *(b for step in doc.steps for b in step.boxes)])
         if doc.finished is not True and not (doc.finished is False and after_merge):
             problems.append("plan is not `finished: true`")
-        if stronghold:
+        if stronghold and bind.branch is None:
             problems += stronghold_run_problems(args, evidence, bind)
         else:
             if bind.branch is None:
@@ -908,13 +988,20 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             elif head is None or head not in text:
                 problems.append("handoff file does not name the head commit")
 
+    elif (stage, result) == ("git-push", "ready"):
+        problems += stronghold_push_problems(args, evidence, bind)
+
     elif (stage, result) == ("git-push", "needs-user") and args.wait:
         evidence.update({"wait": args.wait, "ui_change": args.ui_change, "ui_reason": args.ui_reason.strip()})
-        count = open_pr_count(repo_path, bind.branch) if bind.branch else None
-        if count is None:
-            problems.append("cannot check whether a PR exists for the branch")
-        elif count > 0:
-            problems.append("a PR already exists for the branch")
+        if stronghold:  # a stronghold branch never gets a PR, so there is nothing to look up (and gh could fail)
+            if bind.branch is None:
+                problems.append("the stronghold plan has no branch")
+        else:
+            count = open_pr_count(repo_path, bind.branch) if bind.branch else None
+            if count is None:
+                problems.append("cannot check whether a PR exists for the branch")
+            elif count > 0:
+                problems.append("a PR already exists for the branch")
 
     elif (stage, result) == ("split-pr", "waiting-merge"):
         rows = read_manifest(plan_path)
@@ -1131,6 +1218,11 @@ def validate_write_args(args: argparse.Namespace) -> None:
     if args.rerun_of is not None and args.stage != "pr-review-fixer":
         raise Usage("--rerun-of is only for pr-review-fixer records")
     validate_after_merge_args(args)
+    if args.retry is not None:
+        if args.result != "blocked":
+            raise Usage("--retry is only for a blocked record")
+        if args.retry not in RETRY_CAUSES:
+            raise Usage(f"--retry must be one of {', '.join(RETRY_CAUSES)}")
     for name in ("open_items", "passes", "pr", "round", "since", "done_items", "left_items"):
         value = getattr(args, name)
         if value is not None and value < 0:
@@ -1139,6 +1231,8 @@ def validate_write_args(args: argparse.Namespace) -> None:
         raise Usage("--outcome must be clean or capped")
     if args.outcome == NOTHING_TO_FIX and (args.stage, args.result) != ("pr-review-fixer", "needs-user"):
         raise Usage("--outcome nothing-to-fix is only for a pr-review-fixer needs-user record")
+    if args.landed_sha is not None and (args.stage, args.result) != ("git-push", "ready"):
+        raise Usage("--landed-sha is only for a git-push ready record")
     if args.ui_approved and (args.stage, args.result) != ("run-plan", "ready"):
         raise Usage("--ui-approved is only for a run-plan ready record")
     if args.wait is not None:
@@ -1173,13 +1267,17 @@ def cmd_write(args: argparse.Namespace) -> int:
     if plan_path is None:
         print(f"stage-result: plan not found: {bucket}/{name}", file=sys.stderr)
         return 4
-    found = find_repo_dir(bucket)
+    if (args.stage, args.result) == ("git-push", "ready") and bucket != "stronghold":
+        raise Usage("git-push ready is only for stronghold plans (a sub-repo push ends with pr-opened)")
+    found = find_repo_dir(bucket, plan_path)
     if found is None:
         print(f"stage-result: no repo declares Plans bucket {bucket!r}", file=sys.stderr)
         return 4
     repo_dir, repo_path = found
     bind = Binding(bucket, repo_dir, repo_path, plan_path)
     evidence, problems, over = evaluate(args, bind)
+    if args.retry is not None:
+        evidence["retry"] = args.retry
     if (args.open_items or 0) > 0 and args.result in CONTINUING and not any("open items" in item for item in problems):
         problems.append(f"open items remain ({args.open_items}); a continuing result needs --open-items 0")
     if not problems and args.result in CONTINUING:
@@ -1266,8 +1364,8 @@ def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
     reasons: list[str] = []
     if record["plan_sha256"] is None or record["plan_sha256"] != plan_body_sha(plan_path):
         reasons.append("plan text changed since the record")
-    if bind.bucket == "stronghold":
-        return reasons  # sync commits move main constantly: only the plan text counts
+    if bind.bucket == "stronghold" and bind.branch is None and record["branch"] is None:
+        return reasons  # a branchless plan: sync commits move main constantly, so only the plan text counts
     evidence = record["evidence"]
     stage, result = record["stage"], record["result"]
     if stage == "split-pr":
@@ -1334,7 +1432,7 @@ def cmd_check(args: argparse.Namespace) -> int:
         plan_path = find_plan(bucket, name)
     except Ambiguous as exc:
         return emit(args, 4, "missing", reasons=[f"ambiguous plan {bucket}/{name}: {exc}"])
-    found = find_repo_dir(bucket)
+    found = find_repo_dir(bucket, plan_path)
     if plan_path is None or found is None:
         return emit(args, 4, "missing", reasons=[f"plan not found: {bucket}/{name}"])
     stamp = now()
@@ -1452,6 +1550,8 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--done-items", dest="done_items", type=int, help="after-merge only")
     write.add_argument("--left-items", dest="left_items", type=int, help="after-merge only")
     write.add_argument("--checked-at", dest="checked_at", help="after-merge only: 40-hex sha of the default branch checked")
+    write.add_argument("--retry", help="blocked only: a cause that can clear by itself (outside-check, low-memory, lock-busy)")
+    write.add_argument("--landed-sha", dest="landed_sha", help="git-push ready (stronghold) only: the 40-hex commit that landed on main")
     write.add_argument("--ui-approved", dest="ui_approved", action="store_true",
                        help="the user approved the screenshots of the built app in this session")
     check = sub.add_parser("check", help="validate the newest record of a stage")

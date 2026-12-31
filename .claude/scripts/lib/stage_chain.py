@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 SCHEMA = 1
 
 STATES = ("starting", "running", "waiting-user", "usage-limited", "waiting-ui-push", "waiting-merge",
-          "waiting-capacity", "finished", "needs-user", "blocked", "parked", "cancelled")
+          "waiting-capacity", "waiting-retry", "finished", "needs-user", "blocked", "parked", "cancelled")
 TERMINAL = ("finished", "cancelled")
 ACTIVE = tuple(state for state in STATES if state not in TERMINAL)
 WATCHING = ("running", "waiting-user")  # states that watch one launched session for its record
@@ -68,9 +68,10 @@ LAUNCH_TABLE: tuple[tuple[tuple[str, ...], str, str, int | None], ...] = (
     (("waiting-merge",), "pr-dirty", "launch", 13),
     (("waiting-merge",), "pr-behind", "launch", 13),
     (("waiting-capacity",), "capacity-available", "launch", None),
+    (("waiting-retry",), "retry-due", "resume", None),
     (("usage-limited",), "usage-reset-passed", "release", None),
     (("needs-user", "blocked"), "record-ready-after-stop", "launch", None),
-    (("waiting-user", "parked", "needs-user", "blocked", "cancelled", "finished"), "user-resume", "resume-command", None),
+    (("waiting-user", "parked", "needs-user", "blocked", "waiting-retry", "cancelled", "finished"), "user-resume", "resume-command", None),
 )
 # What kinds of action a table row's action may produce.
 ACTION_TYPES = {"launch": ("launch",), "resume": ("resume",), "release": (), "resume-command": ("launch",)}
@@ -84,12 +85,21 @@ LIMITS = {
     "max_active": 1,  # configurable up to MAX_ACTIVE_CEILING
     "max_resumes_per_stage": 2,
     "max_launches_per_chain": 20,
-    "max_launches_per_day": 40,
+    "max_launches_per_day": 160,
     "fixer_rounds": 3,
     "behind_per_day": 3,
+    "max_retries_per_stage": 2,
 }
+RETRY_WAITS = (600, 1800)  # seconds after a retryable block for the first and the second re-check
+# A literal copy of stage_result.RETRY_CAUSES (the machine imports no local module; a test pins the equality).
+RETRY_CAUSES = ("outside-check", "low-memory", "lock-busy")
+RETRY_STAGES = (FIRST_STAGE, "plan-reviewer", "run-plan", "git-push", "split-pr")  # the only stages a retry cause is honoured for
+RECHECK_REPORTED = "reported blocker"  # the `recheck` of a re-check that is not a timed retry (no cause named)
+RETRY_KEYS = ("retry", "recheck_stage", "launch_recheck", "stop_kind")  # the optional chain keys of a retry and of a split stop; all gone at finish and cancel
+SPLIT_PUSHED = "split-pushed"  # the one `stop_kind` there is: a split launch called off because another session pushed the next part
+RETRY_CALLERS = ("running", "waiting-ui-push", "split-gap", "user-resume", "split-stop")
 MAX_ACTIVE_CEILING = 4
-RESUME_KEYS = ("session_id", "ask_again")  # the only fields a saved resume may add to a launch action
+RESUME_KEYS = ("session_id", "ask_again", "recheck")  # the only fields a saved resume may add to a launch action
 AFTER_MERGE = "after-merge"  # the last stage: runs after a plan's PR merged (in no PREREQ chain and not a START_STAGE)
 KNOWN_STAGES = (FIRST_STAGE, *PREREQ, "pr-review-fixer", AFTER_MERGE)
 INTENT_GRACE = 600  # a launch decided but never confirmed this long ago is a stuck chain, not a slow launch
@@ -105,6 +115,9 @@ USAGE_HOLD = 120
 PARK_AFTER = 48 * 3600  # a question unanswered this long (no activity at all) parks the chain
 PARK_AFTER_MIN = 3600  # config key `park_after_seconds` (rehearsals) may shorten the wait, never below this
 STALL_AFTER = 90 * 60  # a busy session silent this long is reported (never stopped or resumed)
+BACKGROUND_HUNG = 5400  # an idle session whose own background job shows no sign of life this long (90 min) is stopped for
+LOGIN_SESSION = "session login expired"
+HUNG_SESSION = "session waited on its own background job too long"
 WAIT_GAP = 600  # more than this between two looks at a waiting question: the watcher was off or asleep, the clock restarts
 CLOSE_AFTER = 300  # a session whose stage is over is closed after this long, and only when quiet for as long
 CLOSE_AFTER_WORKING = 900  # ... quiet this long when idle but still labelled `working` (the label can stay behind)
@@ -121,7 +134,17 @@ RESUME_PROMPTS = {
 }
 
 
-def resume_prompt(ask_again: object) -> str:
+RECHECK_TAIL = ("Re-run the check that failed; if it passes, continue the stage from where you stopped, otherwise write "
+                "the blocked record again. Do not assume any question was answered or any decision made.")
+
+
+def resume_prompt(ask_again: object, recheck: object = None) -> str:
+    """The fixed text of a resume. A re-check (`recheck` set) never reads `ask_again`; the cause is substituted only from
+    the constant set, so no record text ever reaches the prompt. An unknown `recheck` is the cause-less text."""
+    if isinstance(recheck, str) and recheck:
+        if recheck in RETRY_CAUSES:
+            return f"The chain is letting you check again: the blocker you reported ({recheck}) may be gone. {RECHECK_TAIL}"
+        return f"The chain is letting you check again: the cause of the stop may be gone. {RECHECK_TAIL}"
     return RESUME_PROMPTS[ask_again is not False]
 
 AUTHORIZATIONS = {
@@ -348,7 +371,73 @@ def chain_problems(chain: object) -> list[str]:
         problems += after_merge_problems(chain["after_merge"])
     elif chain.get("link") == AFTER_MERGE:
         problems.append("link is after-merge but the chain has no after_merge")
-    return problems + _parent_problems(chain)
+    if "stop_kind" in chain:
+        problems += stop_kind_problems(chain["stop_kind"])
+    return problems + _retry_chain_problems(chain) + _parent_problems(chain)
+
+
+def stop_kind_problems(found: object) -> list[str]:
+    """Why a chain's `stop_kind` (what kind of stop `state_since` started: only `split-pushed` exists) cannot be trusted;
+    empty when well formed. Allowed in any state: it is honoured only while its `since` equals the chain's `state_since`."""
+    if not isinstance(found, dict) or set(found) != {"kind", "since"} or found["kind"] != SPLIT_PUSHED \
+            or not is_int(found["since"]):
+        return ["stop_kind is malformed"]
+    return []
+
+
+def split_stop(c: dict) -> bool:
+    """Is this chain stopped by a split's own result or by another session having pushed the next part? Recognised by the
+    stored `stop_kind` while it still names this very stop (`since == state_since`, state needs-user or blocked), or by
+    the stage's own reason on a split-pr link. The stop's sentence is never read."""
+    if c.get("intent") is not None or c.get("state") not in ("needs-user", "blocked"):
+        return False
+    found = c.get("stop_kind")
+    if isinstance(found, dict) and not stop_kind_problems(found) and found["since"] == c["state_since"]:
+        return True
+    return c.get("link") == "split-pr" and _stopped_by_result(c)
+
+
+def retry_problems(retry: object) -> list[str]:
+    """Why a chain's `retry` (the self-clearing block being re-checked) cannot be trusted; empty when well formed."""
+    if not isinstance(retry, dict):
+        return ["retry is not an object"]
+    problems = []
+    for key in ("stage", "session_id", "record_id"):
+        if not isinstance(retry.get(key), str) or not retry[key]:
+            problems.append(f"retry {key} is not a string")
+    if retry.get("cause") not in RETRY_CAUSES:
+        problems.append("retry cause is not a known cause")
+    count = retry.get("count")
+    if not is_int(count) or not 0 <= count <= LIMITS["max_retries_per_stage"]:
+        problems.append("retry count is not within the limit")
+    if not is_int(retry.get("next_at")):
+        problems.append("retry next_at is not an integer")
+    if "held_s" in retry and (not is_int(retry["held_s"]) or retry["held_s"] < 0):
+        problems.append("retry held_s is not a whole number of seconds")
+    return problems
+
+
+def _retry_chain_problems(chain: dict) -> list[str]:
+    """The optional `retry`, `recheck_stage` and `launch_recheck` keys, and a `recheck` carried by a saved resume. All are
+    allowed in every non-terminal state: the resumed session may move the chain anywhere while the keys are set."""
+    problems = []
+    if "retry" in chain:
+        problems += retry_problems(chain["retry"])
+    elif chain.get("state") == "waiting-retry":
+        problems.append("waiting-retry without a retry")
+    if "recheck_stage" in chain and (not isinstance(chain["recheck_stage"], str) or not chain["recheck_stage"]):
+        problems.append("recheck_stage is not a string")
+    if "launch_recheck" in chain:
+        found = chain["launch_recheck"]
+        if not isinstance(found, dict) or set(found) != {"stage", "session_id", "recheck", "since"} \
+                or not all(isinstance(found[k], str) and found[k] for k in ("stage", "session_id")) \
+                or found["recheck"] not in (*RETRY_CAUSES, RECHECK_REPORTED) or not is_int(found["since"]):
+            problems.append("launch_recheck is malformed")
+    intent = chain.get("intent")
+    resume = intent.get("resume") if isinstance(intent, dict) else None
+    if isinstance(resume, dict) and "recheck" in resume and resume["recheck"] not in (*RETRY_CAUSES, RECHECK_REPORTED):
+        problems.append("intent resume recheck is not a known value")
+    return problems
 
 
 def after_merge_problems(state: object) -> list[str]:
@@ -519,6 +608,9 @@ class _Ctx:
             self.alert("info", public if public is not None else "chain finished")
         self.c["state"], self.c["state_since"], self.c["reason"] = state, self.now, reason[:MAX_TEXT]
         self.c["last_hold"] = None
+        if state in TERMINAL:
+            for key in RETRY_KEYS:
+                self.c.pop(key, None)
         self.event("transition", to=state, reason=reason[:MAX_TEXT], frm=previous)
 
     def needs_user(self, reason: str, public: str | None = None, command: str | None = None) -> None:
@@ -594,7 +686,7 @@ class _Ctx:
             else:
                 c["intent"] = {"phase": "queued", "kind": kind, "stage": stage, "record_id": record_id,
                                "trigger": trigger, "resume": resume, "on_launch": on_launch, "reuse": reuse,
-                               "queued_at": self.now}
+                               "queued_at": self.now, "from_observation": observation}
                 self.set_state("waiting-capacity", self.wait_reason())
                 self.d.observation = observation
         else:
@@ -624,8 +716,15 @@ class _Ctx:
             # what lets the stop go on by itself, see `_stopped_by_result`; for a gone-session `chain-resume` it is also
             # what `abort_intent` puts back, so a retry still finds the stopped conversation (`waiting_session`)
             c["intent"]["from_reason"] = c["reason"]
+        if observation == "user-resume" and kind == "resume" and isinstance(resume, dict) and resume.get("recheck") \
+                and self.d.row_state in ("needs-user", "blocked") \
+                and isinstance(c.get("retry"), dict) and c["retry"].get("stage") == stage:
+            # a stopped stage continued by the user: its retry count starts again once the resume is confirmed, never at the
+            # request. `recheck_stage` stays (set below): the used blocked record must stay history while the session answers.
+            c["intent"]["pop_keys"] = ["retry"]
         if isinstance(self.from_waiting_link, str):
             c["intent"]["from_waiting_link"] = self.from_waiting_link
+        self._retry_keys_for_launch(kind, stage, queued.get("from_observation") if queued else observation)
         if "split_pending" in c:  # any launch: a wait for the earlier session cannot outlive the session it waited for
             # the next part is being started: the wait for the earlier session is over. `abort_intent` gives it back
             # (same key, pr and since) when the launch is called off before `claude` ran.
@@ -646,6 +745,10 @@ class _Ctx:
                 _marks(c)[amount] = self.now  # this fix is tried once per commit: the same cause at the same head stops
             elif counter == "clear_usage":
                 c.pop("usage_released", None)  # the one resume owed after a usage limit is being made
+            elif counter == "retry" and is_int(amount) and isinstance(c.get("retry"), dict):
+                c["retry"]["count"] += amount  # the one charge of a re-check, made here and never at the re-block
+        if isinstance(resume, dict) and resume.get("recheck"):
+            c["recheck_stage"] = stage  # until a ready or continuing record of this stage is taken, its blocked record stays history
         action = {"type": "resume" if kind == "resume" else "launch", "stage": stage, "name": name,
                   "record_id": record_id, "chain": c["chain_id"], "observation": observation}
         if resume:
@@ -654,6 +757,22 @@ class _Ctx:
         self.d.observation = observation
         self.set_state("running", f"launching {stage}")
         self.event("launch-decided", stage=stage, kind=kind, record=record_id, name=name)
+
+    def _retry_keys_for_launch(self, kind: str, stage: str, observation: str) -> None:
+        """A fresh launch of the stage the retry keys name starts over: they go, so a stale count never carries on. For the
+        user's `chain-resume` the pop waits for `confirm_launch` (the intent says which keys), so a refused launch keeps them."""
+        c = self.c
+        if kind != "launch":
+            return
+        stale = [key for key in ("retry", "recheck_stage")
+                 if (isinstance(c.get(key), dict) and c[key].get("stage") == stage) or c.get(key) == stage]
+        if not stale:
+            return
+        if observation == "user-resume":
+            c["intent"]["pop_keys"] = stale
+        else:
+            for key in stale:
+                c.pop(key, None)
 
     def shadow_launch(self, observation: str, kind: str, stage: str, record_id: str | None) -> None:
         c = self.c
@@ -758,11 +877,19 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         return "bad", None, f"{stage} record is dated in the future (clock jump)"
     if stage in ("pr-review-fixer", "split-pr", AFTER_MERGE) and record["record_id"] in c["used"] and not c["shadow"]:
         return "missing", None, ""  # already acted on (an earlier round's or part's): never read again as the next answer
+    if record["record_id"] in c["used"] and not c["shadow"] and recheck_pending(c, stage):
+        return "missing", None, ""  # the blocked record behind a retry or re-check: a new record has a new id
     if not c["shadow"] and not any_session:
         mine = {s.get("session_id") for s in c["sessions"] if s.get("stage") == stage and s.get("session_id")}
         if not record["session_id"] or record["session_id"] not in mine:
             return "bad", None, f"{stage} record is from another session"
     return ("current" if status == "current" else "notcont"), record, ""
+
+
+def recheck_pending(c: dict, stage: str) -> bool:
+    """Is a retry or a re-check of this stage's blocked record under way (so that record, once used, is history)?"""
+    retry = c.get("retry")
+    return (isinstance(retry, dict) and retry.get("stage") == stage) or c.get("recheck_stage") == stage
 
 
 def _merged_part(x: _Ctx, stage: str, verdict: dict) -> bool:
@@ -806,7 +933,7 @@ def split_gap_record(c: dict, verdict: object, merged_pr: int | None, floor: obj
     if result in ("split-complete", "needs-user", "blocked"):
         return True
     pr = evidence.get("pr")
-    return result == "waiting-merge" and is_int(pr) and pr != merged_pr
+    return result == "waiting-merge" and is_int(pr) and pr > 0 and pr != merged_pr
 
 
 def _gap_record(x: _Ctx, merged_pr: int | None) -> tuple[str, dict] | None:
@@ -846,7 +973,7 @@ def _head_moved_record(x: _Ctx, stage: str) -> dict | None:
     was made for another head, so it is never trusted to launch a push and the push is the user's. Any other bad
     verdict (several reasons, another stage, a malformed or foreign record) stays a fault."""
     c = x.c
-    if stage != "run-plan" or c["repo"] == "stronghold" or c["was_shadow"]:
+    if stage != "run-plan" or c["was_shadow"]:
         return None
     records = x.obs.get("records")
     verdict = records.get(stage) if isinstance(records, dict) else None
@@ -854,6 +981,8 @@ def _head_moved_record(x: _Ctx, stage: str) -> dict | None:
             or verdict.get("reasons") != ["branch commit changed since the record"]:
         return None
     rec = verdict.get("record")
+    if c["repo"] == "stronghold" and not (isinstance(rec, dict) and rec.get("branch")):
+        return None  # only a stronghold plan with a branch has a commit that can move (a branchless one rides main)
     if not isinstance(rec, dict) or rec.get("stage") != stage or rec.get("result") != "ready" \
             or not isinstance(rec.get("record_id"), str) or not is_int(rec.get("written_at")) \
             or not isinstance(rec.get("evidence"), dict) or not isinstance(rec.get("session_id"), str):
@@ -948,6 +1077,10 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
     if rid in c["used"]:
         x.needs_user("record was already used by this chain")
         return
+    if recheck_pending(c, stage):  # the stage recovered: a later block of it starts at count 0
+        c.pop("retry", None)
+        c.pop("recheck_stage", None)
+        x.event("retry-cleared", stage=stage, record=rid)
     key = (stage, result)
     if key == (FIRST_STAGE, "ready"):
         if c["from_stage"] != FIRST_STAGE:  # only a step chain plans first; any other chain reaching this is a fault
@@ -960,12 +1093,13 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
     elif key == ("plan-reviewer", "ready"):
         x.request(observation or "record-ready", "launch", "run-plan", rid, trigger=stage)
     elif key == ("run-plan", "ready"):
-        if c["repo"] == "stronghold":  # the record proved its files are on main: no branch to push, no PR to follow
+        if c["repo"] == "stronghold" and not rec.get("branch"):
+            # a branchless plan: the record proved its files are on main: no branch to push, no PR to follow
             c["used"][rid] = x.now
             x.set_state("finished", "stronghold plan done: its work is already on main")
             judged, reason, shots = ui_facts(evidence)
             seen = f" Screenshots: {shots}." if judged != "no" else ""
-            x.alert("info", f"plan done, reviewed and on main. UI judgment {judged}: {reason.rstrip('.')}.{seen}",
+            x.alert("info", f"{_stronghold_boxes_lead(x)}plan done, reviewed and on main. UI judgment {judged}: {reason.rstrip('.')}.{seen}",
                     shots=has_shots(evidence))
         elif _push_exists(x, rec):  # the user already ran /git-push for this branch: a second push would be a duplicate
             _wait_for_user_push(x, rec, "a /git-push for this branch already exists",
@@ -981,6 +1115,11 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
                         command=git_push_command(rec.get("repo_dir"), rec.get("branch")), shots=has_shots(evidence))
         else:  # unapproved UI work, a missing or malformed judgment, or one not tied to a head, all wait for the user
             _wait_for_user_push(x, rec, "UI change (or unsure): the push is the user's")
+    elif key == ("git-push", "ready") and c["repo"] == "stronghold":
+        # the branch landed on main (the record names the landed commit): no split, after-merge stage or PR wait
+        c["used"][rid] = x.now
+        x.set_state("finished", "stronghold plan landed on main")
+        x.alert("info", _landed_notice(x, evidence))
     elif key == ("git-push", "split-handoff"):
         default = "record-split-handoff-other-session" if x.d.row_state == "waiting-ui-push" else "record-split-handoff"
         # every later launch of the split (one per merged part) resumes from the same handoff file and branch
@@ -1014,6 +1153,25 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
         _after_merge_ready(x, rec)
     else:
         x.needs_user(f"unexpected result {result!r} from {stage}")
+
+
+def _landed_notice(x: _Ctx, evidence: dict) -> str:
+    """The finished notice of a landed stronghold chain. Unticked after-merge boxes are named first (plan and count) because
+    the after-merge stage never runs for the stronghold: an unreadable plan says the count is unknown, never zero."""
+    sha = str(evidence.get("landed_sha", ""))[:7]
+    return _public(f"{_stronghold_boxes_lead(x)}plan landed on main at {sha}.", MAX_NOTICE)
+
+
+def _stronghold_boxes_lead(x: _Ctx) -> str:
+    """The sentence naming `<repo>/<plan>` and how many after-merge boxes are unticked ('' when none)."""
+    state = x.obs.get("stronghold_after_merge")
+    count = state.get("count") if isinstance(state, dict) else None
+    plan = f"{x.c['repo']}/{x.c['plan']}"
+    if not is_int(count):
+        return f"{plan}: the number of unticked after-merge boxes is unknown (plan unreadable); check it by hand. "
+    if count > 0:
+        return f"{plan}: {count} unticked after-merge box{'es' if count != 1 else ''} left for you (the chain does not run them). "
+    return ""
 
 
 def leave_command(chain: dict) -> str:
@@ -1162,8 +1320,53 @@ def _goes_on(stage: str) -> str:
         if stage in (FIRST_STAGE, "plan-reviewer", "run-plan") else ""
 
 
-def _not_continuing(x: _Ctx, stage: str, rec: dict) -> None:
-    """A valid record that is not a continuing result."""
+def _retry_refusal(x: _Ctx, stage: str, rec: dict, caller: str) -> str | None:
+    """Why a blocked record's retry cause is not honoured (None: it is). The causes are fixed, the five stages are the
+    only ones retried, the record must be from a session this chain launched for the stage, a shadow chain never resumes
+    anything, and only the running/watching call site may start a retry."""
+    c = x.c
+    if caller != "running":
+        return caller if caller in RETRY_CALLERS else "unknown-caller"
+    if stage not in RETRY_STAGES:
+        return "stage"
+    if c["shadow"]:
+        return "shadow"
+    if not any(s.get("stage") == stage and s.get("session_id") == rec["session_id"] for s in c["sessions"]):
+        return "session"
+    return None
+
+
+def _blocked_with_cause(x: _Ctx, stage: str, rec: dict, caller: str) -> bool:
+    """A `blocked` record that names a self-clearing cause: wait quietly, then ask the same conversation to check again,
+    twice. True when handled (waiting, or the limit alert); False for the plain blocked path (the cause is not honoured)."""
+    c = x.c
+    cause = rec["evidence"].get("retry")
+    if cause is None:
+        return False
+    refused = _retry_refusal(x, stage, rec, caller) if cause in RETRY_CAUSES else "cause"
+    if refused is not None:
+        x.event("retry-ignored", stage=stage, cause=str(cause)[:40], **({"why": refused} if refused in ("shadow", "stage", "session", "cause") else {"caller": refused}))
+        return False
+    previous = c.get("retry")
+    count = previous["count"] if isinstance(previous, dict) and previous.get("stage") == stage else 0
+    if count >= x.limit("max_retries_per_stage"):
+        say = _public(rec.get("reason"), 200) or "no reason given"
+        c["retry"] = {**previous, "cause": cause, "record_id": rec["record_id"], "session_id": rec["session_id"]}
+        c["used"][rec["record_id"]] = x.now
+        x.set_state("blocked", f"{stage} reported blocked",
+                    f"{stage} is still blocked after {x.limit('max_retries_per_stage')} re-checks: {say}")
+        return True
+    c["retry"] = {"stage": stage, "session_id": rec["session_id"], "cause": cause, "count": count,
+                  "next_at": rec["written_at"] + RETRY_WAITS[count], "record_id": rec["record_id"]}
+    c["used"][rec["record_id"]] = x.now
+    x.event("retry-wait", cause=cause, count=count, next_at=c["retry"]["next_at"])
+    x.set_state("waiting-retry", f"{stage} blocked ({cause}); checks again by itself")
+    return True
+
+
+def _not_continuing(x: _Ctx, stage: str, rec: dict, caller: str = "plain") -> None:
+    """A valid record that is not a continuing result. `caller` names where it was read: only the running/watching call
+    site (`running`) may turn a retryable block into a wait; the default fails closed to a plain stop and alert."""
     if stage == AFTER_MERGE:
         _after_merge_stop(x, rec)
     elif stage == "pr-review-fixer":
@@ -1187,7 +1390,8 @@ def _not_continuing(x: _Ctx, stage: str, rec: dict) -> None:
             return
         _wait_for_user_push(x, rec, "UI change (or unsure): the push is the user's")
     elif rec["result"] == "blocked":
-        x.set_state("blocked", f"{stage} reported blocked", f"{stage} is blocked{_goes_on(stage)}")
+        if not _blocked_with_cause(x, stage, rec, caller):
+            x.set_state("blocked", f"{stage} reported blocked", f"{stage} is blocked{_goes_on(stage)}")
     else:  # needs-user, or ready with open items: the record text may hold a question, so it is not copied out
         x.needs_user(f"{stage} needs a decision", f"{stage} needs you{_goes_on(stage)}")
 
@@ -1259,6 +1463,146 @@ def waiting_session(chain: dict) -> tuple[str, str] | None:
     return (stage, last["session_id"]) if last else None
 
 
+def stage_session(chain: dict, stage: str) -> str | None:
+    """The full id of the last recorded session of `stage`, or None."""
+    entries = chain.get("sessions")
+    last = next((s for s in reversed(entries if isinstance(entries, list) else [])
+                 if isinstance(s, dict) and s.get("stage") == stage and isinstance(s.get("session_id"), str)
+                 and s["session_id"]), None)
+    return last["session_id"] if last else None
+
+
+def recheck_session(chain: object) -> tuple[str, str, str] | None:
+    """`(stage, session_id, recheck)` when `chain-resume` continues the stage's own conversation with the re-check prompt,
+    else None. Used only by `resume_help` and `user_resume`; `waiting_session` keeps its own meaning (a stage's question).
+    A chain with no pending intent that is not an after-merge chain, in exactly three cases:
+      (a) `blocked`, reason `<stage> reported blocked`, one of the five retried stages; `recheck` is the cause kept in
+          `retry` (kept at the limit and at wait expiry), else `reported blocker`;
+      (b) `needs-user` with LOGIN_SESSION or HUNG_SESSION (the stage is the chain's link): `reported blocker`;
+      (c) `needs-user` with a valid `launch_recheck` (`since == state_since`) naming this stage and session.
+    A stage that asked for a decision, an odd-session stop and every other reason give None."""
+    if not isinstance(chain, dict) or chain.get("intent") is not None or chain.get("after_merge") is not None:
+        return None
+    state, reason = chain.get("state"), chain.get("reason")
+    stage = chain.get("waiting_link") or chain.get("link")
+    if stage not in RETRY_STAGES:
+        return None
+    sid = stage_session(chain, stage)
+    if sid is None:
+        return None
+    if state == "blocked" and reason == f"{stage} reported blocked":
+        retry = chain.get("retry")
+        cause = retry.get("cause") if isinstance(retry, dict) and retry.get("stage") == stage else None
+        return stage, sid, cause if cause in RETRY_CAUSES else RECHECK_REPORTED
+    if state == "needs-user" and reason in (LOGIN_SESSION, HUNG_SESSION) and stage == chain.get("link"):
+        return stage, sid, RECHECK_REPORTED
+    found = chain.get("launch_recheck")
+    if state == "needs-user" and isinstance(found, dict) and found.get("stage") == stage \
+            and found.get("session_id") == sid and found.get("since") == chain.get("state_since") \
+            and found.get("recheck") in (*RETRY_CAUSES, RECHECK_REPORTED):
+        return stage, sid, found["recheck"]
+    return None
+
+
+def decision_stage(chain: object) -> str | None:
+    """The stage of a `needs-user` chain whose own stage asked for a decision (`<stage> needs a decision`): only the user
+    answers that, in its chat. None for every other chain."""
+    if not isinstance(chain, dict) or chain.get("state") != "needs-user" or chain.get("intent") is not None \
+            or chain.get("after_merge") is not None:
+        return None
+    stage = chain.get("waiting_link") or chain.get("link")
+    return stage if stage in RETRY_STAGES and chain.get("reason") == f"{stage} needs a decision" else None
+
+
+def resume_subject(chain: object) -> str | None:
+    """The full session id whose facts decide what `chain-resume` does for this chain (so the status line and the command
+    read the same session), or None when no session's facts matter."""
+    if not isinstance(chain, dict):
+        return None
+    retry = chain.get("retry")
+    if chain.get("state") == "waiting-retry":
+        return retry.get("session_id") if isinstance(retry, dict) and isinstance(retry.get("session_id"), str) else None
+    found = recheck_session(chain)
+    if found is not None:
+        return found[1]
+    stage = decision_stage(chain)
+    return stage_session(chain, stage) if stage else None
+
+
+OPEN_MODES = ("continue", "working", "waiting", "terminal", "live-work")
+
+
+def _open_session(mode: str, facts: object) -> bool:
+    """A session that may still be open: any open mode, or a listed session whose state could not be read (it is not
+    known to be gone, so a decision it asked for is never answered by a fresh session beside it)."""
+    return mode in OPEN_MODES or (mode == "unread" and isinstance(facts, dict) and facts.get("listed") is True
+                                  and facts.get("entry_kind") is not None)  # a missing entry keeps today's path
+
+
+def session_mode(facts: object) -> str:
+    """What a session's facts (`session_facts` of the CLI) allow, as one word. `continue`: open, idle, no live background
+    work (`found` True and `live` 0; `found` None is never idle); `reopen`: ended, its conversation found; `gone`: ended,
+    the conversation not found or not checked; `working`, `waiting` (a question), `terminal` (open in a terminal),
+    `live-work` (idle but its background job is live); `unread`: nothing can be said (fails closed)."""
+    if not isinstance(facts, dict) or facts.get("listed") is not True:
+        return "unread"
+    gone = facts.get("session_gone")
+    if gone is True:
+        conversation = facts.get("conversation")
+        return "reopen" if isinstance(conversation, dict) and conversation.get("found") is True else "gone"
+    if gone is not False:
+        return "unread"
+    if facts.get("entry_kind") == "interactive":
+        return "terminal"
+    kind = facts.get("kind")
+    if kind == "busy":
+        return "working"
+    if kind == "waiting":
+        return "waiting"
+    background = facts.get("background") if isinstance(facts.get("background"), dict) else {}
+    if kind == "unknown" and not facts.get("why") and facts.get("entry_kind") == "background" \
+            and facts.get("status") == "idle" \
+            and background.get("found") is True and is_int(background.get("live")) and background["live"] >= 0:
+        return "continue" if background["live"] == 0 else "live-work"
+    return "unread"
+
+
+def _no_resume_reason(mode: str, named: str | None) -> str:
+    """What the user does instead, for a stop `chain-resume` would not act on (`next:` and the refusal share the mode)."""
+    if mode in ("live-work", "gone", "unread") and named is not None:
+        return named
+    return {"working": "wait: it is working", "waiting": "answer it in its chat", "terminal": "continue it in your terminal",
+            "live-work": "wait: its background job is still running",
+            "gone": "its conversation could not be reopened; check it yourself"}.get(
+                mode, "wait: the session could not be read just now")
+
+
+def resume_help(chain: object, facts: object) -> tuple[str, str]:
+    """What `chain-resume` does for this chain given its session's facts, and the line to show when it does nothing:
+    `("continue"|"reopen"|"fresh"|"none", reason)`. `continue` stops and resumes the open idle session, `reopen` resumes the
+    ended conversation, `fresh` is the old launch path (`_prereq`), `none` acts on nothing. The one predicate behind
+    `user_resume` and the `next:` line, so they cannot disagree."""
+    if not isinstance(chain, dict):
+        return "none", "-"
+    mode = session_mode(facts)
+    if chain.get("state") == "waiting-retry":
+        return (mode, "") if mode in ("continue", "reopen") else ("none", _no_resume_reason(mode, None))
+    found, named = recheck_session(chain), named_stop_line(chain)
+    if found is None:
+        if named is not None:
+            return "none", named
+        if decision_stage(chain) is None:
+            return "fresh", ""
+        if _open_session(mode, facts):
+            return "none", "answer it in its chat"
+        return ("reopen", "") if mode == "reopen" and waiting_session(chain) is not None else ("fresh", "")
+    if mode in ("continue", "reopen"):
+        return mode, ""
+    if mode == "gone" and named is None:
+        return "fresh", ""
+    return "none", _no_resume_reason(mode, named)
+
+
 def _stopped(x: _Ctx) -> None:
     """`needs-user` or `blocked` after a stage's own result: when the user settled it and the same stage then left a
     clean result, the chain moves on by itself. Anything else leaves the chain exactly as it is.
@@ -1287,6 +1631,48 @@ def _stopped(x: _Ctx) -> None:
     x.c, x.d = trial.c, trial.d
 
 
+def _split_stop_records(x: _Ctx) -> bool:
+    """A chain stopped at a split (another session pushed the next part, or the split's own result stopped it) keeps
+    watching the split session's later records. True when the chain is such a stop, so `_stopped` is not asked about it.
+
+    Only a current, unused record of a split-pr session of this chain, not older than the split's own floor (the
+    `split_gap_record` rule) is taken: `waiting-merge` for a part not yet merged follows that PR, `split-complete` goes
+    to the after-merge checks (which may launch from this stop), `blocked`/`needs-user` is today's stop for that result.
+    Everything else (another session, used, old, malformed, unreadable) leaves the chain exactly as it is, with no alert.
+    A launch that is held (kill switch, observe mode, invalid config, usage hold) leaves the stop and the record alone."""
+    c = x.c
+    if not split_stop(c):
+        return False
+    if x.clock_back or (not c["shadow"] and (x.obs.get("mode") != "live" or x.obs.get("off") is not False
+                                              or x.config.get("valid") is not True)):
+        return True
+    pending = split_pending_of(c)
+    floor = pending["since"] if pending is not None else c["link_since"]
+    kind, rec, _why = _verdict(x, "split-pr", any_session=True, since=floor)
+    if kind not in ("current", "notcont") or rec is None \
+            or not split_gap_record(c, x.obs["records"]["split-pr"], c.get("pr"), floor):
+        return True
+    if kind == "notcont" and rec["written_at"] <= c["state_since"]:
+        return True  # the record that caused this very stop (or an older one) is not a later result
+    trial = _Ctx(c, x.obs, x.now, x.config)  # decided on a copy: a launch that is held changes nothing
+    trial.c["state"] = "running"
+    trial.event("stop-cleared", record=rec["record_id"], result=rec["result"])
+    if kind == "current":
+        _advance(trial, "split-pr", rec, "record-ready-after-stop")
+    else:
+        trial.c["used"][rec["record_id"]] = x.now  # acted on: a resume never reads this stop again
+        _not_continuing(trial, "split-pr", rec, "split-stop")
+    if trial.d.held:
+        return True
+    if isinstance(trial.c.get("intent"), dict):
+        trial.c["intent"]["from_resume_to"] = c.get("resume_to")  # a launch called off puts the stop's way back
+    trial.c.pop("split_pending", None)
+    trial.c["not_ready_key"] = trial.c["not_ready_since"] = None
+    trial.c["resume_to"] = None
+    x.c, x.d = trial.c, trial.d
+    return True
+
+
 def _bad(x: _Ctx, why: str) -> None:
     x.needs_user(why, f"a result record could not be trusted ({why})")
 
@@ -1299,10 +1685,116 @@ def _odd_may_pass(x: _Ctx, session: dict) -> bool:
     return x.elapsed(since) < ODD_GRACE or (is_int(progress) and x.elapsed(progress) < ODD_GRACE)
 
 
+def _live_work(session: dict) -> dict | None:
+    """The session's own background work when the watcher read it and some is live, else None (unread counts as none)."""
+    background = session.get("background")
+    if isinstance(background, dict) and is_int(background.get("live")) and background["live"] > 0:
+        return background
+    return None
+
+
+def _work_silence(x: _Ctx, session: dict, background: dict) -> int | None:
+    """Seconds since the last sign of life of an idle session that has live background work: the newer of its last
+    transcript/subagent progress and the start of its oldest job (`oldest_at` alone when progress is unknown). None when
+    neither is known."""
+    stamps = [v for v in (session.get("progress_at"), background.get("oldest_at")) if is_int(v)]
+    return x.elapsed(max(stamps)) if stamps else None
+
+
+def _idle_work(x: _Ctx, session: dict) -> tuple[dict, int] | None:
+    """(background, silent seconds) of an idle session with live background work whose silence is known, else None."""
+    background = _live_work(session)
+    silent = _work_silence(x, session, background) if background is not None else None
+    return (background, silent) if background is not None and silent is not None else None
+
+
+def _job_kinds(background: dict) -> str:
+    kinds = background.get("kinds")
+    names = [k for k in kinds if isinstance(k, str)] if isinstance(kinds, list) else []
+    return ", ".join(dict.fromkeys(names)) or "unknown"
+
+
+def _login_stop(x: _Ctx, session: dict) -> None:
+    """An idle session whose last turn died on an expired login: after ODD_GRACE, one named stop (the login wins over
+    any background work it still lists)."""
+    if _odd_may_pass(x, session):
+        return
+    background = session.get("background")
+    x.event("session-login-expired", live=background.get("live") if isinstance(background, dict) else None,
+            progress_at=session.get("progress_at"))
+    x.needs_user(LOGIN_SESSION, f"the {x.c['link']} session's login expired; run /login in it")
+
+
+def _background_wait(x: _Ctx, background: dict, silent: int) -> None:
+    """An idle session with live background work of its own counts as working until BACKGROUND_HUNG of silence; after
+    that it is one named stop. Nothing is resumed or launched either way."""
+    c = x.c
+    kinds = _job_kinds(background)
+    if silent < BACKGROUND_HUNG:
+        marker = "background-wait"
+        if c.get("last_hold") != marker:  # logged once per spell, not on every tick
+            c["last_hold"] = marker
+            x.event("session-background-wait", live=background.get("live"), kinds=kinds, silent_seconds=silent)
+        return
+    x.event("session-background-hung", live=background.get("live"), kinds=kinds, silent_seconds=silent)
+    x.needs_user(HUNG_SESSION, f"the {c['link']} session waited more than {BACKGROUND_HUNG // 60} minutes on its own "
+                               f"background job ({kinds}); check the job or cancel the chain")
+
+
+def _named_stop_over(x: _Ctx, session: object, reason: str) -> bool:
+    """A chain stopped as LOGIN_SESSION or HUNG_SESSION goes back to running only on a clear condition that cannot
+    re-raise the same stop at once (the two stops have distinct, non-overlapping clears), or when the stage's own session
+    left its result after the stop. Nothing is launched here; no message is sent."""
+    c = x.c
+    if c.get("intent") is not None or x.clock_back:
+        return False
+    kind, rec, _why = _verdict(x, c["link"], since=c["state_since"] + 1)  # the stage's own session, strictly after the stop
+    if kind == "current" and rec is not None and rec["record_id"] not in c["used"]:
+        return _clear_named_stop(x, "own record", record=rec["record_id"])
+    if not isinstance(session, dict):
+        return False
+    seen = session.get("kind")
+    if seen in ("busy", "waiting", "finished"):
+        if reason == LOGIN_SESSION and session.get("login_expired") is True:
+            return False
+        return _clear_named_stop(x, f"session reads {seen}")
+    if reason == HUNG_SESSION:
+        progress = session.get("progress_at")
+        if is_int(progress) and progress > c["state_since"]:
+            return _clear_named_stop(x, "newer progress", progress_at=progress)
+        return False
+    idle = _idle_work(x, session)
+    if seen == "unknown" and session.get("login_expired") is False and idle is not None and idle[1] < BACKGROUND_HUNG:
+        return _clear_named_stop(x, "login works and its background job is live", live=idle[0].get("live"))
+    return False
+
+
+def _clear_named_stop(x: _Ctx, why: str, **inputs: object) -> bool:
+    x.event("stop-cleared", why=why, **inputs)
+    x.c["resume_to"] = None
+    x.set_state("running", "the session can be read again")
+    return True
+
+
+def named_stop_line(chain: dict) -> str | None:
+    """What the user does for a LOGIN_SESSION / HUNG_SESSION stop, else None. The one wording `next_action` and the
+    refusal of `chain-resume` share."""
+    reason = chain.get("reason")
+    if reason not in (LOGIN_SESSION, HUNG_SESSION):
+        return None
+    sid = _last_session_id(chain)
+    short = _public(sid[:8], 8) if sid else "?"
+    if reason == LOGIN_SESSION:
+        return f"run /login in session {short}"
+    return f"check its background job in session {short}, or make chain-cancel PLAN={chain['repo']}/{chain['plan']}"
+
+
 def _odd_stop_over(x: _Ctx) -> bool:
     """A chain stopped only because its session could not be read, or over a split part that turned out to be merged
     already, goes back to watching once the session is readable. Nothing is launched here."""
     session, reason, records = x.obs.get("session"), str(x.c.get("reason") or ""), x.obs.get("records")
+    if reason in (LOGIN_SESSION, HUNG_SESSION):
+        return _named_stop_over(x, session, reason)
     verdict = records.get("split-pr") if isinstance(records, dict) else None
     merged = reason == STALE_SPLIT and x.c["link"] == "split-pr" and isinstance(verdict, dict) \
         and (_merged_part(x, "split-pr", verdict) or verdict.get("status") in ("current", "not-continuing"))
@@ -1360,6 +1852,10 @@ def _watch_session(x: _Ctx) -> None:
     elif kind == "unknown" and isinstance(session.get("why"), str) and session["why"]:
         x.needs_user(f"the session cannot be confirmed: {session['why']}"[:MAX_TEXT],
                      "a session cannot be confirmed as still running")
+    elif kind == "unknown" and session.get("login_expired") is True:
+        _login_stop(x, session)
+    elif kind == "unknown" and (idle := _idle_work(x, session)) is not None:
+        _background_wait(x, *idle)
     elif kind == "unknown" and _odd_may_pass(x, session):
         return
     else:
@@ -1574,7 +2070,7 @@ def _watching(x: _Ctx) -> None:
     elif kind == "current":
         _advance(x, stage, rec)
     elif kind == "notcont":
-        _not_continuing(x, stage, rec)
+        _not_continuing(x, stage, rec, "running" if pending is None else "split-gap")
     elif pending is not None:
         _split_pending(x, pending)  # the one owner of the old session: `_watch_session` is not asked about it
     else:
@@ -1724,7 +2220,7 @@ def _waiting_ui_push(x: _Ctx) -> None:
     elif kind == "current":
         _advance(x, "git-push", rec)
     else:
-        _not_continuing(x, "git-push", rec)
+        _not_continuing(x, "git-push", rec, "waiting-ui-push")
 
 
 def _pr_document(c: dict, exit_code: object, data: object) -> dict | None:
@@ -1846,7 +2342,7 @@ def _split_continue(x: _Ctx, key: str) -> None:
             _advance(x, "split-pr", gap[1], "pr-merged-checks")  # the chain is `waiting-merge`: that row, never the `running` one
         else:
             c["used"][gap[1]["record_id"]] = x.now  # a resume must not read this stop again
-            _not_continuing(x, "split-pr", gap[1])
+            _not_continuing(x, "split-pr", gap[1], "split-gap")
         return
     gate = x.obs.get("split_gate")
     kind = gate.get("kind") if isinstance(gate, dict) else None
@@ -2055,6 +2551,24 @@ def _ended_ask_again(intent: dict, obs: dict, session: dict) -> bool:
         and session.get("kind") in ("finished", "stopped-user", "stopped-unclear")
 
 
+def _queued_recheck(x: _Ctx, intent: dict, stage: str) -> None:
+    """A re-check that found no room: it is re-validated every tick with the `waiting-retry` table (never by the lost-kinds
+    test of an ordinary queued resume) and the same wait bound, measured from when the re-check was due."""
+    c = x.c
+    retry = c.get("retry") if isinstance(c.get("retry"), dict) and c["retry"].get("stage") == stage else None
+    base = retry["next_at"] if retry else (intent["queued_at"] if is_int(intent.get("queued_at")) else x.now)
+    _count_held(x, retry)
+    action, reason = retry_decision(x.obs.get("session_facts"))
+    if action == "blocked":
+        _blocked_unrecheckable(x, stage, reason)
+    elif action == "stay":
+        if not _retry_expired(x, stage, base, retry, reason):
+            x.hold(reason, "capacity-available")
+    else:
+        x.request("capacity-available", intent["kind"], stage, intent.get("record_id"), trigger=intent.get("trigger"),
+                  resume=intent.get("resume"), on_launch=intent.get("on_launch"), reuse=True, queued=True)
+
+
 def _waiting_capacity(x: _Ctx) -> None:
     c = x.c
     intent = c.get("intent")
@@ -2072,6 +2586,9 @@ def _waiting_capacity(x: _Ctx) -> None:
         x.needs_user("queued launch has unexpected contents")
         return
     _capacity_notice(x, stage)
+    if intent["kind"] == "resume" and isinstance(intent.get("resume"), dict) and intent["resume"].get("recheck"):
+        _queued_recheck(x, intent, stage)
+        return
     if stage == "pr-review-fixer" or (stage == "split-pr" and trigger is None and isinstance(rid, str)
                                       and rid.startswith("merge:")):
         # the PR may have merged, closed, gone draft or moved on while this waited (or, for the next part of a split, the
@@ -2106,6 +2623,125 @@ def _waiting_capacity(x: _Ctx) -> None:
               on_launch=intent.get("on_launch"), reuse=bool(intent.get("reuse")), queued=True)
 
 
+def retry_decision(facts: object) -> tuple[str, str]:
+    """What a due re-check does, from one session's facts (`session_facts` of the CLI): (`stay`|`recheck`|`blocked`, why).
+    `stay` waits without a charge or an alert; `recheck` resumes the same conversation; `blocked` is the one alert. Any
+    reading that is not listed here fails closed to `blocked`; only an unreadable fact stays."""
+    if not isinstance(facts, dict) or facts.get("listed") is not True:
+        return "stay", "the sessions could not be listed"
+    kind, why = facts.get("kind"), facts.get("why")
+    background = facts.get("background") if isinstance(facts.get("background"), dict) else {}
+    conversation = facts.get("conversation") if isinstance(facts.get("conversation"), dict) else {}
+    if kind is None:
+        return "stay", "the session is not read yet"
+    if kind == "busy":
+        return "stay", "the session is working"
+    if kind == "unknown" and not why:  # idle: neither working nor waiting on a question
+        if background.get("found") is True and is_int(background.get("live")) and background["live"] > 0:
+            return "stay", "the session is idle with live background work"
+        if facts.get("entry_kind") == "interactive":
+            return "blocked", "open in your terminal"
+        if background.get("found") is not True:
+            return "stay", "its background work could not be read"
+        if facts.get("entry_kind") == "background" and background.get("live") == 0:
+            return "recheck", "idle, no live background work"
+        return "blocked", "its kind is not a background session"
+    if kind == "vanished":  # no listed entry: the adapter refuses to resume an unlisted session, as `session_mode` reads it
+        return "blocked", "the session is no longer listed, so it cannot be resumed"
+    if kind in (*LOST_KINDS, "finished"):
+        if conversation.get("found") is True:
+            return "recheck", f"the session {kind}; its conversation is there"
+        return "blocked", f"the session {kind} and its conversation could not be reopened"
+    if kind == "waiting":
+        return "blocked", "it waits on a question"
+    if kind in ("stopped-user", "stopped-unclear", "unknown"):
+        return "blocked", f"the session was {kind}" if kind != "unknown" else f"its state is unclear: {_public(why, 80)}"
+    return "blocked", "its state is not one a re-check starts from"
+
+
+def _hold_reason(x: _Ctx) -> str | None:
+    """The launch holds that pause the wait bound (nothing could have been launched): mode, kill switch, config, usage."""
+    if x.obs.get("mode") != "live":
+        return "mode is observe"
+    if x.obs.get("off") is not False:
+        return "kill switch is on or unreadable"
+    if x.config.get("valid") is not True:
+        return "config is corrupt"
+    if is_int(x.obs.get("usage_hold_until")) and x.now < x.obs["usage_hold_until"]:
+        return "a usage limit is in force"
+    return None
+
+
+def _retry_expired(x: _Ctx, stage: str, base: int, holder: dict | None, why: str) -> bool:
+    """The wait bound of a re-check that cannot start: BACKGROUND_HUNG of ticks that could have acted, counted from `base`
+    (held ticks are added to `holder["held_s"]`). True (and the chain is `blocked` with the one alert, the retry key kept)
+    when it ran out."""
+    held = holder.get("held_s", 0) if isinstance(holder, dict) else 0
+    if x.clock_back or x.now - base - held < BACKGROUND_HUNG:
+        return False
+    cause = holder.get("cause") if isinstance(holder, dict) else RECHECK_REPORTED
+    x.event("retry-wait-expired", cause=cause, count=holder.get("count") if isinstance(holder, dict) else None, kind=why)
+    _drop_queued(x)
+    x.set_state("blocked", f"{stage} reported blocked",
+                f"{stage} is still blocked: its session did not become ready for a re-check within "
+                f"{BACKGROUND_HUNG // 60} minutes")
+    return True
+
+
+def _count_held(x: _Ctx, holder: dict | None) -> None:
+    """A tick the launch gate held (kill switch, observe mode, config, usage): it neither advances nor expires the wait bound."""
+    if _hold_reason(x) is None or not isinstance(holder, dict):
+        return
+    last = x.obs.get("last_tick_at")
+    step = min(max(x.now - last, 0), 300) if is_int(last) else 60
+    holder["held_s"] = holder.get("held_s", 0) + step
+
+
+def _drop_queued(x: _Ctx) -> None:
+    intent = x.c.get("intent")
+    if isinstance(intent, dict) and intent.get("phase") == "queued":
+        x.c["intent"] = None
+
+
+def _blocked_unrecheckable(x: _Ctx, stage: str, why: str) -> None:
+    _drop_queued(x)
+    x.event("retry-blocked", why=why)
+    text = (f"{stage} is still blocked: its session is {why}; check it and act in the session" if why == "open in your terminal"
+            else f"{stage} is still blocked and its session cannot be re-checked by itself ({why})")
+    x.set_state("blocked", f"{stage} blocked: its session cannot be re-checked ({_public(why, 100)})", text)
+
+
+def _waiting_retry(x: _Ctx) -> None:
+    """A retryable block waits for `retry.next_at`, then the same conversation is asked to check again (twice at most).
+    A newer record of the stage is taken as usual first; the record behind the wait is never read again (`_verdict`)."""
+    c = x.c
+    retry = c["retry"]
+    stage = retry["stage"]
+    kind, rec, why = _verdict(x, stage)
+    if kind in ("current", "notcont"):
+        c["state"] = x.d.row_state = "running"  # the record-ready rows of the table apply from `running`
+        if kind == "current":
+            _advance(x, stage, rec)
+        else:
+            _not_continuing(x, stage, rec, "running")
+        return
+    if kind == "bad" and not why.startswith("no readable"):
+        _bad(x, why)
+        return
+    if x.now < retry["next_at"]:
+        return
+    _count_held(x, retry)
+    action, reason = retry_decision(x.obs.get("session_facts"))
+    if action == "stay":
+        _retry_expired(x, stage, retry["next_at"], retry, reason)
+    elif action == "blocked":
+        _blocked_unrecheckable(x, stage, reason)
+    else:
+        x.request("retry-due", "resume", stage, retry["record_id"], resume={"session_id": retry["session_id"],
+                                                                        "recheck": retry["cause"]},
+                  on_launch={"retry": 1}, reuse=True)
+
+
 def _usage_limited(x: _Ctx) -> None:
     reset = x.obs.get("usage_reset_at", x.c.get("usage_reset_at"))
     if not is_int(reset):
@@ -2122,7 +2758,7 @@ def _dispatch(x: _Ctx) -> None:
     if state in TERMINAL or state == "parked":
         return
     if state in ("needs-user", "blocked"):
-        if not _odd_stop_over(x):
+        if not _odd_stop_over(x) and not _split_stop_records(x):
             _stopped(x)
     elif state == "starting":
         _starting(x)
@@ -2134,6 +2770,8 @@ def _dispatch(x: _Ctx) -> None:
         _waiting_merge(x)
     elif state == "waiting-capacity":
         _waiting_capacity(x)
+    elif state == "waiting-retry":
+        _waiting_retry(x)
     elif state == "usage-limited":
         _usage_limited(x)
     else:
@@ -2261,6 +2899,9 @@ def confirm_launch(chain: dict, short_id: str | None, now: int, session_id: str 
         entry = {"stage": intent["stage"], "short_id": None, "session_id": (intent.get("resume") or {}).get("session_id"),
                  "name": intent.get("name"), "kind": "resume", "at": now}
     c["sessions"].append(entry)
+    for key in intent.get("pop_keys") or []:  # a user's `chain-resume` of a stopped stage: its retry keys end with the launch
+        if key in ("retry", "recheck_stage"):
+            c.pop(key, None)
     c["intent"] = None
     c["updated_at"] = max(now, c["updated_at"])
     return c
@@ -2273,6 +2914,7 @@ def stop_split(chain: dict, why: str, now: int) -> dict:
     c["state"], c["state_since"] = "needs-user", now
     c["reason"] = why[:MAX_TEXT]
     c["resume_to"] = "waiting-merge"
+    c["stop_kind"] = {"kind": SPLIT_PUSHED, "since": now}  # after `abort_intent`, which may restore an older state_since
     c["updated_at"] = max(now, c["updated_at"])
     return c
 
@@ -2287,10 +2929,19 @@ def fail_launch(chain: dict, error: str, now: int) -> dict:
         _give_back(c, intent)  # nothing started: the round and the commit mark are not spent
         if is_int(c.get("pr")):
             c["resume_to"] = "waiting-merge"
+    elif isinstance(intent, dict) and "retry" in (intent.get("on_launch") or {}):
+        _give_back(c, intent)  # a refused re-check never burns one; the `retry` and `recheck_stage` keys stay
+    recheck = (intent.get("resume") or {}).get("recheck") if isinstance(intent, dict) else None
     c["intent"] = None
     c["failures"].append({"at": now, "error": str(error)[:200], "kind": "launch"})
     c["state"], c["state_since"] = "needs-user", now
     c["reason"] = f"launch failed: {str(error)[:200]}"
+    if recheck in (*RETRY_CAUSES, RECHECK_REPORTED) and isinstance(intent.get("resume", {}).get("session_id"), str):
+        # the conversation may already be stopped: `chain-resume` reopens it (and only while this stop is the current one)
+        c["launch_recheck"] = {"stage": intent["stage"], "session_id": intent["resume"]["session_id"],
+                               "recheck": recheck, "since": now}
+    else:
+        c.pop("launch_recheck", None)
     c["updated_at"] = max(now, c["updated_at"])
     return c
 
@@ -2323,6 +2974,8 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
     if isinstance(intent.get("from_waiting_link"), str):
         c["waiting_link"] = intent["from_waiting_link"]  # the stop's own question is found again on a retry
     c["last_hold"] = None
+    if isinstance(intent.get("from_resume_to"), str):
+        c["resume_to"] = intent["from_resume_to"]
     c["updated_at"] = max(now, c["updated_at"])
     return c
 
@@ -2350,6 +3003,8 @@ def _give_back(c: dict, intent: dict) -> None:
                 del c["resumes"][stage]
         elif counter == "clear_usage":
             c["usage_released"] = True
+        elif counter == "retry" and is_int(amount) and isinstance(c.get("retry"), dict):
+            c["retry"]["count"] = max(0, c["retry"]["count"] - amount)  # the key stays; only the charge goes back
         elif counter == "mark" and isinstance(amount, str):
             _marks(c).pop(amount, None)
         elif counter == "behind" and isinstance(amount, str) and c["behind"].get(amount, 0) > 0:
@@ -2403,7 +3058,7 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, "chain is over", "this chain is over; start a new one with chain-start")
     if state == "parked":
         return _resume_parked(chain, obs, now, config)
-    if state not in ("needs-user", "blocked"):
+    if state not in ("needs-user", "blocked", "waiting-retry"):
         return _refused(chain, f"nothing to resume in state {state}", f"chain is {state}; nothing to resume")
     x = _Ctx(chain, obs, now, config)
     c = x.c
@@ -2461,7 +3116,7 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
                 c["after_merge"]["answered_at"] = x.now  # a launch from an accepted chain-resume follows the user's answer
         else:  # the user finished the stage and the result says stop: say so again, never run the stage a second time
             stopped_at = c["state_since"]
-            _not_continuing(x, stage, rec)
+            _not_continuing(x, stage, rec, "user-resume")
             c["used"][rec["record_id"]] = x.now
             if c["state"] in ("needs-user", "blocked"):
                 # the stop is the same stop: a second resume must find this record after it and refuse again,
@@ -2482,6 +3137,21 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, "a newer record of this stage cannot be read",
                         f"a record of {stage} written after the chain stopped cannot be used ({_public(_why, 100)}); "
                         f"check it, then run {stage_command(chain, stage)} yourself")
+    if state == "waiting-retry":
+        retry = chain["retry"]
+        again = (retry["stage"], retry["session_id"], retry["cause"])
+    else:
+        again = recheck_session(chain)
+    if again is not None:  # the stage's own conversation is asked to check again; never a fresh session beside it
+        done = _resume_recheck(x, chain, state, again)
+        if done is not None:
+            return done
+    elif decision_stage(chain) is not None and _open_session(session_mode(x.obs.get("session_facts")),
+                                                             x.obs.get("session_facts")):
+        return _refused(chain, "the stage asked for a decision", _answer_in_chat(chain, decision_stage(chain)))
+    named = named_stop_line(chain)
+    if named is not None:  # the stage's session is open and can still go on: a fresh session beside it is never started
+        return _refused(chain, "the stage's own session can still continue", named)
     conversation = x.obs.get("conversation")
     if waiting is not None and x.obs.get("session_gone") is True \
             and isinstance(conversation, dict) and conversation.get("found") is True:
@@ -2513,6 +3183,64 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, x.d.held, f"held: {x.d.held}")
     if after_merge and c["state"] in ("needs-user", "blocked"):
         c["after_merge"].pop("answered_at", None)  # nothing was started: the answer is not spent
+    return _done(x)
+
+
+def _answer_in_chat(chain: dict, stage: str | None) -> str:
+    sid = stage_session(chain, stage) if stage else None
+    return f"{stage} needs a decision; answer it in its chat" + (f" (session {_public(sid[:8], 8)})" if sid else "")
+
+
+def _recheck_refusal(mode: str, stage: str, short: str, named_hung: bool) -> str:
+    """The sentence of a `chain-resume` that is refused because the session cannot be continued right now."""
+    if mode == "working":
+        return f"the {stage} session {short} is still working; nothing resumed. Let it finish, or stop it first"
+    if mode == "terminal":
+        return f"the {stage} session {short} is open in your terminal; continue it there"
+    if mode == "waiting":
+        return f"the {stage} session {short} is waiting for your answer in its chat; answer it there"
+    if mode == "live-work":
+        if named_hung:
+            return f"its background job is still running; check it in session {short}"
+        return f"the {stage} session {short} still has background work running; nothing was stopped or resumed"
+    return f"the {stage} session {short} could not be read just now; nothing was stopped or resumed. Try again"
+
+
+def _resume_recheck(x: _Ctx, chain: dict, state: str, again: tuple[str, str, str]) -> Decision | None:
+    """`chain-resume` on a stop whose stage's own conversation can be asked to check again (`recheck_session`, or a
+    `waiting-retry` chain): an open idle session is stopped and resumed (never a second session beside it), an ended one
+    is reopened with the same prompt. A session that is busy, open in a terminal, waiting on a question, still running its
+    background job or unreadable is never touched: the chain-resume is refused. None = the conversation is gone and not
+    found: the caller goes on as it did before (a `waiting-retry` chain is refused here instead)."""
+    stage, sid, recheck = again
+    facts = x.obs.get("session_facts")
+    mode = session_mode(facts)
+    short = _public(sid[:8], 8)
+    if mode == "gone":
+        if state == "waiting-retry":
+            return _refused(chain, "its conversation could not be reopened",
+                            f"the {stage} conversation {short} could not be reopened; check it yourself")
+        return None
+    if mode not in ("continue", "reopen"):
+        named = named_stop_line(chain) if mode == "unread" else None  # the stop's own instruction, as Step 2 worded it
+        return _refused(chain, f"the session cannot be continued ({mode})",
+                        named or _recheck_refusal(mode, stage, short, chain.get("reason") == HUNG_SESSION))
+    c = x.c
+    on_launch = None
+    rid = None
+    if state == "waiting-retry":
+        rid, on_launch = c["retry"]["record_id"], {"retry": 1}  # the same resume the tick makes: the count is charged
+    else:
+        kind, rec, _why = _verdict(x, stage, any_session=True, since=0)
+        if kind == "notcont" and rec is not None and rec["session_id"] == sid:
+            rid = rec["record_id"]  # marked used with the request, so it stays history while the session answers
+    x.event("chain-resume-recheck", stage=stage, session=short, mode=mode, recheck=recheck, state=state,
+            background_live=(facts.get("background") or {}).get("live") if isinstance(facts, dict) else None)
+    x.d.row_state = state
+    x.request("user-resume", "resume", stage, rid, resume={"session_id": sid, "recheck": recheck}, on_launch=on_launch,
+              reuse=True)
+    if x.d.held and not x.d.launches and c["state"] == state:
+        return _refused(chain, x.d.held, f"held: {x.d.held}")
     return _done(x)
 
 

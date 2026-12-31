@@ -21,6 +21,11 @@
 # plan that ADDS worktree support run on its own branch. A repo that already has support ignores
 # the flag (warning) and takes its normal path. `rm --init` likewise lets such a worktree be removed.
 #
+# `<repo>` = `stronghold` names the stronghold itself ($STRONGHOLD, no sub-repo dir): `new` fetches
+# origin/main and makes a plain worktree at <primary>/.claude/worktrees/<slug> (no .worktree.env,
+# links, ports or setup hooks; a new branch is cut from origin/main; BRANCH=main is refused), and
+# `rm` / `ls` work on it like on any repo. Unscoped `ls` still lists sub-repos only.
+#
 # Generic `new` also appends the paths it creates (/.worktree.env and each link) to the repo's
 # shared .git/info/exclude (local, never tracked) so a clean worktree can be removed non-force.
 #
@@ -47,6 +52,8 @@ REPO_DIR=""
 OWNED=0
 # 1 when --init was passed.
 INIT=0
+# Set by _wt_repo_dir: 1 when the repo is the stronghold itself (no seam keys, links, ports or env file).
+STRONGHOLD_MODE=0
 # Set by _wt_find_branch.
 _WT_FOUND_PATH=""
 _WT_FOUND_LOCKED=0
@@ -73,6 +80,13 @@ _wt_repo_dir() {
       return 1
       ;;
   esac
+  STRONGHOLD_MODE=0
+  # The stronghold is its own repo: `stronghold` names $STRONGHOLD itself (never a sub-repo dir).
+  if [ "$1" = "stronghold" ] && [ ! -e "$STRONGHOLD/stronghold/.git" ] && [ -e "$STRONGHOLD/.git" ]; then
+    STRONGHOLD_MODE=1
+    REPO_DIR="$STRONGHOLD"
+    return 0
+  fi
   if [ ! -e "$STRONGHOLD/$1/.git" ]; then
     wt_die "no such repo $1"
     return 1
@@ -100,8 +114,12 @@ _wt_has_seam_keys() {
 # _wt_preamble <owned-target> <repo> — the only thing `new` and `rm` share. Sets REPO_DIR/OWNED.
 _wt_preamble() {
   local target="$1" repo="$2"
+  STRONGHOLD_MODE=0
   _wt_repo_dir "$repo" || return 1
   OWNED=0
+  if [ "$STRONGHOLD_MODE" -eq 1 ]; then
+    return 0
+  fi
   if _wt_owns_target "$REPO_DIR" "$target"; then
     OWNED=1
     return 0
@@ -240,7 +258,68 @@ cmd_new() {
     make -C "$REPO_DIR" worktree-new "name=$(_wt_make_value "$slug")" "b=$(_wt_make_value "$branch")" ${WT_FROM:+"from=$WT_FROM"} || owned_rc=$?
     return "$owned_rc"
   fi
+  if [ "$STRONGHOLD_MODE" -eq 1 ]; then
+    _wt_new_stronghold "$repo" "$branch" "$slug"
+    return
+  fi
   _wt_new_generic "$repo" "$branch" "$slug"
+}
+
+# _wt_new_stronghold <repo> <branch> <slug> — a plain worktree of the stronghold at
+# <primary>/.claude/worktrees/<slug>: no .worktree.env, links, ports or setup hooks. A new branch is
+# cut from origin/main after a fetch, so it never starts from a stale local main; a refused or
+# failed fetch refuses the whole command (nothing is created).
+_wt_new_stronghold() {
+  local repo="$1" branch="$2" slug="$3" primary_root path line
+  case "$branch" in
+    main | origin/main | refs/heads/main)
+      wt_die "$repo: a worktree on main is refused; ~/code itself is the main checkout (use a stronghold/<topic> branch)"
+      return 1
+      ;;
+  esac
+  primary_root="$(wt_primary_root "$REPO_DIR")" || return 1
+  path="$primary_root/.claude/worktrees/$slug"
+  if [ -e "$path" ] || [ -L "$path" ]; then
+    wt_die "worktree directory $path already exists (slug \"$slug\")"
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        if [ "$(basename -- "${line#worktree }")" = "$slug" ]; then
+          wt_die "another worktree (${line#worktree }) already uses the slug \"$slug\""
+          return 1
+        fi
+        ;;
+    esac
+  done <<EOF
+$(git -C "$REPO_DIR" worktree list --porcelain)
+EOF
+  if ! git -C "$REPO_DIR" check-ignore -q ".claude/worktrees/$slug/x" 2> /dev/null; then
+    wt_warn "$repo's .gitignore lacks .claude/worktrees/; add it so worktrees do not show as untracked"
+  fi
+  if git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$branch"; then
+    git -C "$REPO_DIR" worktree add "$path" "$branch" || return 1
+  elif git -C "$REPO_DIR" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
+    git -C "$REPO_DIR" worktree add --track -b "$branch" "$path" "origin/$branch" || return 1
+  elif [ -n "${WT_FROM:-}" ]; then
+    if ! git -C "$REPO_DIR" rev-parse --verify --quiet "${WT_FROM}^{commit}" > /dev/null; then
+      wt_die "FROM $WT_FROM is not a commit in $repo"
+      return 1
+    fi
+    git -C "$REPO_DIR" worktree add --no-track -b "$branch" "$path" "$WT_FROM" || return 1
+  else
+    if ! GIT_TERMINAL_PROMPT=0 timeout 120 git -C "$REPO_DIR" fetch --quiet origin main; then
+      wt_die "git fetch origin main failed in $repo; refusing to cut $branch from a possibly stale origin/main"
+      return 1
+    fi
+    if ! git -C "$REPO_DIR" show-ref --verify --quiet "refs/remotes/origin/main"; then
+      wt_die "origin/main not found in $repo after the fetch"
+      return 1
+    fi
+    git -C "$REPO_DIR" worktree add --no-track -b "$branch" "$path" "origin/main" || return 1
+  fi
+  printf 'wt: created %s on branch %s\n' "$path" "$branch"
 }
 
 _wt_new_generic() {
@@ -453,8 +532,13 @@ _wt_rm_generic() {
   local repo="$1" path="$2"
   local teardown ports project expected recorded
   local -a teardown_targets
-  teardown="$(seam_raw "$REPO_DIR/CLAUDE.md" "Worktree teardown")"
-  ports="$(seam_raw "$REPO_DIR/CLAUDE.md" "Worktree ports")"
+  teardown=""
+  ports=""
+  # The stronghold has no teardown or ports: its worktrees are plain checkouts.
+  if [ "$STRONGHOLD_MODE" -eq 0 ]; then
+    teardown="$(seam_raw "$REPO_DIR/CLAUDE.md" "Worktree teardown")"
+    ports="$(seam_raw "$REPO_DIR/CLAUDE.md" "Worktree ports")"
+  fi
 
   if [ ! -d "$path" ]; then
     wt_warn "$path is missing on disk; skipping teardown and docker cleanup"

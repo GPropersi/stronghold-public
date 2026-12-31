@@ -67,7 +67,7 @@ def _blocked_by_steps(plan: Path, doc: plan_parse.PlanDoc, no_pr: bool) -> list[
     return [
         str(step.n) for step in sorted(steps, key=lambda s: s.start)
         if plan_deps._blocked_text(step.blocked) is not None
-        and plan_deps.status_rank(step.status, no_pr) < plan_deps.RANKS["merged"]
+        and plan_deps.status_rank(step.status, plan_deps.step_no_pr(no_pr, plan, doc, step)) < plan_deps.RANKS["merged"]
     ]
 
 
@@ -99,6 +99,31 @@ def _confirmed(ctx: base.Context, repo: str, branch: str, worktree: str) -> bool
         return None
 
 
+STRONGHOLD_BRANCH_RE = re.compile(r"^stronghold/[a-z0-9]+(?:-[a-z0-9]+)*$")
+STRONGHOLD_WORKTREE_RE = re.compile(r"^stronghold/\.claude/worktrees/[a-z0-9-]+$")
+
+
+def _check_stronghold_branch(ctx: base.Context, location: str, branch: str, worktree: str) -> list[base.Finding]:
+    """A stronghold plan carries `branch: stronghold/<kebab>` + `worktree: stronghold/.claude/worktrees/<slug>`, or neither."""
+    out: list[base.Finding] = []
+    branch_ok = bool(branch) and STRONGHOLD_BRANCH_RE.match(branch) is not None
+    if branch and not branch_ok:
+        out.append(base.Finding("error", "plans.stronghold-branch-format", location,
+                                f"`branch: {branch}` must be `stronghold/<kebab-name>` (stronghold plans never use `main` or a sub-repo branch name)"))
+    if worktree:
+        worktree_ok = STRONGHOLD_WORKTREE_RE.match(worktree) is not None
+        if not worktree_ok:
+            out.append(base.Finding("error", "plans.stronghold-branch-format", location,
+                                    f"`worktree: {worktree}` must look like stronghold/.claude/worktrees/<slug>"))
+        if not branch:
+            out.append(base.Finding("error", "plans.worktree-implies-branch", location,
+                                    "`worktree:` is set without `branch:`"))
+        elif branch_ok and worktree_ok and _confirmed(ctx, "stronghold", branch, worktree) is False:
+            out.append(base.Finding("warn", "plans.worktree-confirmed-by-porcelain", location,
+                                    f"`worktree: {worktree}` is not on branch {branch} in `git worktree list` (cache is stale)"))
+    return out
+
+
 def _check_plan(ctx: base.Context, bucket: str, state: str, plan: Path) -> list[base.Finding]:
     out: list[base.Finding] = []
     meta = wf_frontmatter.parse(plan)
@@ -113,15 +138,13 @@ def _check_plan(ctx: base.Context, bucket: str, state: str, plan: Path) -> list[
     branch = meta.get("branch", "")
     worktree = meta.get("worktree", "")
     if bucket in ctx.cfg["fixed_buckets"].values():
-        if branch:
-            out.append(base.Finding("error", "plans.branch-absent-for-stronghold", location,
-                                    "stronghold plans push to main and carry no `branch:`"))
+        out.extend(_check_stronghold_branch(ctx, location, branch, worktree))
     elif branch and repo:
         default = ctx.seam(repo).token("Default branch")
         if default and branch == default:
             out.append(base.Finding("error", "plans.branch-not-default", location,
                                     f"`branch: {branch}` is the repo's default branch (omit it for default-branch plans)", repo))
-    if worktree:
+    if worktree and bucket not in ctx.cfg["fixed_buckets"].values():
         pattern = rf"^{re.escape(repo)}/\.claude/worktrees/[a-z0-9-]+$" if repo else None
         valid = pattern is not None and re.match(pattern, worktree) is not None
         if not valid:

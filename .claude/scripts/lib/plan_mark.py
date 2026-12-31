@@ -460,11 +460,26 @@ def _roll_up(sub_path: Path) -> tuple[str, Path, int] | None:
     return f"{master.parents[2].name}/{master.stem} step {outcome['step']}", master, int(str(outcome["step"]))
 
 
+def _landing_gated(path: Path, label: str) -> bool:
+    """True when the master step `label` lands through the stronghold landing command (a `stronghold/` branch), so its
+    bare `done` is not merged. Unreadable or unknown steps are not gated here; `record_status` raises for them."""
+    try:
+        doc = plan_parse.parse_plan(path)
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return False
+    for step in [*doc.steps, *plan_deps.lettered_steps(lines)]:
+        if str(step.n) == str(label):
+            return not plan_deps.step_no_pr(True, path, doc, step)
+    return False
+
+
 def _record(path: Path, spec: str, verb: str, label: str) -> int:
     """`deployed`/`live-checked`: rewrite the step's Status under the lock (exit 0, 4, 6, 7)."""
     target: int | str = int(label) if label.isdigit() else label
     root = default_plans_dir().parent
     no_pr = path.parents[2].name in set(base.load_config(root)["fixed_buckets"].values())
+    no_pr = no_pr and not _landing_gated(path, label)
     today = datetime.now().date().isoformat()
     try:
         locked_rewrite(path, lambda text: record_status(text, target, verb, no_pr, today))

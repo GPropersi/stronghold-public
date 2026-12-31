@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import fnmatch
 import re
+from collections.abc import Iterator
+from pathlib import Path
 
 import wf_lint_base as base
 
@@ -48,12 +50,62 @@ def _png_checks(ctx: base.Context) -> list[base.Finding]:
 
 
 def _load_allowlist(ctx: base.Context) -> tuple[set[str], list[str]]:
-    values: set[str] = set()
-    globs: list[str] = []
     try:
         text = (ctx.root / ".claude" / "secret-scan-allow.txt").read_text()
     except OSError:
-        return values, globs
+        return set(), []
+    return _allowlist_from_text(text)
+
+
+def _scan_line(line: str, allowed: set[str]) -> list[str]:
+    names = []
+    for name, pattern in SECRET_PATTERNS:
+        for match in pattern.finditer(line):
+            if match.group(0) not in allowed:
+                names.append(name)
+                break
+    return names
+
+
+COMMIT_MARK = "@@COMMIT@@ "
+HUNK_RE = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _added_lines(diff: str) -> Iterator[tuple[str, str, int, str | None]]:
+    """Yield (commit, path, line number, text) for every added line of a -U0 diff or `git log -p`
+    output whose commits are headed by a COMMIT_MARK line (commit is "" without one). A hunk whose
+    path cannot be read yields (commit, "", number, None) once; its lines are not yielded."""
+    commit, path, number = "", "", 0
+    old_left = new_left = 0  # hunk line budget: any "+" line inside a hunk is content
+    for line in diff.split("\n"):
+        if old_left or new_left:
+            if line.startswith("+"):
+                new_left -= 1
+                number += 1
+                if path:
+                    yield commit, path, number, line[1:]
+            elif line.startswith("-"):
+                old_left -= 1
+            continue
+        if line.startswith(COMMIT_MARK):
+            commit, path = line[len(COMMIT_MARK):].strip(), ""
+        elif line.startswith("diff --git"):
+            path = ""
+        elif line.startswith("+++ "):
+            path = line[6:].split("\t")[0] if line.startswith("+++ b/") else ""
+        elif line.startswith("@@"):
+            found = HUNK_RE.match(line)
+            if found:
+                old_left = int(found.group(1) or 1)
+                new_left = int(found.group(3) or 1)
+                number = int(found.group(2)) - 1
+                if not path:
+                    yield commit, "", number, None
+
+
+def _allowlist_from_text(text: str) -> tuple[set[str], list[str]]:
+    values: set[str] = set()
+    globs: list[str] = []
     for raw in text.splitlines():
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -65,14 +117,29 @@ def _load_allowlist(ctx: base.Context) -> tuple[set[str], list[str]]:
     return values, globs
 
 
-def _scan_line(line: str, allowed: set[str]) -> list[str]:
-    names = []
-    for name, pattern in SECRET_PATTERNS:
-        for match in pattern.finditer(line):
-            if match.group(0) not in allowed:
-                names.append(name)
-                break
-    return names
+def scan_range(root: Path, rev_range: str, allowlist_text: str = "") -> list[base.Finding]:
+    """Scan the lines added by every commit of `rev_range` (merge commits included, diffed against each
+    parent) for token patterns. A token added and removed again inside the range is still found.
+    `allowlist_text` is the content of secret-scan-allow.txt to honour (the caller chooses whose).
+    A finding names the commit, file and line, never the matched value; a git failure is a finding."""
+    allowed, globs = _allowlist_from_text(allowlist_text)
+    code, diff = base.git(
+        root, "log", "-m", "-p", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMR", f"--format={COMMIT_MARK}%H", rev_range,
+    )
+    if code != 0:
+        return [base.Finding("error", "secrets.no-token-patterns", rev_range,
+                             "git log failed, so the range was not scanned")]
+    out: list[base.Finding] = []
+    for commit, path, number, text in _added_lines(diff):
+        if text is None:
+            out.append(base.Finding("error", "secrets.no-token-patterns", f"{commit[:12]}",
+                                    "cannot determine the path of a hunk, so it was not scanned"))
+        elif not any(fnmatch.fnmatch(path, g) for g in globs):
+            for name in _scan_line(text, allowed):
+                out.append(base.Finding("error", "secrets.no-token-patterns", f"{commit[:12]}:{path}:{number}",
+                                        f"matches the {name} pattern (value not shown)"))
+    return out
 
 
 def _secret_checks(ctx: base.Context) -> list[base.Finding]:
@@ -91,32 +158,13 @@ def _secret_checks(ctx: base.Context) -> list[base.Finding]:
             ctx.root, "diff", "--cached", "-U0", "--no-color", "--no-ext-diff", "--no-textconv",
             "--src-prefix=a/", "--dst-prefix=b/", "--diff-filter=ACMR",
         )
-        path, number = "", 0
-        old_left = new_left = 0  # hunk line budget: any "+" line inside a hunk is content
-        for line in diff.split("\n") if code == 0 else []:
-            if old_left or new_left:
-                if line.startswith("+"):
-                    new_left -= 1
-                    number += 1
-                    if path and not skip(path):
-                        for name in _scan_line(line[1:], allowed):
-                            flag(path, number, name)
-                elif line.startswith("-"):
-                    old_left -= 1
-                continue
-            if line.startswith("diff --git"):
-                path = ""
-            elif line.startswith("+++ "):
-                path = line[6:].split("\t")[0] if line.startswith("+++ b/") else ""
-            elif line.startswith("@@"):
-                found = re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
-                if found:
-                    old_left = int(found.group(1) or 1)
-                    new_left = int(found.group(3) or 1)
-                    number = int(found.group(2)) - 1
-                    if not path:
-                        out.append(base.Finding("error", "secrets.no-token-patterns", "(staged diff)",
-                                                "cannot determine the path of a staged hunk, so it was not scanned"))
+        for _commit, path, number, text in _added_lines(diff if code == 0 else ""):
+            if text is None:
+                out.append(base.Finding("error", "secrets.no-token-patterns", "(staged diff)",
+                                        "cannot determine the path of a staged hunk, so it was not scanned"))
+            elif not skip(path):
+                for name in _scan_line(text, allowed):
+                    flag(path, number, name)
         return out
     for path in _tracked(ctx):
         file = ctx.root / path

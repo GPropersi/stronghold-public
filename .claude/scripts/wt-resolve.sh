@@ -12,13 +12,16 @@
 #           current-branch (no branch given: the primary's current branch)
 # A `worktree:` value is trusted only if `git worktree list --porcelain` lists that path on
 # exactly refs/heads/<branch>; otherwise it is ignored and `stale-worktree` is reported.
-# A prunable block or one whose path is missing counts as absent. `repo: stronghold` and
-# default-branch plans never get a worktree. --plan reads branch:/worktree: from the plan and
+# A prunable block or one whose path is missing counts as absent. Default-branch plans never get a
+# worktree. A `repo: stronghold` plan resolves like a sub-repo plan: with a `branch:` it is `linked`
+# (the value is written `stronghold/.claude/worktrees/<slug>`: the leading `stronghold/` is stripped
+# and the rest maps under the stronghold, and worktree_rel is emitted in that same prefixed form);
+# with no `branch:` (a docs-only plan) it stays `primary`. --plan reads branch:/worktree: from the plan and
 # maps <repo> to its `Plans bucket` seam key (`plan-repo-mismatch` when the plan's repo: differs).
 # --assert also checks `git branch --show-current` of the result equals the branch.
 #
 # Env: STRONGHOLD_DIR  override the stronghold root (test seam; default: this script's checkout)
-# problems: stale-worktree (also for a worktree: value on a stronghold/default-branch plan),
+# problems: stale-worktree (also for a worktree: value on a default-branch plan),
 #   plan-repo-mismatch, assert-skipped-no-worktree (--assert with kind=none: nothing to check, exit 0)
 # Exit: 0 ok | 2 usage | 3 --assert mismatch | 4 repo has no usable git, or --plan and no `Plans bucket` key
 set -euo pipefail

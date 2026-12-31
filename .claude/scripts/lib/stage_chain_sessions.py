@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Protocol
 
 import stage_chain
+import stage_chain_background as background
 import stage_chain_world as world
 import stage_result
 
@@ -71,6 +72,12 @@ class LaunchRefused(Exception):
     """Certain: nothing was started or changed."""
 
 
+class LaunchCalledOff(LaunchRefused):
+    """A precondition that held when the launch was decided no longer holds (the session turned busy, is open in a
+    terminal, its background work could not be read...). Raised BEFORE anything was stopped or resumed: the launch is
+    called off without a failure, never counted toward the breaker."""
+
+
 class AdapterError(Exception):
     """The call may have had an effect (or failed in a way that cannot be told); the outcome is unknown."""
 
@@ -104,6 +111,11 @@ class Sessions(Protocol):
     def stop(self, session_id: str) -> None:
         """`claude stop <id>`; the conversation is kept. A session that is not listed is already gone: no error."""
 
+    def continue_session(self, session_id: str, prompt: str, deadline: float | None = None) -> None:
+        """Ask an IDLE background session (no live work) to check again: stop it, wait until it reads stopped, resume it.
+        Re-reads everything itself (see `continue_session`). `LaunchCalledOff` before any stop when it is no longer idle;
+        `LaunchRefused` after a stop that was not followed by a resume; an `AdapterError` from the resume is not wrapped."""
+
     def progress_at(self, session_id: str, extra: tuple | list = ()) -> float | None:
         """Newest mtime across the session's transcript, subagent files and the `extra` paths (hostq output); None when
         unknown."""
@@ -111,6 +123,12 @@ class Sessions(Protocol):
     def transcript_info(self, session_id: str) -> dict:
         """{"found": True|False|None, "last": {"type", "error"}|None}: whether the conversation file exists (None: could
         not be told) and, of its last complete entry, only its type and its error field (never message text)."""
+
+    def background_work(self, session_id: str) -> dict:
+        """{"found": True|None, "live": int, "kinds": [str], "oldest_at": float|None}: the background jobs and helper
+        agents the session started that have not reported an end yet. `found` None means unknown (unreadable file, bad
+        id, a read that could not finish): callers then behave as they did before this fact existed. Counts, kinds and
+        a start time only; never message text or tool output."""
 
     def first_prompt(self, session_id: str) -> str | None:
         """The first user message of the session (masked, one line, at most PROMPT_CHARS), or None when it cannot be
@@ -152,6 +170,82 @@ def waiting_session_gone(chain: dict, listing: list | None) -> bool | None:
     """`session_ended` for the session a chain stopped by its stage's question is waiting on; None when it waits on none."""
     waiting = stage_chain.waiting_session(chain)
     return None if waiting is None else session_ended(listing, waiting[1])
+
+
+STOP_WAIT = 10.0  # seconds a stopped session gets to read stopped before nothing is resumed
+STOP_POLL = 2.0
+
+
+def _idle_entry(entry: dict) -> bool:
+    """A listed live session that is waiting for nothing: state `blocked`, not busy, not waiting, no `waitingFor`."""
+    return entry.get("state") == "blocked" and entry.get("status") not in ("busy", "waiting") and not entry.get("waitingFor")
+
+
+def _read_idle(adapter: Sessions, session_id: str) -> dict | None:
+    """The one listed entry of `session_id` when it is a live, idle background session with no live background work
+    (`found` True and `live` 0; `found` None is unknown, never idle); None for a session with no live pid. Raises
+    `LaunchCalledOff` for every reading that no longer permits a stop: this is the last guard before `claude stop`."""
+    try:
+        listed = adapter.list()
+    except Exception as exc:  # noqa: BLE001 - nothing was touched yet
+        raise LaunchCalledOff(f"sessions could not be listed ({type(exc).__name__})") from exc
+    entries = [e for e in listed if isinstance(e, dict) and e.get("sessionId") == session_id]
+    if not entries:
+        raise LaunchRefused("session is not listed; nothing to resume")  # a resume would refuse it too: a failure, not a race
+    if len(entries) != 1:
+        raise LaunchCalledOff("the session is listed more than once")
+    entry = entries[0]
+    if not world.pid_alive(entry.get("pid")):
+        return None  # nothing runs: a plain resume (which re-checks the state itself)
+    if entry.get("kind") != "background":
+        raise LaunchCalledOff("the session is open in a terminal, not a background session")
+    if not _idle_entry(entry):
+        raise LaunchCalledOff("the session is working or waiting on a question")
+    try:
+        work = adapter.background_work(session_id)
+    except Exception as exc:  # noqa: BLE001
+        raise LaunchCalledOff(f"its background work could not be read ({type(exc).__name__})") from exc
+    if not isinstance(work, dict) or work.get("found") is not True:
+        raise LaunchCalledOff("its background work could not be read")
+    if work.get("live") != 0:
+        raise LaunchCalledOff("the session has live background work")
+    return entry
+
+
+def continue_session(adapter: Sessions, session_id: str, prompt: str, deadline: float | None = None,
+                     wait: float = STOP_WAIT, poll: float = STOP_POLL) -> None:
+    """Ask an idle background session to check again. It re-reads the listing and the background work itself and trusts
+    nothing decided earlier. A live idle session with no live work is stopped, given `wait` seconds to read stopped
+    (never past `deadline`), then resumed; a session with no live pid is resumed as it is.
+      precondition no longer holds -> LaunchCalledOff, before any stop (nothing changed);
+      stop failed, did not read stopped in time, or the deadline hit after the stop -> LaunchRefused ("stopped, not
+        resumed": nothing was resumed, so `chain-resume` may reopen it);
+      `resume` refused for certain -> LaunchRefused as it is; any other `resume` error propagates (it MAY have started)."""
+    entry = _read_idle(adapter, session_id)
+    if entry is not None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise LaunchCalledOff("too little of this tick is left to stop and resume the session")
+        try:
+            adapter.stop(session_id)
+        except Exception as exc:  # noqa: BLE001 - a failed stop resumes nothing
+            raise LaunchRefused(f"the session could not be stopped, nothing was resumed ({type(exc).__name__}: {exc})") from exc
+        limit = time.monotonic() + wait
+        if deadline is not None:
+            limit = min(limit, deadline)
+        while True:
+            try:
+                listed = adapter.list()
+                ended = session_ended(listed, session_id) is True \
+                    or not any(isinstance(e, dict) and e.get("sessionId") == session_id for e in listed)
+            except Exception as exc:  # noqa: BLE001
+                raise LaunchRefused(f"the session was stopped but not resumed: the sessions could not be listed "
+                                    f"({type(exc).__name__})") from exc
+            if ended:
+                break
+            if time.monotonic() + poll > limit:
+                raise LaunchRefused("the session was stopped but not resumed: it did not read stopped in time")
+            time.sleep(poll)
+    adapter.resume(session_id, prompt)
 
 
 def timeout_for(default: int) -> float:
@@ -373,9 +467,11 @@ class Outcome:
 class RealSessions:
     """Runs the real `claude`."""
 
-    def __init__(self, claude: str | None = None, projects_dir: Path | None = None) -> None:
+    def __init__(self, claude: str | None = None, projects_dir: Path | None = None, cache_dir: Path | None = None) -> None:
         self._claude = claude
         self.projects_dir = projects_dir or Path.home() / ".claude" / "projects"
+        self.cache_dir = cache_dir  # where background scan state is kept; None: the watcher's state folder
+        self.last_background_bytes = 0
         self.journal: list[dict] = []
         self._env: dict | None = None
 
@@ -597,6 +693,9 @@ class RealSessions:
         if out.timed_out or out.rc != 0:
             raise AdapterError(f"claude stop failed (rc={out.rc}, timed_out={out.timed_out}): " + self._brief(out.text))
 
+    def continue_session(self, session_id: str, prompt: str, deadline: float | None = None) -> None:
+        continue_session(self, session_id, prompt, deadline)
+
     # --- progress
     def progress_at(self, session_id: str, extra: tuple | list = ()) -> float | None:
         """Newest mtime across the transcript, `subagents/*`, tool-results and the `extra` paths (hostq job output).
@@ -664,6 +763,40 @@ class RealSessions:
             if isinstance(entry, dict):
                 return {"found": True, "last": entry_summary(entry)}
         return {"found": True, "last": None}
+
+    def _transcript_path(self, session_id: str) -> Path | None:
+        for project in self.projects_dir.iterdir():
+            candidate = project / f"{session_id}.jsonl"
+            if candidate.is_file():
+                return candidate
+        return None
+
+    def _background_unknown(self, session_id: str, reason: str) -> dict:
+        self.journal.append({"event": "background-unknown", "session_id": session_id, "reason": reason})
+        return background.unknown()
+
+    def background_work(self, session_id: str) -> dict:
+        """See `Sessions.background_work`. Reads only the bytes appended since the last call (scan state is kept in a
+        small file per session); `last_background_bytes` is the byte count of the latest call, for tests."""
+        self.last_background_bytes = 0
+        if not isinstance(session_id, str) or not world.SESSION_ID.match(session_id):
+            return background.unknown()
+        try:
+            path = self._transcript_path(session_id)
+        except OSError:
+            return self._background_unknown(session_id, "projects folder unreadable")
+        if path is None:
+            return background.unknown()
+        cache = (self.cache_dir or stage_result.state_dir() / "background-scan") / f"{session_id}.json"
+        state = background.load_state(cache)
+        try:
+            state, read = background.scan(path, state)
+        except background.ScanError as error:
+            return self._background_unknown(session_id, str(error))
+        self.last_background_bytes = read
+        if not background.save_state(cache, state):
+            self.journal.append({"event": "background-state-unsaved", "session_id": session_id})
+        return background.summary(state)
 
     def first_prompt(self, session_id: str) -> str | None:
         if not isinstance(session_id, str) or not world.SESSION_ID.match(session_id):
@@ -793,6 +926,7 @@ class FakeSessions:
         self.on_list = None  # test hook: called on every list()
         self.hide_launched = False  # a launched session is not listed (the supervisor has not registered it yet)
         self.transcripts: dict[str, dict] = {}  # session id -> transcript_info answer (default: found, no error entry)
+        self.background: dict[str, dict] = {}  # session id -> background_work answer (default: unknown)
         self.on_stop = None  # test hook: called with the session id inside stop(), before it takes effect
         self.stop_changes_state = False  # stop() marks the listed session `stopped` (as `claude stop` does)
         self.progress_effect = None  # test hook: called with the session id on every progress_at()
@@ -851,6 +985,9 @@ class FakeSessions:
                 if session["sessionId"] == session_id:
                     session.update(state="stopped", pid=None)
 
+    def continue_session(self, session_id: str, prompt: str, deadline: float | None = None) -> None:
+        continue_session(self, session_id, prompt, deadline, wait=0.05, poll=0.01)
+
     def progress_at(self, session_id: str, extra: tuple | list = ()) -> float | None:
         self.calls.append(("progress_at", session_id, tuple(str(p) for p in extra)))
         if self.progress_effect is not None:
@@ -860,6 +997,10 @@ class FakeSessions:
     def transcript_info(self, session_id: str) -> dict:
         self.calls.append(("transcript_info", session_id))
         return self.transcripts.get(session_id, {"found": True, "last": None})
+
+    def background_work(self, session_id: str) -> dict:
+        self.calls.append(("background_work", session_id))
+        return dict(self.background.get(session_id, background.unknown()))
 
     def first_prompt(self, session_id: str) -> str | None:
         self.calls.append(("first_prompt", session_id))
