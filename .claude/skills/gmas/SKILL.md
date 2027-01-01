@@ -98,7 +98,7 @@ Use **`AskUserQuestion` with `multiSelect: true`**: each option's label is the w
 
    This path is textually identical to the sandbox-excluded `__STRONGHOLD__` entry, so it runs without a prompt and gmas's cwd stays the sub-repo (the rerun `echo n | git cleanup` below depends on that). Never substitute a static `~/code/...` literal for the resolved path.
 
-If a removal fails (e.g. a dirty tree, or a repo with no worktree support), report the refusal text verbatim and do **not** retry with `--force` or work around it with a raw `git worktree remove` — the sandbox hook defers `--force` to a prompt, and the user can run it themselves. A worktree cannot remove the tree it is running in, which is why the script never lists the current one; likewise it never lists locked worktrees (a non-force remove fails on them).
+`wt.sh rm` first stops the dev servers and hostq jobs running inside the worktree. If a removal fails (e.g. a dirty tree, a process that will not stop or a Claude session working in it, or a repo with no worktree support), report the refusal text in one line (verbatim) and do **not** retry with `--force` or work around it with a raw `git worktree remove` — the sandbox hook defers `--force` to a prompt, and the user can run it themselves. A worktree cannot remove the tree it is running in, which is why the script never lists the current one; likewise it never lists locked worktrees (a non-force remove fails on them).
 
 If no worktree was removed (the user selected none, or every removal failed): if Step 3 printed `No branches to clean up.`, go to Step 6 and report; if it listed candidates, Step 4 uses the Step 3 `Will delete:` list.
 

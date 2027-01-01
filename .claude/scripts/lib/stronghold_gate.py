@@ -17,8 +17,12 @@ Record: <git-common-dir>/stronghold-gate/gate-<gate_tree>.json (schema 1), keyed
 lib/stronghold_paths.py so plans/changelog changes never invalidate it. Status `running` is written
 first, then `pass`/`fail`; SIGTERM/SIGINT/SIGHUP stop the suite and leave `interrupted` (never a pass).
 Exit codes: 0 ok, 1 a suite failed, 2 usage, 3 precondition (primary clone, wrong branch, dirty tracked
-files, branch main, main moved, live_only change, HEAD moved or files changed while running),
-4 could not run (fetch failed, core.hooksPath not the expected path, git failure), 128+N interrupted.
+files, branch main, live_only change, a main conflict or a failed review-check after merging a moved main,
+HEAD moved or files changed while running), 4 could not run (fetch failed, core.hooksPath not the expected
+path, git failure), 5 the range secret scan found something (precheck and run; findings on stdout, no suite
+runs; the `scan` subcommand itself keeps exit 1), 128+N interrupted.
+A main that moved is merged by `run` inside the job, before any suite (`gate: merged main, HEAD now <sha>`);
+`precheck` stays read-only and never stops for it.
 Env: SG_LOG_DIR (suite logs, default /tmp/claude), SG_HOOKS_PATH (explicit override of the expected core.hooksPath, default
 <live tree>/.claude/githooks), SG_FETCH_TIMEOUT (60), SG_SUITE_TIMEOUT (3600),
 SG_SCAN_TIMEOUT (300).
@@ -39,6 +43,7 @@ from pathlib import Path
 LIB_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB_DIR))
 
+import main_merge  # noqa: E402
 import stronghold_paths  # noqa: E402
 import wf_lint_hygiene  # noqa: E402
 
@@ -218,9 +223,26 @@ def preconditions(root: Path, branch: str) -> None:
     check_hooks_path(root)
     fetch_main(root)
     check_hook_file(root)
-    if git(root, "merge-base", "--is-ancestor", f"origin/{MAIN}", "HEAD").returncode != 0:
-        raise Stop(3, f"main moved: run `git merge origin/{MAIN}`, then the gate again")
+    # A main that moved is not a refusal here: `run` merges it inside the job (merge_main_for_run).
     check_live_only(root)
+
+
+def merge_main_for_run(root: Path, branch: str) -> str:
+    """Merge a moved origin/main before any suite when the review still holds; returns the (new) HEAD sha.
+
+    Exit 3 only on a conflict or a failed review-check; the merge stays in HEAD when only the review fails."""
+    try:
+        merged = main_merge.merge_clean_main(root)
+    except main_merge.MainMergeBlocked as exc:
+        raise Stop(3, exc.message) from None
+    if merged is None:
+        return git_out(root, "rev-parse", "HEAD")
+    check_live_only(root)
+    if cmd_review_check(branch) != 0:
+        raise Stop(3, f"merged origin/{MAIN} (HEAD now {merged[:7]}) but no review record covers the merged change: "
+                      "review it again, then run the gate again")
+    print(f"gate: merged main, HEAD now {merged}")
+    return merged
 
 
 def make_record(root: Path, branch: str, sha: str, tree: str, status: str, suites: list[dict]) -> dict:
@@ -298,7 +320,7 @@ def cmd_run(branch: str, expect_sha: str | None) -> int:
         mark_interrupted(root, branch, expect_sha, [])
         raise Stop(3, "HEAD moved or tracked files changed while the gate was queued")
     preconditions(root, branch)
-    sha = git_out(root, "rev-parse", "HEAD")
+    sha = merge_main_for_run(root, branch)
     tree = stronghold_paths.gate_tree(root, sha)
     path = record_path(root, tree)
     if is_pass(read_record(path), tree):
@@ -306,6 +328,15 @@ def cmd_run(branch: str, expect_sha: str | None) -> int:
         # `running`, which would refuse the push and the landing for the whole re-run.
         print(f"pass {tree[:12]} {sha[:7]}")
         return 0
+    findings = scan_findings(root, f"origin/{MAIN}..{sha}")
+    if findings:
+        for line in findings:
+            print(line)
+        write_atomic(path, make_record(root, branch, sha, tree, "fail", [
+            {"command": f"scan origin/{MAIN}..{sha}", "exit": 5, "started_at": now_iso(), "duration_s": 0.0,
+             "log_path": ""}]))
+        print("stronghold-gate: fail: the range secret scan found something (no suite was run)", file=sys.stderr)
+        return 5
     suites: list[dict] = []
     write_atomic(path, make_record(root, branch, sha, tree, "running", suites))
     log_dir = Path(os.environ.get("SG_LOG_DIR", "/tmp/claude"))
@@ -344,7 +375,14 @@ def mark_interrupted(root: Path, branch: str, sha: str, suites: list[dict]) -> N
 
 
 def cmd_precheck(branch: str) -> int:
-    preconditions(checkout_root(), branch)
+    """Refusals only: read-only (fetch aside), never changes the checkout, never stops for a moved main alone."""
+    root = checkout_root()
+    preconditions(root, branch)
+    findings = scan_findings(root, f"origin/{MAIN}..HEAD")
+    if findings:
+        for line in findings:
+            print(line)
+        return 5
     print("ok")
     return 0
 
@@ -506,12 +544,17 @@ def cmd_review_check(branch: str) -> int:
     return 3
 
 
-def cmd_scan(rev_range: str) -> int:
-    root = checkout_root()
+def scan_findings(root: Path, rev_range: str) -> list[str]:
+    """One `<commit12>:<path>:<line>: <message>` per finding of the range secret scan (allowlist from origin/main)."""
     allow = git(root, "show", f"origin/{MAIN}:{ALLOWLIST}")
-    findings = wf_lint_hygiene.scan_range(root, rev_range, allow.stdout if allow.returncode == 0 else "")
-    for finding in findings:
-        print(f"{finding.location}: {finding.message}")
+    found = wf_lint_hygiene.scan_range(root, rev_range, allow.stdout if allow.returncode == 0 else "")
+    return [f"{finding.location}: {finding.message}" for finding in found]
+
+
+def cmd_scan(rev_range: str) -> int:
+    findings = scan_findings(checkout_root(), rev_range)
+    for line in findings:
+        print(line)
     return 1 if findings else 0
 
 

@@ -48,15 +48,21 @@ Then check the current branch (now the sub-repo checkout's). This skill never ru
 Entered when the working repo is the stronghold (`<repo-dir>` is `stronghold`, or the plan's `repo:` is `stronghold`) and `<worktree>` is a linked worktree under `~/code/.claude/worktrees/`. There is no PR and no remote branch: the branch lands on `main` through the gate and `stronghold-land.sh`. Every step below that is not named here runs as written, with the full 5-reviewer panel.
 
 - **Orchestrator rule.** The gate and land calls run at orchestrator level after a standalone `cd` into `<worktree>`, never from a subagent, and always as `~/code/.claude/scripts/stronghold-gate.sh` and `~/code/.claude/scripts/stronghold-land.sh` (the live copies).
-- **Step 0 is** `git fetch origin main`, then `git merge --no-edit origin/main` in `<worktree>`, then `stronghold-gate.sh precheck <branch>` (exit 0 proceeds; any other exit is a STOP with a `needs-user` record).
-- **Moved-main rounds (at most 3 per run).** When `origin/main` moved after the review, merge it again; `stronghold-gate.sh review-check <branch>` exit 0 keeps the review, otherwise re-review (Step 7c) and `stronghold-gate.sh review-record <branch> --review <file>` again. A merge conflict (run `git merge --abort`) or a fourth "main moved" STOPs with a `needs-user` record. Any other exit 1 or 3 STOPs with `needs-user`. Exit 4 is retried once.
+- **Step 0 is** `git fetch origin main`, then `git merge --no-edit origin/main` in `<worktree>`, then `stronghold-gate.sh precheck <branch>` (exit 0 proceeds; exit 5 goes to "Scan finding in unpushed history" below; any other exit is a STOP with a `needs-user` record).
+- **Scan finding in unpushed history (exit 5 from `precheck`, from the gate run, or in a moved-main round).** `stronghold-gate.sh` prints one `<commit12>:<path>:<line>: <message>` per finding. Never answer it with an allowlist entry, path glob or weaker scan. A commit already pushed (reachable from `origin/<branch>` or any remote ref): `needs-user` as for any other stop. Otherwise repair it without asking:
+  1. A fixture or obvious placeholder: rebuild it at run time (a prefix plus a generated tail), re-review (Step 7c) as for any code change, and commit the fix.
+  2. A value that may be real: remove it the same way and never push it. Send exactly ONE message (`stage-chain-alert.sh`, or the chain's own alert route when the run is chained; read which exists) naming the file and the pattern kind only, never the value, and saying the key should be replaced.
+  3. Run `~/code/.claude/scripts/history-repair.sh <worktree> --base origin/main`. It backs up the branch (`refs/backup/history-repair/<branch>/<epoch>`, local only), squashes the unpushed commits onto their merge-base with the same tree and rescans. It prints `HEAD <sha> backup <ref>` on success, then re-run the review check (`review-check`) and the gate on the new HEAD. Any nonzero exit of `history-repair.sh` (3 refused, 4 failed and restored, 5 a finding still present) is a STOP with a `needs-user` record that names the backup ref when one was written.
+  4. After the branch lands, run `~/code/.claude/scripts/history-repair.sh <worktree> --drop-backup <branch>`.
+  Write the proof for a false positive into the changelog line (what was removed and why it is no secret).
+- **Moved-main rounds (at most 3 per run).** `review-record` runs right after the last clean review, on the reviewed HEAD, **before any fetch or merge**. When `origin/main` moved after the review, merge it again; `stronghold-gate.sh review-check <branch>` exit 0 keeps the review (patch id unchanged), otherwise re-review (Step 7c) and `stronghold-gate.sh review-record <branch> --review <file>` again. When the merge already happened without a record, or `review-check` exits 3, re-review the current HEAD without asking; never edit the reviewed-HEAD by hand to a commit the reviewers did not see. A moved main where `review-check` exits 0 does not count toward the 3 rounds, with its own bound of 20 per run so it cannot loop forever. A merge conflict in Step 0 or in a round is resolved in the worktree, keeping the intent of both sides, then re-reviewed as `review-check` requires and re-gated, within the 3 rounds; ask (`AskUserQuestion`) only when the two sides truly disagree about what the software should do, and a declined, dismissed or unanswered question writes `needs-user` with the question in one line and `--cause merge-conflict`. A resolution that does not pass, or a fourth "main moved", runs `git merge --abort` where a merge is open and writes `blocked --clears claude --repair rerun-stage` (never `needs-user`), so the chain starts a fresh run. **Merge first for a STALE branch:** merge `origin/main`, run `stronghold-gate.sh precheck <branch>` again, and only a branch still stale moves to `stronghold/<slug>-r<N>` (the recipe in Step 0's STALE path, with no question). Step 0 already merges before its precheck, and `stronghold-gate.sh` reports no STALE result today. Any other exit 1 or 3 STOPs with `needs-user`. Exit 4 is retried once.
 - **Step 1 range is always `origin/main...HEAD`** (log `origin/main..HEAD`), never `origin/<branch>`. Steps 1b and 2d are skipped. Steps 2, 2c and 3-7c run as written.
 - **Verdict block.** The push-review file always ends with the Contract's block, also when there are no findings (template below, filled with the reviewed `HEAD` sha, each line on its own line). `lib/stronghold_gate.py` parses it.
 - **Re-review rule.** When a re-review is needed and no reviewer returned FAIL, all 5 reviewers run. Any commit after `review-record` other than a merge that `review-check` accepts is re-reviewed and recorded again before the gate.
 - **Chain authority.** Step 7d's Chain check (`stage-chain.sh policy`) runs unchanged. A `chain-launched` run re-runs `policy` immediately before every `land` call. Anything but exit 0 with valid JSON means no `land`: run Step 10 (sync) and write Step 10b's `needs-user` record with the reason "chain authority withdrawn". Step 8's PR-state comparison is skipped.
-- **Step 7d:** `stronghold-gate.sh review-record <branch> --review <file>` right after the last clean review, then `stronghold-gate.sh run <branch>` in the background (exit 75 retry, exit 90 STOP).
+- **Step 7d:** `stronghold-gate.sh review-record <branch> --review <file>` right after the last clean review, then `stronghold-gate.sh run <branch>` in the background (exit 75 retry, exit 90 STOP). A gate run that printed `gate: merged main, HEAD now <sha>` merged a moved `origin/main` itself before its suites: treat that sha as the gated head for the UI judgment comparison and for `land`. Merges the gate makes itself do not count toward the 3 moved-main rounds. Its exit 3 after such a merge (a conflict, or a review-check that no longer holds) is handled as in the moved-main rounds above; exit 5 is a scan finding, handled as above.
 - **Step 7d-ii:** the same UI judgment and approval before landing. There is no PR, so PR and remote-branch lookups are skipped; `ui_approved_head` is reused.
-- **Steps 7e and 9 are skipped.** Step 8 is `stronghold-land.sh land <branch> --plan <repo>/<plan>`; it also closes the plan's issue (a failed close warns with the retry command and does not fail the landing).
+- **Steps 7e and 9 are skipped.** Step 8 is `stronghold-land.sh land <branch> --plan <repo>/<plan>`, run in the background; it also closes the plan's issue (a failed close warns with the retry command and does not fail the landing). When main gained notes, `land` reruns the checks that read them through the queue before it pushes: exit 75 (a rerun check is queued): run `land` again and write nothing; exit 90 (too big alone under host memory pressure): STOP, as for the gate; killed for low memory: wait for capacity (the low-memory reap rule), then run `land` again; a failed rerun check is exit 3 as for any precondition. A chain run re-runs `policy` before each retry.
 - **Chain-owned session refused by `land`.** When `land` exits 2 with the planless-chain-land refusal, or exits 1 with "policy denied for a chain session", this session is chain-owned and its authority is gone or never covered a bare land. Do not retry or work around it (no env tricks). Print the exact copyable `stronghold-land.sh land <branch> --plan <repo>/<plan>` command for the user to run in their own terminal (one with no chain session id), run Step 10 (sync), write Step 10b's `needs-user` record with that reason, and stop.
 - **Steps 9b, 10, 10b and 11 run as written.** The `ready` record is written only after `land` exits 0, with `--landed-sha <the landed commit>` as evidence. The final report states the count of unticked after-merge boxes.
 
@@ -76,6 +82,12 @@ Every run ends by writing a result record at Step 10b, after the sync: each STOP
 
 **This check is REQUIRED before any other step. Never skip it.**
 
+**Find the plan and its split state first (no question).** Resolve the plan folder with `~/code/.claude/scripts/plan-folder.sh <repo-dir> <branch>` as its own Bash call, `match` only: use its `plan_dir` when `decision` is `match`, and never ask here (`ambiguous` and `no_match` leave Step 0 exactly as it is below, and Step 2 still asks as today). With a match, read `<plan-dir>/split/split-manifest.md` and list `<plan-dir>/split-void/` **before** deciding STALE or merging: the manifest's `merged` rows and the `split-void/` folder are what the two rules below read.
+
+**Merge first when a split was partly merged or voided.** When `<plan-dir>/split-void/` exists or the manifest holds a `merged` row, run `git fetch origin <default-branch>` and `git merge --no-edit origin/<default-branch>` in the branch's worktree before the precheck, **whatever** `make merge-check` or the precheck would say, so the review, the gate and the UI judgment all cover the head that holds the merged parts. A conflict is resolved keeping the intent of both sides ("Merge conflicts" below). A stop from this merge (a conflict not resolved, or a merge that fails) writes Step 10b's record, since the plan is known: `blocked` for a failure, `needs-user` only for the declined question below; the "No record on these paths" list in Step 10b does not cover it.
+
+**Merge conflicts (here, in Step 7e's check and after any moved `main`).** Resolve them keeping the intent of both sides, then go back through review, the gate and the UI judgment for the merged head. Ask (`AskUserQuestion`) **only** when the two sides truly disagree about what the software should do; a declined, dismissed or unanswered question writes `needs-user` with the question in one line. Run `git merge --abort` before a stop that leaves a merge open.
+
 Run, alone and at orchestrator level (see the Branch Guard cwd rule), from the sub-repo checkout:
 
 ```bash
@@ -85,7 +97,8 @@ Run, alone and at orchestrator level (see the Branch Guard cwd rule), from the s
 It fetches, detects commits already squash-merged into the default branch (by `git cherry` plus the merged-PR lookup), maps the changed paths onto the repo's `Push gate` rows, runs NO suites and writes NO result file, and prints one JSON report on stdout. A dirty working tree does NOT stop `--precheck` (only the full gate in Step 7d refuses one), so proceed to Step 1 whenever it exits 0. Read the exit code and the JSON, never judge staleness yourself:
 
 - **Exit 0** (`stale.status` is `CLEAN`): proceed to Step 1.
-- **Exit 3 with `STALE`** (or any other non-zero exit): **STOP.** Do not proceed to Step 1 or any other step. Relay the printed reason. For `STALE`:
+- **Exit 3 with `STALE` and the manifest holds `merged` rows (also for a STALE reported by the gate in Step 7d): ask nothing.** Merge `origin/<default-branch>` into the branch first (already done above when `split-void/` exists or a row is `merged`) and run `push-gate.sh --precheck <branch>` again: `CLEAN` goes on with the **same branch name**. Only a branch still STALE after that merge runs the "Move to a fresh branch" recipe of item 4 below (backup, `make wt-new`, two-dot diff, commit) onto `<branch>-r<N>` (`<branch>` without an earlier `-r<N>`; `N` the next free number, from 2), with no question. Before any record, write the plan's `branch:` frontmatter to the new branch and its `worktree:` to the new worktree (the latter only once `wt-resolve.sh` or porcelain confirms it). The handoff names the new branch and worktree; the old branch and the backup are kept. With no `merged` row the question below is asked as today.
+- **Exit 3 with `STALE`** (no `merged` row), or any other non-zero exit: **STOP.** Do not proceed to Step 1 or any other step. Relay the printed reason. For `STALE`:
   1. Inform the user: *"Found N commits on this branch that are already in the default branch (likely squash-merged via a prior PR). This branch must be moved onto a fresh branch from the default branch before pushing, otherwise the PR will contain duplicate/stale changes."*
   2. List the stale commits from the JSON (`stale.commits`).
   3. Use `AskUserQuestion` to offer the fix:
@@ -405,6 +418,8 @@ If `design_decisions[]` is empty, proceed to Step 7c (re-review).
 
 #### Step 7a: Present via AskUserQuestion
 
+**Chained technical choices:** in a chain, first run `stage-chain.sh policy <bucket>/<plan-name>` (its own Bash call, same retry rule as the other policy calls). Only when it exits 0 and prints `technical_choices` exactly `"claude"` (read `.claude/chained-choices.md`): a DD about internal code (how to build it) is not asked; take its recommended option, record it in the review file as `**<choice>** (chosen by Claude under the chain, <date>): <reason>. Alternatives: <A>; <B>.` and apply it through Step 7b and the normal Step 7c re-review. Every DD on the always-ask list in `chained-choices.md` (user-visible look or behaviour, cost, security or access, data loss, a protected file, a self-contradicting request) and every unsure one is still asked below. A missing key, `"user"`, any other exit or an error: ask every DD as today.
+
 Present each design decision using the `AskUserQuestion` tool (max 4 questions per call, max 4 options each):
 
 - `question`: `"DD-N: <finding title>?"` — include enough context for the user to decide without reading the review file
@@ -547,11 +562,33 @@ Review fixes may have changed the diff, so judge the final one now with the shar
   2. **Otherwise ask here.** Capture the built feature as Step 9b says, send the images with `SendUserFile` (`/run-plan` Step 5's UI approval has the full recipe), say in plain language what differs from what was approved, and ask with `AskUserQuestion` (`header: "UI approval"`): **Approve and push** or **Change something**. On an approval continue to Step 7e. On a change: make it through a fix subagent, commit, rerun Step 7d's gate and start this step again.
   3. **No approval** (the question is dismissed, or the app cannot be captured): **no push, no split, no Steps 7e, 8, 9 or 9b**. Run Step 10 (sync), then Step 10b's `ui-push` record, then say in one line why nothing was pushed and that `/git-push <repo-dir>:<branch>` pushes it.
 - `typed`: never stopped. Continue to Step 7e.
-- `chain-unclear`: **asked once, before any push or split, whatever the UI answer or PR state** (the other rules of this list about the UI answer do not apply to it). Ask with `AskUserQuestion` (`header: "Chain check"`): "I could not confirm that you ran this push yourself: it may belong to a chain that was turned off or cancelled. The branch (changes the UI / does not change the UI: <ui_reason>). Push it?" with **Stop, nothing is pushed (Recommended)** and **Push, I typed this**. No answer or a dismissed question pushes nothing: treat it as Stop. On **Push, I typed this** the run is `typed` for the rest of the run and no second question is asked. On Stop: run Step 10 (sync), then write Step 10b's record (the `ui-push` record when the answer is `yes` or `unsure`, no open PR exists and the PR state is not `unknown`, otherwise the plain `needs-user` record with the reason "chain authority could not be confirmed"), print one line saying nothing was pushed and that `/git-push <repo-dir>:<branch>` can be run again, and stop (no 7e, 8, 9 or 9b).
+- `chain-unclear`: **asked once, before any push or split, whatever the UI answer or PR state** (the other rules of this list about the UI answer do not apply to it). Ask with `AskUserQuestion` (`header: "Chain check"`): "I could not confirm that you ran this push yourself: it may belong to a chain that was turned off or cancelled. The branch (changes the UI / does not change the UI: <ui_reason>). Push it?" with **Stop, nothing is pushed (Recommended)** and **Push, I typed this**. No answer or a dismissed question pushes nothing: treat it as Stop. On **Push, I typed this** the run is `typed` for the rest of the run and no second question is asked. On Stop: run Step 10 (sync), then write Step 10b's record (the `ui-push` record when the answer is `yes` or `unsure`, no open PR exists and the PR state is not `unknown`, otherwise the plain `needs-user` record with the reason "chain authority could not be confirmed", which adds `--cause chain-check`), print one line saying nothing was pushed and that `/git-push <repo-dir>:<branch>` can be run again, and stop (no 7e, 8, 9 or 9b).
 
 ### 7e. PR Size Check (after reviews and the gate, right before push)
 
-Runs only after Step 7d passes, so it measures the final diff including every review fix (measuring earlier is premature: fixes change the size). Skip it when a PR for this branch already exists (`GH_TOKEN=$(<token-generator>) gh pr view <branch>`): an open PR is past the split point, and `/split-pr` covers that case.
+Runs only after Step 7d passes, so it measures the final diff including every review fix (measuring earlier is premature: fixes change the size). Skip it when an **open** PR for this branch already exists (`GH_TOKEN=$(<token-generator>) gh pr list --head <branch> --state open --json number`; a closed or merged PR does not count: a re-split closes the original PR first): an open PR is past the split point, and `/split-pr` covers that case. CI-fix and conflict pushes to an open PR skip this step for that reason, so the `one_pr` key below does not affect them.
+
+**One-PR key check (first, whenever Step 7e runs; it overrides every paragraph below).** A plan can say it must ship as one PR (`one_pr: "<reason>"` in its frontmatter). Read it with `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> one-pr` as its own Bash call (a plan-less push skips the read: no plan, no key). It prints one JSON line `{"state": ..., "reason": ..., "error": ...}`: exit 0 with `absent` or `valid`, exit 8 with `invalid`. Any other exit, or output that is not that JSON line (a denied or crashed call included), counts as `invalid` with the stderr text as the error. Take the line total from the numstat command further down. "Existing split" means a split manifest for the plan (in `split/` or under `split-void/`), a `merged` row, an accepted split or the in-session heal below. Then:
+
+- `absent`: everything as today.
+- `valid` with no existing split: this overrides every split and ask rule below, including the ceiling, `accept_split` and "never choose \"Split now\" or \"Push as one PR anyway\" for the user", because it is the user's recorded choice. Over the ceiling, choose **Push as one PR anyway** without asking, for a typed run and a chain run alike, and note the size and the reason in the PR body's Summary. At or under the ceiling, continue as today. A chain-launched run still runs the Chain check's `policy` command again first, exactly as the ceiling paragraph says (anything but exit 0 with valid JSON stops with "chain authority withdrawn"); the key only replaces the split-or-ask choice.
+- `valid` with an existing split, at any size: stop (no push, no PR: skip Steps 8, 9 and 9b). Run Step 10 (sync), then write Step 10b's one-PR `blocked` record (fixed reason `plan says one PR but a split of this branch exists, see the one_pr key in the plan`, `--clears user`). The final report names the key's reason and the split. Never push the rest whole and never split silently.
+- `invalid` with an existing split at any size, or over the ceiling: stop the same way (no push, no PR: skip Steps 8, 9 and 9b) with the fixed `invalid` reason (`plan one_pr is invalid, run plan-mark.sh one-pr`, `--clears user`); the final report carries `plan one_pr is invalid: <error>`.
+- `invalid` otherwise (at or under the ceiling, no existing split): the push goes ahead and the final report carries one line `plan one_pr is invalid: <error>`.
+
+The key's reason and the read error go only in the final report, never into a `--reason` value (the writer refuses a reason over 300 characters or with a newline).
+
+**Moved-main check, only on a split outcome and before the handoff is written.** A branch is handed to a split only if it still merges cleanly into the latest default branch. Run `make merge-check REPO=<repo-dir> BRANCH=<branch> PLAN=<repo>/<plan-name>` from `~/code` as its own Bash call (then `cd` back; `<repo-dir>` is `stronghold` for a stronghold branch, handled by the same target; omit `PLAN=` only for a plan-less push). Decide from the stdout line, never the exit code (`make` reports 2 for any failed recipe):
+
+- `merge-check: clean <sha>`: go on to the handoff.
+- `merge-check: conflict <sha>` (one `conflict: <path>` line per file): `git fetch origin <default-branch>`, `git merge --no-edit origin/<default-branch>`, resolve ("Merge conflicts" in Step 0), then go back through review (Steps 3 to 7c as the changes need), the gate (7d) and the UI judgment (7d-ii) for the merged head before writing the handoff; the stronghold moved-main loop above is the model. Make no commit after the gate other than the merge.
+- No such line (the check itself failed): stop before the handoff and write Step 10b's `blocked` record with the error text (add `--retry outside-check` only where Step 10b allows it). Nothing is handed off.
+
+**Merged rows.** When the plan's `split/split-manifest.md` holds `merged` rows, merge `origin/<default-branch>` into the branch whatever the check says (the re-split needs the merged parts in its base) and hand off a split of what remains **whatever its size**: the size ceiling below does not apply to a re-split.
+
+**Accepted split stands.** When a split manifest exists for the plan, in `split/` or under `split-void/` (it is written only after the split was accepted, split-pr 2e), never ask "PR size", whatever `accept_split` says: over the ceiling, or with `merged` rows, choose **Split in a new session**. The chain-launched authority re-check below is unchanged.
+
+**Invoked in-session by `/split-pr` (heal).** When the prompt that started this run carries `--in-session-heal <epoch>` and `<epoch>` is the name of the newest `<plan-dir>/split-void/<epoch>/` folder that holds an `in-session` file, take the **Split in a new session** handoff path without asking, do not invoke `/split-pr`, print no command and no `cd`, write the handoff with one extra line `in-session-heal: <epoch>`, run Step 10's sync and Step 10b's `split-handoff` record, and end with one line that the handoff is written: `/split-pr` continues from it in its own session. A different or missing epoch is an ordinary run.
 
 A reviewer cannot meaningfully review a huge PR (a 12k-line PR once shipped as one unit). Measure what the **PR** will contain, i.e. the diff against the default branch, not against a previously pushed remote branch, excluding lockfiles and generated files (substitute the **Default branch** for `main`):
 
@@ -573,6 +610,7 @@ A split only moves already-reviewed code (its union invariant proves the parts r
 - Identity: `repo-dir`, `branch`, `worktree` (absolute path; or "primary clone" in the fallback), `head SHA` (literal 40 characters), `base` (default branch plus the `origin/<default>` SHA the size check diffed against), plan path, issue number if any
 - Entry evidence: push-gate result file path, status and suites with counts for exactly that head SHA; the push-review file path, final verdict and round count
 - Size: changed-line total, file and commit counts, the themes you saw (largest directories, commit subjects) and any suggested part boundaries, labelled **advisory — the slice planner decides**
+- `in-session-heal: <epoch>` only for an in-session heal (see "Invoked in-session by `/split-pr`" above); never otherwise
 - `Do not:` commit anything to the branch, push it, or open a PR for it before the split (any new commit invalidates the gate evidence)
 
 **`chain-launched`: print neither the command nor the `cd`.** The chain starts the split itself. Once Step 10b has written the `split-handoff` record, end with one line instead: `Nothing for you to do: the branch is <N> changed lines, so the chain splits it by itself, in a new session, as soon as there is room.` If that record was not written (Step 10b), print the command as below. *Why:* a printed command reads as a request, and running it by hand would start the split twice (2026-12-28).
@@ -628,12 +666,15 @@ Run these sandboxed by default (no `dangerouslyDisableSandbox`) — with `sandbo
 #### Check for Existing PR
 
 ```bash
-GH_TOKEN=$(<token-generator>) gh pr view <branch> 2>&1
+GH_TOKEN=$(<token-generator>) gh pr list --head <branch> --state open --json number,url 2>&1
 ```
 
-- **If a PR exists**: use `gh pr edit` to update title/body if the changes warrant it.
-- **If no PR exists**: create one with `gh pr create`.
-- **Part rule (a part branch from Step 1b with its existing PR):** never `gh pr create` or `gh pr edit`: leave the PR's title and body untouched, add no `Closes` line and skip "PR Title Format", "PR Body Format", the labels/milestone call and the plan link below. `/split-pr` 5e owns a part PR's wording, and only the **last** part may close an issue. After the push run `~/code/.claude/scripts/pr-closing-check.sh <repo-dir> <PR_NUMBER> --expect <current-closing>` (the list read in Step 1b, set before the push) **without `--fix`** (so it can never edit the body); exit 1 or 4 is a STOP (report; Step 10b's `blocked` record). Review and `push-gate.sh` apply as for any push.
+Only an **open** PR counts: a closed or merged PR for this branch (a split's original PR, closed before a re-split) is not one.
+
+- **If an open PR exists**: use `gh pr edit` to update title/body if the changes warrant it.
+- **If no open PR exists**: create one with `gh pr create`.
+- **Part rule (a part branch from Step 1b with its existing PR):** never `gh pr create` or `gh pr edit`: leave the PR's title and body untouched, add no `Closes` line and skip "PR Title Format", "PR Body Format", the labels/milestone call and the plan link below. `/split-pr` 5e owns a part PR's wording, and only the **last** part may close an issue. After the push run `~/code/.claude/scripts/pr-closing-check.sh <repo-dir> <PR_NUMBER> --expect <current-closing>` (the list read in Step 1b, set before the push) **without `--fix`** (so it can never edit the body); exit 1 or 4 is a STOP (report; Step 10b's `blocked` record). Review and `push-gate.sh` apply as for any push. On a part push the one-PR key below is not read, no line is added and an `invalid` key is not reported: the part rule wins.
+- **One-PR key (in both cases above, before `gh pr create` or `gh pr edit`, for every other push with a plan; plan-less pushes skip the read).** Step 7e is skipped when an open PR exists, so run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> one-pr` here yourself, as its own Bash call, and read it as Step 7e does (exit 0 `absent` or `valid`, exit 8 `invalid`; any other exit or output that is not the JSON line counts as `invalid`, with the stderr text as the error). `valid`: the body carries the "One PR on purpose" line from "PR Body Format", on create and on update. `invalid` (a failed read included): add no line and put `plan one_pr is invalid: <error>` in the final report, once (Step 7e may already have noted it).
 
 #### PR Title Format
 
@@ -665,6 +706,8 @@ ls .github/PULL_REQUEST_TEMPLATE.md .github/pull_request_template.md PULL_REQUES
 ```
 
 If a template exists, **use its section structure as the body skeleton**: keep its exact headings and order, replace each placeholder comment with real content, and tick only the checklist items you actually verified (leave genuinely-inapplicable ones unchecked with a note rather than deleting the line). Then append the `Closes` line(s) below it — if the template already carries a `Closes #<issue>` line, fill it in-place instead of duplicating. Richer detail is fine, but it goes *inside* the template's sections, not in a parallel structure that ignores them. Only fall back to the **default structure** below when the repo has **no** template.
+
+**One PR on purpose line.** When the plan's `one_pr` key is `valid` (see "One-PR key" under "Check for Existing PR"), the body's first line, above the template's first heading or the default `# Summary`, is `**One PR on purpose:** <reason>` (the reader has already refused an `@` in the reason, so the line never notifies an account). When the plan mandates a body opening (such as a do-not-merge block), that block stays first and the line directly follows it. On update, when the existing body lacks the line, edit the body to add it even if nothing else warrants an edit; never add it twice. A part PR is excepted (the part rule).
 
 In both cases, append the `Closes` lines when applicable (sourced from Step 2c / 2d):
 
@@ -758,6 +801,7 @@ Capture the **implemented, built feature** with Playwright MCP, at **both a desk
 - The Step 7d gate's UI suite already brought up the built stack for `<worktree>`; read its URL from the repo's **App URL** key (a worktree's port comes from the repo's stack-info command). If the stack is down, bring it up with the repo's built-UI start command; if it cannot be brought up, say so in the final report rather than skipping silently.
 - Reach an authenticated view with the repo's **Test login** key (for app-main, the scoped `login-with-playwright` skill; an admin page needs an admin login). **`n/a` is never a reason to skip.** It usually means no login is needed locally: read the rest of that key's value for a local UI recipe, then the repo's Makefile (`dev-web*`, `local-up`, `dev-*` targets) and e2e config (a `page.route` mock layer such as `web/e2e/support/*Mocks.ts` can drive the UI with no stack). Seed any data the feature needs (an empty select or list means seed it, not give up), capture against the real local stack when one exists, and check the backend effects (`curl` the local API) as well as the pixels. Only when none of these work, say which of them you tried in the final report (a skipped capture was once reported as "no test login" without ever reading the Makefile).
 - Capture each key state of the change (e.g. closed AND open for a modal, toggle or sheet). Use the final built UI, never a design mock.
+- Stop any dev server you started for the capture (the repo's `make dev-web-stop`-style Commands target) before the stage ends; the chain watcher stops a closed session's leftovers only as a backstop.
 - Save under `<plan-dir>/screenshots/` (gitignored in the stronghold; never commit images to the sub-repo), named `<state>-desktop.png` / `<state>-mobile.png`. Do NOT send them here: they are sent in Step 11.
 
 ### 10. Sync to stronghold
@@ -813,6 +857,13 @@ The record is written after the sync so it also proves the sync finished. Manual
   ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "<one line: the branch changes the UI, so the user must run /git-push>" --wait ui-push --ui-change <yes|unsure> --ui-reason "<the one-line Step 7d-ii reason>"
   ```
 
+- **One-PR key stop (Step 7e)**: the reason is one of these two fixed lines with nothing pasted into it; the key's reason or error goes only in the final report. Use the first for a `valid` key with an existing split and the second for an `invalid` key:
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result blocked --plan <repo>/<plan-name> --reason "plan says one PR but a split of this branch exists, see the one_pr key in the plan" --clears user
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result blocked --plan <repo>/<plan-name> --reason "plan one_pr is invalid, run plan-mark.sh one-pr" --clears user
+  ```
+
 - **`**BLOCKED**` verdict, or any STOP once `<plan-file>` is known** (fix rounds exhausted, a gate exit 2, 3 or 4 or a missing result file, a STOP in Steps 2c to 9 such as a failed `pr-finish.sh` or `pr-closing-check.sh`):
 
   ```
@@ -821,15 +872,33 @@ The record is written after the sync so it also proves the sync finished. Manual
 
   Self-clearing blocks: add `--retry outside-check` only when every failing check is in files the plan's own changes did not touch, `--retry low-memory` only after `wait-capacity.sh` itself gave up, `--retry lock-busy` only for a lock another process holds; never for a question, a decision, a failing check in the plan's own changes, or an unclear cause.
 
+  A stop Claude can clear in a fresh run (a Stronghold-mode conflict that does not resolve or a fourth "main moved", or a merge made at Step 0 that fails) adds `--clears claude --repair rerun-stage` (never with `--retry`); everything that needs the user keeps the plain record (add `--clears user` for a decision, sign-in, secret, hardware, protected file or permission denial). Work of this push that is left and the same session can finish (a review fix, a missing record, an unsynced file) adds `--clears claude --repair finish-own-work`. The shared rule, `~/code/.claude/stage-stopping.md`: never end by telling the user a command Claude may run.
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result blocked --plan <repo>/<plan-name> --reason "<one line: the work left>" --clears claude --repair finish-own-work
+  ```
+
 - **A question the user declines or dismisses once `<plan-file>` is known** (the plan-branch mismatch question in Step 2c, a design-decision question, the default-branch confirmation, the capacity question of Step 7d; "Abort push" in Step 0 comes before the plan is known and writes none):
 
   ```
   ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "<one line: which question the user declined>"
   ```
 
+  Two of these stops add `--cause`, so the chain can answer them with a fresh push (`chain-resume`) once the cause is gone. The merge-conflict question above (the two sides truly disagree and the user declines, dismisses or leaves it unanswered):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "<one line: the merge conflict question the user declined>" --cause merge-conflict
+  ```
+
+  And the Chain check stop (`chain-unclear`, reason "chain authority could not be confirmed"):
+
+  ```
+  ~/code/.claude/scripts/stage-result.sh write --stage git-push --result needs-user --plan <repo>/<plan-name> --reason "chain authority could not be confirmed" --cause chain-check
+  ```
+
   The same record (no `--wait`) is written when Step 8's last check stops a chain-launched run, with the reason "chain authority withdrawn" or "another push of this branch happened first".
 
-No record on these paths: a STOP before the plan file is known (the Branch Guard STOPs such as `kind=none` or an `--assert` mismatch, Step 0's STALE or other precheck failure, an empty diff in Step 1, and Step 2's `plan-folder.sh` failure all happen before `<plan-file>` exists), a plan-less push (no `<plan-file>`), "Split now, in this session" (the `/split-pr` run it starts writes its own records), a gate exit 75, INTERRUPTED result or reap relaunch (not an end), and a `--no-record` call. The absence of a record means a chain stops.
+No record on these paths: a STOP before the plan file is known (the Branch Guard STOPs such as `kind=none` or an `--assert` mismatch, Step 0's STALE or other precheck failure (a stop from the merge Step 0 makes once the plan folder matched is not one: it writes its record), an empty diff in Step 1, and Step 2's `plan-folder.sh` failure all happen before `<plan-file>` exists), a plan-less push (no `<plan-file>`), "Split now, in this session" (the `/split-pr` run it starts writes its own records), a gate exit 75, INTERRUPTED result or reap relaunch (not an end), and a `--no-record` call. The absence of a record means a chain stops.
 
 Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example a handoff file that does not name the head commit, or a PR head that is not the recorded head): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
 

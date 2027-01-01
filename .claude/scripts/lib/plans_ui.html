@@ -125,8 +125,8 @@ button.sechead[aria-expanded="true"] .chev{transform:rotate(45deg)}
 .ev-meta .was-done{color:var(--ok)}
 #activity button.showolder{margin-top:1rem;width:100%;justify-content:center}
 #board.stale{opacity:.5}
-#board h2 button.sechead::before{content:"\25BE";display:inline-block;transition:transform .15s}
-#board h2 button.sechead[aria-expanded=false]::before{transform:rotate(-90deg)}
+#board button.sechead::before{content:"\25BE";display:inline-block;transition:transform .15s}
+#board button.sechead[aria-expanded=false]::before{transform:rotate(-90deg)}
 #board h2{justify-content:flex-start}
 #board h2 button.sechead{min-height:2.75rem;display:inline-flex;align-items:center;gap:.4rem;font-weight:inherit}
 #board h2 button.sechead .chev{display:none}
@@ -141,6 +141,8 @@ button.sechead[aria-expanded="true"] .chev{transform:rotate(45deg)}
 .bcounts{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:.25rem}
 .bcounts .pill{font-size:.8rem;padding:.1rem .6rem;white-space:nowrap}
 h3.bname{font-size:inherit;margin:0;display:flex;flex-wrap:wrap;gap:.25rem .5rem;align-items:center;font-weight:600}
+#board h3 button.sechead{min-height:2.75rem;width:100%;display:flex;align-items:center;justify-content:flex-start;gap:.4rem;text-align:left}
+.gname{display:flex;flex-wrap:wrap;gap:.25rem .5rem;align-items:center;min-width:0}
 .graphwrap{overflow-x:auto;max-width:100%;margin-top:.5rem;border-top:1px solid var(--rule);padding-top:.5rem}
 .graphwrap:focus-visible{outline:2px solid var(--open);outline-offset:2px}
 svg.g{display:block}
@@ -170,7 +172,7 @@ button.copy{font-size:.8rem;min-width:2.75rem;padding:0 .75rem}
 .legend{display:flex;flex-wrap:wrap;gap:.4rem;margin:.5rem 0 0;font-size:.8rem}
 ul.glist{margin:.5rem 0 0;padding-left:1.1rem;font-size:.875rem}
 ul.glist li{margin:.1rem 0}
-@media (prefers-reduced-motion:reduce){#board h2 button.sechead::before{transition:none}}
+@media (prefers-reduced-motion:reduce){#board button.sechead::before{transition:none}}
 header{position:relative}
 #menu{display:none}
 button.icon{padding:0;width:2.75rem;justify-content:center}
@@ -1551,7 +1553,7 @@ var STATE_WORD={done:'done',in_flight:'in flight',ready:'ready',you:'waiting on 
 var NODE_W=150,NODE_H=46,NODE_GX=24,NODE_GY=40;
 var boardData=null,boardRepo='',boardSeq=0,boardCtl=null,hlId='',copyTimer=null,copyBtn=null;
 var boardLanes=new Map();    /* lane -> {name,h2,btn,card,ul,items: Map id -> {li,sig}} */
-var boardGraphs=new Map();   /* bucket/stem -> {card,h3,wrap,list,sig} */
+var boardGraphs=new Map();   /* bucket/stem -> {key,card,btn,name,body,wrap,list,sig} */
 var boardLoadingEl=el('div','empty','Loading board…');
 var boardEmptyEl=el('div','empty');
 var boardCountsEl=el('div','bcounts');
@@ -1713,12 +1715,22 @@ function graphList(g,list){
   });
   list.replaceChildren.apply(list,kids);
 }
-function graphRec(key,g){
+function setGraph(rec,open,persist){
+  rec.body.hidden=!open;rec.btn.setAttribute('aria-expanded',open?'true':'false');
+  if(persist!==false){save('plans.col.graph.'+rec.key,open?'0':'1')}
+}
+function graphRec(key){
   var rec=boardGraphs.get(key);
   if(rec){return rec}
-  rec={card:el('div','bcard'),h3:el('h3','bname'),wrap:el('div','graphwrap'),list:el('ul','glist'),sig:''};
+  rec={key:key,card:el('div','bcard'),btn:el('button','sechead'),name:el('span','gname'),body:el('div'),wrap:el('div','graphwrap'),list:el('ul','glist'),sig:''};
   rec.wrap.tabIndex=0;rec.wrap.setAttribute('role','region');
-  rec.card.appendChild(rec.h3);rec.card.appendChild(rec.wrap);rec.card.appendChild(rec.list);
+  rec.body.id='graph-'+key.replace(/[^A-Za-z0-9_-]/gu,'_');
+  rec.btn.type='button';rec.btn.setAttribute('aria-controls',rec.body.id);rec.btn.appendChild(rec.name);
+  var h3=el('h3','bname');h3.appendChild(rec.btn);
+  rec.body.appendChild(rec.wrap);rec.body.appendChild(rec.list);
+  rec.card.appendChild(h3);rec.card.appendChild(rec.body);
+  setGraph(rec,store('plans.col.graph.'+key)!=='1',false);
+  rec.btn.addEventListener('click',function(){setGraph(rec,rec.body.hidden)});
   boardGraphs.set(key,rec);
   return rec;
 }
@@ -1803,11 +1815,11 @@ function renderBoard(){
       graphs.forEach(function(g){
         var key=g.bucket+'/'+g.stem;
         gkeys.add(key);
-        var rec=graphRec(key,g);
+        var rec=graphRec(key);
         var sig=JSON.stringify(g)+'|'+(g.nodes||[]).map(function(n){return n.entry&&ids.has(n.entry)?1:0}).join('');
         if(rec.sig!==sig){
           rec.sig=sig;
-          rec.h3.replaceChildren(document.createTextNode(g.title+' '),el('span','muted mono',g.bucket+' / '+g.stem));
+          rec.name.replaceChildren(document.createTextNode(g.title+' '),el('span','muted mono',g.bucket+' / '+g.stem));
           rec.wrap.setAttribute('aria-label','Dependency graph for '+g.title+', scrollable');
           rec.list.setAttribute('aria-label',g.title+' steps and what each waits for');
           var sl=rec.wrap.scrollLeft;

@@ -130,6 +130,13 @@ def summarize(pr: dict) -> tuple[str, list[str], int]:
     return verdict, lines, code
 
 
+def merge_commit_of(pr: dict) -> str | None:
+    """The full oid of the merge commit, else None (`head` is the PR branch's sha and finds no run on main)."""
+    merge = pr.get("mergeCommit")
+    oid = merge.get("oid") if isinstance(merge, dict) else None
+    return oid if isinstance(oid, str) and oid else None
+
+
 def readiness(pr: dict) -> dict:
     """The machine-readable answer (--json), built from the same checks as `summarize` (verdict is shared).
 
@@ -183,6 +190,7 @@ def readiness(pr: dict) -> dict:
         "head": head,
         "draft": pr.get("isDraft"),
         "merged_at": pr.get("mergedAt"),
+        "merge_commit": merge_commit_of(pr),
         "ci_finished": ci_finished,
         "ready": ready,
         "behind": merge_state == "BEHIND",

@@ -40,6 +40,7 @@ import plan_parse  # noqa: E402
 import stage_chain  # noqa: E402
 import stage_chain_alerts as alerts  # noqa: E402
 import stage_chain_cli as cli  # noqa: E402
+import stage_chain_deploy as deploy  # noqa: E402
 import stage_chain_landing as landing  # noqa: E402
 import stage_chain_master as master  # noqa: E402
 import stage_chain_steps  # noqa: E402
@@ -218,18 +219,26 @@ class RealMasterReader(MasterReader):
         return {"label": label, "title": parsed.title, "branch": parsed.branch, "sub_plan": sub_plan, "sub_started": started,
                 "sub_reviewed": reviewed, "rank": rank, "state": result.state if result else None,
                 "status": (parsed.status or "todo")[:60], "reasons": list(result.reasons) if result else [],
-                "waits": [self.wait_of(item) for item in result.unmet] if result else []}
+                "waits": [self.wait_of(item, resolver) for item in result.unmet] if result else []}
 
     @staticmethod
-    def wait_of(unmet: plan_deps.Unmet) -> dict:
+    def wait_of(unmet: plan_deps.Unmet, resolver: plan_deps.Resolver | None = None) -> dict:
         dep = unmet.dep
         if dep.kind in ("after", "event"):
             return {"kind": dep.kind, "text": dep.text or dep.date or dep.kind, "command": ""}
+        # `unmet.target` is the resolved (bucket, plan, step): a dependency written without a plan (`Depends on: step 3`)
+        # has no `dep.bucket` or `dep.stem`
+        bucket, stem, label = unmet.target if isinstance(unmet.target, tuple) and len(unmet.target) == 3 else (
+            dep.bucket, dep.stem, dep.label)
         if unmet.needed_level in ("deployed", "live-checked") and unmet.current_status == "merged":
-            command = f"make plan-step-status PLAN={dep.bucket}/{dep.stem} STEP={dep.label} TO={unmet.needed_level}"
-            return {"kind": "record", "text": f"step {dep.label} of {dep.stem} to be {unmet.needed_level}", "command": command}
-        return {"kind": "step", "text": f"step {dep.label or ''} of {dep.stem or dep.bucket}".strip(),
-                "command": ""}
+            command = f"make plan-step-status PLAN={bucket}/{stem} STEP={label} TO={unmet.needed_level}"
+            wait = {"kind": "record", "text": f"step {label} of {stem} to be {unmet.needed_level}", "command": command,
+                    "target": f"{bucket}/{stem}", "step": str(label), "level": unmet.needed_level}
+            found = resolver.lookup(bucket, stem, label) if resolver is not None and bucket and stem and label else None
+            if found is not None:
+                wait["title"] = str(found[1].title or "")[:200]
+            return wait
+        return {"kind": "step", "text": f"step {label or ''} of {stem or bucket or ''}".strip(), "command": ""}
 
 
 # ----------------------------------------------------------------------------- calls out
@@ -400,8 +409,9 @@ def active_names(chains: list[dict]) -> list[tuple]:
 
 class MastersPass:
     def __init__(self, reader: MasterReader, reconciler: Reconciler, syncer: Syncer, starter: ChainStarter,
-                 clock: Clock | None = None) -> None:
+                 clock: Clock | None = None, deploy_watch: deploy.DeployWatch | None = None) -> None:
         self.reader, self.reconciler, self.syncer, self.starter = reader, reconciler, syncer, starter
+        self.deploy = deploy_watch  # None: no deploy proof (every `deployed` wait asks the user, as it always did)
         self.clock = clock or RealClock()
         self.budget = Budget(self.clock)
 
@@ -473,8 +483,41 @@ class MastersPass:
             read = self.reader.read(snap.run)
         except MasterUnreadable as exc:
             raise RuntimeError(f"the master cannot be read: {exc}") from exc
+        effects = self.watch_deploys(snap, read)
+        if effects is not None and effects.marked:
+            read = self.reread(snap, read)  # the recorded step no longer waits; the others answer from their saved reading
+            effects = self.watch_deploys(snap, read, effects)
         outcome = self.decide(snap, read)
+        if effects is not None:
+            self.add_deploy_effects(snap, outcome, effects)
         self.commit(snap, outcome)
+
+    def watch_deploys(self, snap: Snapshot, read: MasterRead, before: deploy.Effects | None = None) -> deploy.Effects | None:
+        """The deploy proof of the steps this run waits on (outside the state lock, each GitHub read with its own timeout).
+        Only a live run marks or reads; a practice or observing run is left as it is."""
+        if self.deploy is None or snap.mode != "live" or snap.run["practice"]:
+            return None
+        run = snap.run if before is None else {**snap.run, "deploy": before.deploy}
+        try:
+            found = self.deploy.inspect(run, read, snap.chains, self.clock.wall(), self.budget)
+        except Exception as exc:  # noqa: BLE001 - a broken proof never stops the master: it asks as today
+            log(f"run {snap.run['master_id']}: deploy proof failed ({type(exc).__name__}: {stage_result.mask(str(exc))[:200]})")
+            return before
+        if before is not None:
+            found.actions = before.actions + found.actions
+            found.marked = False
+        return found
+
+    @staticmethod
+    def add_deploy_effects(snap: Snapshot, outcome: Outcome, effects: deploy.Effects) -> None:
+        outcome.actions += effects.actions
+        if outcome.run is snap.run:
+            return  # an unusable run file changes nothing
+        if effects.deploy != (outcome.run.get("deploy") or {}):
+            if effects.deploy:
+                outcome.run["deploy"] = effects.deploy
+            else:
+                outcome.run.pop("deploy", None)
 
     def remember(self, master_id: str) -> None:
         try:
@@ -626,7 +669,7 @@ class MastersPass:
             except (OSError, store.LockBusy, store.StoreError) as exc:
                 log(f"run {run['master_id']}: notice {action.get('key')} not queued ({type(exc).__name__}); the outbox rebuilds it")
                 continue
-            if action.get("kind") == "info" and run.get("info_owed"):
+            if action.get("kind") == "info" and run.get("info_owed") and not str(action.get("key") or "").startswith("deploy-failed"):
                 run["info_owed"] = False
                 master.save_run(run)
 
@@ -650,7 +693,8 @@ class MastersPass:
 
 
 def main() -> int:
-    return MastersPass(RealMasterReader(), RealReconciler(), RealSyncer(), RealChainStarter()).run_pass()
+    watch = deploy.DeployWatch(deploy.RealRunReader(), deploy.RealMarker())
+    return MastersPass(RealMasterReader(), RealReconciler(), RealSyncer(), RealChainStarter(), deploy_watch=watch).run_pass()
 
 
 if __name__ == "__main__":

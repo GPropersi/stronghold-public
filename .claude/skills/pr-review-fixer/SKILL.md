@@ -23,7 +23,7 @@ If a key is missing, degrade gracefully: fall back to the ambient value (e.g. `g
 
 ## CI mode (`--ci`)
 
-When the arguments contain `--ci` (`/pr-review-fixer --ci <repo-dir>:<branch> --plan <repo>/<plan-name>`), read `references/ci-mode.md` and follow only that file: it fixes a PR's failed checks and merge conflicts, pushes through `/git-push --no-record --plan`, writes one result record and ends, and Steps 1-7 below do not run. Without `--ci`, ignore this section: the comment workflow below behaves exactly as written, and nothing in CI mode applies to it.
+When the arguments contain `--ci` (`/pr-review-fixer --ci <repo-dir>:<branch> --plan <repo>/<plan-name>`), read `references/ci-mode.md` and follow only that file: it fixes a PR's failed checks and merge conflicts, pushes through `/git-push --no-record --plan`, writes one result record and ends, and Steps 1-7 below do not run. The form `--ci --main-run <run-id> <repo-dir> --plan <repo>/<plan-name>` fixes a red push run on the default branch on a new branch `fix/main-ci-<run-id>` and opens a PR (`references/ci-mode.md` section 8b). Without `--ci`, ignore this section: the comment workflow below behaves exactly as written, and nothing in CI mode applies to it.
 
 ## Workflow
 

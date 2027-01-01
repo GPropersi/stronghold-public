@@ -131,6 +131,8 @@ branch (`<branch>`) and head SHA — 1e archives all three. Then resolve `<repo>
 plan file for `<branch>`. A branch with no plan in the central store is not a blocker, but say so:
 Skill Step 2's `plan-steps` column will then read `none` for every part.
 
+**One-PR key read (right after the plan is resolved; a branch with no plan skips it).** Run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> one-pr` as its own Bash call: one JSON line `{"state": ..., "reason": ..., "error": ...}`, exit 0 for `absent` or `valid`, exit 8 for `invalid`. Any other exit, or output that is not that JSON line (a denied or crashed call included), counts as `invalid` with the stderr text as the error. 1b judges it.
+
 **1b. Check for an in-progress split before doing anything else.** If
 `<plan-dir>/split/split-manifest.md` already exists, this is a **resume, not a fresh start**: parse it
 and resume from the per-part **`status`** column (`planned | built-and-verified | pushed | merged`;
@@ -156,8 +158,12 @@ cut — with `GH_TOKEN=$(<token-generator>) gh pr view <part-PR#> --json state,m
 `git cherry origin/<default-branch> <part-branch>` (a commit marked `-` is already merged). Write
 `merged` into that row **only** once the check confirms it.
 
+**One-PR refusal (judged here, after the stale-row check above has written `merged` for any confirmed merge, and before any part is resumed, built or cut and before 1c).** A plan whose key is `valid` or `invalid` (a failed read included) is refused: write 6f's `blocked` record with `--clears user` and the fixed reason (`plan says one PR so split-pr refuses it, see the one_pr key in the plan` for `valid`, `plan one_pr is invalid, run plan-mark.sh one-pr` for `invalid`; nothing pasted into `--reason`) and end. The final report carries the key's reason or the error. With no manifest the final report also says that this run pushed nothing and that a new `/git-push` of the branch pushes it as one PR (for `invalid`, once the key is fixed). **Exempt** is a `split-manifest.md` whose rows other than the flake-hardening `HP` row are all `merged` at this point (a row still `planned`, `built-and-verified`, `pushed` or `void` is not exempt: fail closed). The `HP` row is exempt too, whatever its status. An exempt manifest continues as today: 5j when `split/flakes.md` is non-empty and `HP` is not yet `merged`, then Step 6's close-out, then 6f (straight to 6f only when 6a-6d are already done). An `absent` key changes nothing. Pre-PR mode runs this unchanged.
+
 A resume still re-runs 1c (green CI) and 1d (pin the base) for idempotent safety — but see 1d's
 resume guard: it must never silently recompute and overwrite the recorded base.
+
+**Resume bookkeeping.** A resume of a manifest without the `repo-dir:` and `branch:` lines (2e) adds them under the table, once, from this run's `<repo-dir>` and original branch (the `push-again` repair reads them). A row whose `status` is `void` belongs to a split that was voided: skip it and never resume it; a manifest with `void` rows beside a new git-push handoff is a re-split, planned as in "Moved main" below.
 
 **1c. Hard-gate on green CI** (pre-PR mode: `references/pre-pr-mode.md`'s entry check replaces 1a and 1c). Run `GH_TOKEN=$(<token-generator>) gh pr checks <PR#>`.
 
@@ -193,7 +199,10 @@ the manifest as the literal value to use, then *separately* run
 `git merge-base origin/<default-branch> <branch>` once more and compare its stdout against that
 persisted value **as plain text**. If they differ, **stop and report** rather than silently
 overwriting — a mismatched base means `origin/<default-branch>` diverged from what the in-progress
-split was built against, and continuing would silently corrupt the union invariant.
+split was built against, and continuing would silently corrupt the union invariant. **On later resumes
+1d compares against the base-SHA of the rows that are not `merged`, never a merged row's**, and a manifest with
+`void` rows beside a handoff is a new split whose base is pinned again at the current merge-base (the guard does
+not apply to it).
 
 **1e. Archive provenance into `<plan-dir>/split/`** — a permanent artifact folder beside the plan,
 **not** `tmp/` — because a later part build cannot recover any of it:
@@ -337,7 +346,14 @@ parts: the user approved every size on 2026-12-27, and a `split_max_parts` key f
 **failed sum check** (2c's file coverage, or the parts' file and line counts not adding up to the
 original diff, even after the planner retried); **boundaries changed after the
 first push** (a resumed run whose proposed parts differ from the manifest's rows that are already
-`pushed` or `merged`). Because nobody saw 2d, the chain's notice must carry what 2d would have shown:
+`pushed` or `merged`).
+
+**Two re-splits need no acceptance question** (the two asks above stay, except that "boundaries changed" is judged as stated here):
+
+- *A re-split after `void` rows* (a manifest with `void` rows beside a handoff), under a chain: new parts for the remainder are accepted without a question. "Boundaries changed" compares only that the `merged` rows are unaltered; it applies only if a merged row was altered.
+- *An in-session heal handoff* (no chain launched this session; the handoff carries `in-session-heal: <epoch>` naming the newest `split-void/` folder that holds the `in-session` file): the earlier acceptance stands and the parts-acceptance question is not asked again. Any other run asks as above.
+
+Because nobody saw 2d, the chain's notice must carry what 2d would have shown:
 after the manifest is written, print one block with the parts list (merge order, files and lines), the
 number of staging deploys it causes (one per merged part), and R's manual rollout items (or `none`), and
 write the same three things into the hand-back text of the first part's PR. The chain sends the user a
@@ -364,6 +380,7 @@ fresh, context-free prompt. One row per part, in merge order, with exactly this 
 - Add this line under the table, verbatim: `Every part, before its hand-back: 5h-ui judgment, screenshots,
   waiting-merge record, record check (5h).` *Why:* the manifest is re-read after a compaction, the skill text
   is not; a real 4-part split wrote part 1's record and forgot the other three, which stops a live chain.
+- Add two lines under the table: `repo-dir: <repo-dir>` and `branch: <the original branch being split>` (plain values, one per line). The `push-again` repair and `stage-chain.sh void-split` read them; a re-split rewrites `branch:` to the branch being split now.
 - Write each part's `<part>.paths` pathspec file into the **durable** `<plan-dir>/split/` folder —
   **not** `tmp/`, and not `/tmp/claude/` — so a resumed run can re-locate it after a fresh context
   starts. `pathspec-file-path` records that path.
@@ -385,6 +402,8 @@ here (3b, 3c). **Orchestrator-only, like Skill Step 5 — never delegate it:** 3
 `git apply`/`git merge` need the Bash cwd to persist, and it does **not** in a subagent thread (§6.6),
 where the `-C` fallback's prompt has nobody to answer. Nothing here touches `origin` and nothing
 writes `status`: **every part stays `planned`**; only Skill Step 4 writes `built-and-verified`.
+
+**3-pre. Moved-main check before each part is built.** Before building a part (and again before cutting each later part's branch, 5a), run the "Moved main" check below with the plan. A conflict stops the build there and then, before any worktree is made for it.
 
 **3a. Partition check — FIRST.** `git diff --name-only --no-renames BASE...<branch> | LC_ALL=C sort`
 must equal all `<part>.paths` concatenated and `LC_ALL=C sort`ed: `comm -3` prints nothing (nothing
@@ -465,7 +484,7 @@ here (5a, 5c, 5g, 5d's GraphQL reuse). **Orchestrator-only — never delegate th
 `push-gate.sh`, `<bot-push-script>` and `pr-finish.sh` resolve their target from the Bash cwd, which
 does not persist in a subagent.
 
-- **5a. Cut part *k*'s branch from a freshly-fetched `origin/<default-branch>`** via
+- **5a. Cut part *k*'s branch from a freshly-fetched `origin/<default-branch>`** (first run the "Moved main" check below, after 1b has recorded any already merged `pushed` row; a conflict there stops the cut) via
   `make wt-new REPO=<repo-dir> BRANCH=<part-branch>` from `~/code` — **`git checkout -b` is
   hook-DENIED** here (allowed only on a default branch that is *ahead* of origin), and `wt.sh` does not
   fetch for you. Cutting **fresh per part**, rather than pre-cutting all N branches, is what keeps
@@ -477,14 +496,16 @@ does not persist in a subagent.
   `--pathspec-from-file`**: exit 129). Apply **bare** inside the part's worktree, then commit with one
   single-line `-m` plus repeated **`--trailer`** flags (`Original-Commit:` listing the squashed SHAs,
   plus `Co-Authored-By:` and `Claude-Session:`) — a heredoc message is blocked, and repeated `-m` would
-  split the trailer block into paragraphs. Delete `<scratch>/<part>.patch` afterwards. §3.
+  split the trailer block into paragraphs. Delete `<scratch>/<part>.patch` afterwards. **A part patch that
+  fails to apply onto the fresh part branch is a conflict** (even when the check said clean): handle it as
+  "Moved main" below says. §3.
 - **5c. Gate, then push.** `~/code/.claude/scripts/push-gate.sh <part-branch>` is a **hard
   precondition, not `/git-push`'s business**: `<bot-push-script>` exits 6 without a passing result for
   the exact HEAD sha, and `require-push-gate.sh` refuses the call. `git push` runs as **its own Bash call
   with nothing chained or piped** (rule `ops: all`, so even a pipe is denied). The bot script needs **no**
   `dangerouslyDisableSandbox` — it is sandbox-excluded; only the `Bot identity: n/a` SSH fallback does. §4.
   If the gate is killed for low memory, poll `make -C ~/code wt-capacity REPO=<repo-dir>` until
-  `suites_ceiling` > 0 and relaunch it without asking (standing authorization, same rule as `/git-push` Step 7d), except exit 90 = too big alone (preempted again while running alone), which is a STOP.
+  `suites_ceiling` > 0 and relaunch it without asking (standing authorization, same rule as `/git-push` Step 7d), except exit 90 = too big alone (preempted again while running alone), which is a STOP. **A failed part gate may be a moved `main`:** apply "Part gate that fails on newer `main`" below before deciding; only when every condition holds does it write `push-again` (or heal in-session), otherwise it stops as today.
 - **5d. Open the PR** with the part's scope in title and body, a link to the original PR, a
   `Split from #<original>` line, and a **`Plan-Steps:`** header carrying the manifest's `plan-steps`
   cell **verbatim** — a comma-separated list of step numbers, never a contiguous `A-B of N` range, and
@@ -559,7 +580,8 @@ does not persist in a subagent.
   `Closes` the original) and its body lists each flake, the evidence and the fix. Each part's PR body
   already notes the flake it hit, pointing at HP. The split is not finished until HP is merged; Step 6
   runs after it. If a flake's fix is not obvious or large, ask the user via `AskUserQuestion` rather than
-  dropping it.
+  dropping it. The plan's `one_pr` key (1b) does not stop the `HP` part of an exempt manifest: the split
+  already happened before the key, and `HP` only hardens tests.
 
 ### 6. Disposition, and the downstream skills that assume one PR
 
@@ -571,7 +593,8 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
 - **6a. Cross-link, then close the original — never `--delete-branch`** (`-d` deletes the branch before
   6b's archive re-check). `gh pr close` takes **only** `-c, --comment` — **no `--body-file`** — so the
   multi-line cross-link goes through a separate `gh-bot.sh pr comment … --body-file` (Write-tool body).
-  Closing late keeps the review-thread anchoring and the green-CI evidence alive. §1.
+  Closing late keeps the review-thread anchoring and the green-CI evidence alive. §1. **Skip 6a when the original PR is
+  already closed** (a `push-again` repair or an in-session heal closed it before the re-split).
 - **6b. Delete the branch, without asking when it is safe** (the user's standing answer, 2026-12-28).
   Safe means all four, each checked now: every part PR reads `MERGED` from `pr-state.sh`; `test -s` passes
   on all five `<plan-dir>/split/` artifacts; the branch tip is still the head SHA in `original-pr.md`; its
@@ -579,7 +602,8 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
   other check that fails or cannot be read needs your own `AskUserQuestion` naming it. **Gate it yourself:
   the harness will not prompt** (`allow-git-ops.sh` only *defers* `branch:-D`; `Bash(git branch:*)` then
   allows it). Say in the final report what was deleted. Clear the branch's
-  worktree (`make wt-rm`) or git refuses; `git branch -D` (`-d` fails "not fully merged"), then
+  worktree (`make wt-rm`, which stops what runs inside it first; a `wt-rm` refusal is reported in one line, never
+  forced or retried by hand) or git refuses; `git branch -D` (`-d` fails "not fully merged"), then
   `gh-bot.sh api -X DELETE repos/<Repo slug>/git/refs/heads/<branch>` — never `git push --delete`. §2.
 - **6c. Record, never rewrite.** Leave the plan's `branch:` and its implementation checkboxes alone; add
   `split_into: [<every part PR#, incl. HP>]` (inline list) below the `github_issue*` keys. **This key is
@@ -596,7 +620,7 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
     `**Status:**` on an earlier phase this one `Depends on` only if its merge is verifiable).
   - **A standalone plan (no master):** `plan-reconcile` does not apply (it reports `no master step found`).
     From `~/code` run `.claude/scripts/plan-lifecycle.sh complete <repo-dir> <topic>`, which verifies
-    `finished: true` and `git mv`s the topic to `completed/` (exit 3 = not finishable: read its reason).
+    `finished: true` and moves the topic to `completed/`, never by a hand-typed `git mv` (exit 3 = not finishable: read its reason).
 
   Finally **sync** via 1g's five-call sequence. §3-§4.
 - **6d. Walk the manual rollout (R) before reporting the split done.** Rerun 2d's `grep` on the plan
@@ -653,6 +677,13 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
     ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result waiting-merge --plan <repo>/<plan-name> --reason "<one line: part N of M is green and waits for the merge>" --pr <part-PR#> --part <part> --ui-change <yes|no|unsure> --ui-reason "<the one-line reason>" --screenshots "<captured|not-ui|missing:reason|reused:where>"
     ```
 
+  - **One-PR key refusal (1b)**: the fixed reason for a `valid` key, or the fixed one for an `invalid` key; nothing pasted into it (the key's reason or error goes only in the final report):
+
+    ```
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result blocked --plan <repo>/<plan-name> --reason "plan says one PR so split-pr refuses it, see the one_pr key in the plan" --clears user
+    ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result blocked --plan <repo>/<plan-name> --reason "plan one_pr is invalid, run plan-mark.sh one-pr" --clears user
+    ```
+
   - **Any STOP and report** (a failed check, a red local gate, a sync SHA mismatch, the union invariant not holding, CI not green, a missing seam key) once the plan file is known:
 
     ```
@@ -661,7 +692,32 @@ resolves its target from the Bash cwd, which does **not** persist in a subagent;
 
     Self-clearing blocks: add `--retry outside-check` only when every failing check is in files the plan's own changes did not touch, `--retry low-memory` only after `wait-capacity.sh` itself gave up, `--retry lock-busy` only for a lock another process holds; never for a question, a decision, a failing check in the plan's own changes, or an unclear cause.
 
+    Who can clear it (`~/code/.claude/stage-stopping.md`; never end by telling the user a command Claude may run): add `--clears user` for a decision, sign-in, secret, hardware, protected file or permission denial; `--clears claude --repair push-again` for a moved `main` (the "Moved main" section); `--clears claude --repair rerun-stage` when a plain rerun of this split fixes it; `--clears claude --repair finish-own-work` when this split's own work is left and the same session can finish it. Never with `--retry`.
+
   A declined 6b branch-delete question is not an end of the split (the split is already complete) and changes nothing here. No record on a split with no plan file, on a STOP before 1a resolved the plan, and on the per-part hand-back for a merge in 5h (that `waiting-merge` record comes with the UI judgment in 5h-ui, not here); the absence of a record means a chain stops. Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed (for example a manifest row not `merged`): relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
+
+## Moved main
+
+`main` can move while a split is under way. This skill checks for it before each part is built and cut, and repairs a conflict by having `/git-push` merge the newer `main` and hand off a new split of what is left (the `push-again` repair). It reads only the unbuilt change: lines a squash-merged part already put on `main` are never a conflict.
+
+**The check.** From `~/code` as its own Bash call, then `cd ~/code/<repo-dir>` again: `make merge-check REPO=<repo-dir> BRANCH=<branch> PLAN=<repo>/<plan-name>` (`<branch>` is the original branch being split; pass `PLAN` whenever there is a plan; `<repo-dir>` is `stronghold` for the stronghold, handled by the same target). Decide from the stdout line, never the exit code (`make` reports 2 for any failed recipe): `merge-check: clean <sha>` goes on; `merge-check: conflict <sha>` is a conflict (below); **no such line means the check failed**: build nothing, cut nothing, and write 6f's `blocked` record with the error text (`--retry outside-check` only where 6f allows it). Run it before building each part (3-pre) and before cutting each later part's branch (5a, after 1b has recorded any already merged `pushed` row).
+
+**What counts as a conflict.** A `merge-check: conflict` line at any of those points; a part patch that fails `git apply` onto the fresh part branch (5b), even when the check said clean; and a part gate that fails only because `main` moved ("Part gate that fails on newer `main`" below).
+
+**Repairing a conflict.**
+
+1. **A part is `pushed` with an open PR:** write no `push-again`. Go on to that part's hand-back (5h-ui, 5h); the existing waiting-merge conflict fixer handles that PR, and the check runs again before the next cut.
+2. **Otherwise** run 4f's cleanup first (every verification worktree and its stack, the throwaway branch, the patches; never `--force`), so no part worktree is left behind, then:
+   - **A chain session** (`stage-chain.sh policy` exits 0, or any outcome other than the exit 1 below): write this record, as its own Bash call, and stop. The chain voids the unbuilt remainder, closes an open original PR and relaunches `/git-push`. Never add `--retry` to it.
+
+     ```
+     ~/code/.claude/scripts/stage-result.sh write --stage split-pr --result blocked --plan <repo>/<plan-name> --reason "<one line: main moved under the split>" --clears claude --repair push-again
+     ```
+   - **A split no chain launched** (`stage-chain.sh policy` exits 1 with no output, and only then): heal in this session. Run `~/code/.claude/scripts/stage-chain.sh void-split <repo>/<plan-name> --in-session` as its own Bash call; it voids only the unbuilt rows, closes an open original PR and marks the new `split-void/<epoch>/` folder with an `in-session` file. Exit non-zero (it refuses when two marked folders exist: the limit is two heals, so a third conflict) writes the `push-again` record above and stops. Otherwise invoke `/git-push <repo-dir>:<branch> --in-session-heal <epoch>` (`<epoch>` is the name of the newest `split-void/` folder that holds the `in-session` file). That git-push takes Step 7e's handoff path without asking, never invokes `/split-pr` and prints no command; continue from the new handoff (`references/pre-pr-mode.md`), or end if the change went out as one PR. A `chain-launched` or `chain-unclear` session never heals in-session; it only writes the record.
+
+**Part gate that fails on newer `main`.** Only 5c's `push-gate.sh` on the part branch runs on a tree holding a `main` newer than the part's recorded `base-SHA`; Step 4's gates and 3e's union check run at the recorded `BASE`, so their failures keep today's stop. A failed 5c gate is a moved `main` only when **all four** hold: `origin/<default-branch>` differs from the part's `base-SHA`; the gate's result file names the failing suites; the same suite targets **pass** on the recorded `base-SHA` with the patches of parts 1..k applied (those already in that base left out); and they **fail again** on a rerun of the newer tree. Then run 4f's cleanup and repair as "Repairing a conflict" says (`push-again`, or the in-session heal), under the same bounds; git-push merges the newer `main` and its own gate and fix rounds repair the breakage. Anything else (the suite fails at the base too, passes on the rerun, cannot be named, built or run, or the gate gave no verdict) is not a moved `main`: today's handling (4d for a flaky test, otherwise STOP).
+
+**A `void` re-split.** A manifest with `void` rows beside a new `/git-push` handoff is planned again for what remains, as `references/pre-pr-mode.md` ("A re-split after `void` rows") says.
 
 ## References
 

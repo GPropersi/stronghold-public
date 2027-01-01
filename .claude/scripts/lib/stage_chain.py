@@ -32,13 +32,16 @@ from __future__ import annotations
 
 import copy
 import datetime
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
 
+from stage_result import STOP_CAUSES  # the `--cause` values of a git-push needs-user record (the writer owns them)
+
 SCHEMA = 1
 
-STATES = ("starting", "running", "waiting-user", "usage-limited", "waiting-ui-push", "waiting-merge",
+STATES = ("starting", "running", "waiting-user", "usage-limited", "waiting-ui-push", "waiting-merge", "main-watch",
           "waiting-capacity", "waiting-retry", "finished", "needs-user", "blocked", "parked", "cancelled")
 TERMINAL = ("finished", "cancelled")
 ACTIVE = tuple(state for state in STATES if state not in TERMINAL)
@@ -67,9 +70,17 @@ LAUNCH_TABLE: tuple[tuple[tuple[str, ...], str, str, int | None], ...] = (
     (("waiting-merge",), "pr-ci-failed", "launch", 13),
     (("waiting-merge",), "pr-dirty", "launch", 13),
     (("waiting-merge",), "pr-behind", "launch", 13),
+    (("main-watch",), "main-run-failed", "launch", 13),  # main's CI failed twice: one `--main-run` fixer per commit
+    (("main-watch",), "pr-merged-checks", "launch", AFTER_MERGE_ROWS),  # the watch ended: the merge goes on as it always did
+    (("main-watch",), "record-split-complete-checks", "launch", AFTER_MERGE_ROWS),
     (("waiting-capacity",), "capacity-available", "launch", None),
     (("waiting-retry",), "retry-due", "resume", None),
-    (("usage-limited",), "usage-reset-passed", "release", None),
+    (("starting", "running", "waiting-user", "waiting-ui-push", "waiting-merge", "waiting-retry", "needs-user", "blocked",
+      "usage-limited"), "exit-wait", "resume", None),
+    (("running", "waiting-user", "waiting-merge", "needs-user", "blocked"), "repair-resume", "resume", None),
+    (("running", "waiting-user", "waiting-merge", "needs-user", "blocked"), "repair-launch", "launch", None),
+    (("usage-limited",), "usage-reset-passed", "resume", None),
+    (("usage-limited",), "usage-probe", "resume", None),
     (("needs-user", "blocked"), "record-ready-after-stop", "launch", None),
     (("waiting-user", "parked", "needs-user", "blocked", "waiting-retry", "cancelled", "finished"), "user-resume", "resume-command", None),
 )
@@ -94,12 +105,33 @@ RETRY_WAITS = (600, 1800)  # seconds after a retryable block for the first and t
 # A literal copy of stage_result.RETRY_CAUSES (the machine imports no local module; a test pins the equality).
 RETRY_CAUSES = ("outside-check", "low-memory", "lock-busy")
 RETRY_STAGES = (FIRST_STAGE, "plan-reviewer", "run-plan", "git-push", "split-pr")  # the only stages a retry cause is honoured for
+# Literal copies of stage_result.REPAIRS and REPAIR_STAGES (a test pins the equality).
+REPAIRS = ("finish-own-work", "rerun-stage", "push-again")
+REPAIR_STAGES = {
+    "finish-own-work": RETRY_STAGES,
+    "rerun-stage": ("run-plan", "git-push", "split-pr"),
+    "push-again": ("split-pr",),
+}
 RECHECK_REPORTED = "reported blocker"  # the `recheck` of a re-check that is not a timed retry (no cause named)
-RETRY_KEYS = ("retry", "recheck_stage", "launch_recheck", "stop_kind")  # the optional chain keys of a retry and of a split stop; all gone at finish and cancel
+RETRY_KEYS = ("retry", "recheck_stage", "launch_recheck", "stop_kind", "exit_wait", "returned", "stop_cause",
+              "repairs", "launched", "held_repair", "pending_repair",
+              "limit_stop")  # the optional chain keys of a retry, of a split stop, of a launch-limit stop, of a resume waiting for an exit and of the repairs; all gone at finish and cancel
+MAX_REPAIRS = 2  # repairs per stage per chain; `finish-own-work` at most once of them
+REPAIR_HELD_KEY = "repair-held"  # `not_ready_key` of a repair that is held or called off (timed like a split wait)
+REPAIR_HELD_REASON = "a repair could not be started for an hour: the session was never idle or the launch kept being called off"
+# What a repair says to the session it resumes (constants only: no record text ever reaches the prompt).
+REPAIR_PROMPTS = {
+    "finish-own-work": "You stopped before finishing. Finish the work you started in this stage and write its result "
+                       "record; do not repeat completed steps and do not assume any question was answered.",
+}
+EXIT_WAIT_ATTEMPTS = 5  # a resume called off because the stopped session was still exiting is asked for again this many times
+EXIT_WAIT_REASON = "a stopped session's process kept running, so it was not resumed after 5 tries; check it"
+RESUME_COPIED_REASON = "resume started a copy twice; both copies were stopped"
+LIMIT_STOP_KINDS = ("daily", "per-chain")  # the two launch limits a `limit_stop` marker can name
 SPLIT_PUSHED = "split-pushed"  # the one `stop_kind` there is: a split launch called off because another session pushed the next part
 RETRY_CALLERS = ("running", "waiting-ui-push", "split-gap", "user-resume", "split-stop")
-MAX_ACTIVE_CEILING = 4
-RESUME_KEYS = ("session_id", "ask_again", "recheck")  # the only fields a saved resume may add to a launch action
+MAX_ACTIVE_CEILING = 5
+RESUME_KEYS = ("session_id", "ask_again", "recheck", "repair", "usage")  # the only fields a saved resume may add to a launch action
 AFTER_MERGE = "after-merge"  # the last stage: runs after a plan's PR merged (in no PREREQ chain and not a START_STAGE)
 KNOWN_STAGES = (FIRST_STAGE, *PREREQ, "pr-review-fixer", AFTER_MERGE)
 INTENT_GRACE = 600  # a launch decided but never confirmed this long ago is a stuck chain, not a slow launch
@@ -111,7 +143,16 @@ STALE_SPLIT = "split-pr record is stale"
 RECORD_GRACE = 300  # a finished session gets 5 minutes to leave its record
 LIVE_SLACK = 300  # a record this much older than the launch still counts as from this launch (clock skew)
 FUTURE_SLACK = 300  # a record written this far ahead of `now` means a clock jump: not trusted
-USAGE_HOLD = 120
+USAGE_HOLD = 120  # a held launch waits this long after the reset
+USAGE_SPREAD = 90  # the limited chains of one episode are resumed this far apart
+USAGE_HOLDS_PER_DAY = 3  # the third hold within 24 h goes to the user
+USAGE_DAY = 86400
+USAGE_PROBE = 1800  # with no reset time known, one chain tries again this often
+USAGE_PROBES_MAX = 12  # ... at most this many times (6 hours), then every held chain goes to the user
+USAGE_EXHAUSTED_REASON = "usage limit reset time unknown after 6 hours"
+USAGE_OBSERVATIONS = ("usage-reset-passed", "usage-probe")  # the two resumes of a held session (the hold never refuses them)
+USAGE_RELEASE_KEYS = ("usage_reset_at", "usage_rate_type", "usage_release_at", "held_state", "usage_refused",
+                      "usage_released")  # gone once the release resumes (`from_usage` of the intent puts them back)
 PARK_AFTER = 48 * 3600  # a question unanswered this long (no activity at all) parks the chain
 PARK_AFTER_MIN = 3600  # config key `park_after_seconds` (rehearsals) may shorten the wait, never below this
 STALL_AFTER = 90 * 60  # a busy session silent this long is reported (never stopped or resumed)
@@ -120,7 +161,14 @@ LOGIN_SESSION = "session login expired"
 HUNG_SESSION = "session waited on its own background job too long"
 WAIT_GAP = 600  # more than this between two looks at a waiting question: the watcher was off or asleep, the clock restarts
 CLOSE_AFTER = 300  # a session whose stage is over is closed after this long, and only when quiet for as long
+GONE_TICKS_TO_CLOSE = 3  # a session must be absent from the list on this many consecutive ticks before it is marked closed
 CLOSE_AFTER_WORKING = 900  # ... quiet this long when idle but still labelled `working` (the label can stay behind)
+CLEANUP_DELAY_S = 300  # a merged PR's worktree is looked at for removal this long after the merge was seen; retries double it
+CLEANUP_MAX_ATTEMPTS = 5  # real failures of one removal entry, after which it is `gave-up` (deferrals count none)
+CLEANUP_STATES = ("pending", "done", "kept", "gave-up")
+ISSUE_CLOSE_STATES = ("pending", "done", "skipped", "gave-up")
+MEMORY_RECORD_EVERY = 300  # the tick appends one claude.slice memory record when the last is this old (seconds)
+MEMORY_HIGH_BYTES = 9 * 1024 ** 3  # the `memory` report counts records at or over this (the slice's soft limit region)
 PARK_RETRY = 300  # a park that was called off is not tried again for this long
 BREAKER_FAILURES, BREAKER_WINDOW = 3, 3600  # three failed launches in an hour trip the circuit breaker
 MAX_TEXT = 300
@@ -138,9 +186,12 @@ RECHECK_TAIL = ("Re-run the check that failed; if it passes, continue the stage 
                 "the blocked record again. Do not assume any question was answered or any decision made.")
 
 
-def resume_prompt(ask_again: object, recheck: object = None) -> str:
-    """The fixed text of a resume. A re-check (`recheck` set) never reads `ask_again`; the cause is substituted only from
-    the constant set, so no record text ever reaches the prompt. An unknown `recheck` is the cause-less text."""
+def resume_prompt(ask_again: object, recheck: object = None, repair: object = None) -> str:
+    """The fixed text of a resume. A repair names one of the constant repair texts; a re-check (`recheck` set) never reads
+    `ask_again`; the cause is substituted only from the constant set, so no record text ever reaches the prompt. An
+    unknown `recheck` is the cause-less text."""
+    if isinstance(repair, str) and repair in REPAIR_PROMPTS:
+        return REPAIR_PROMPTS[repair]
     if isinstance(recheck, str) and recheck:
         if recheck in RETRY_CAUSES:
             return f"The chain is letting you check again: the blocker you reported ({recheck}) may be gone. {RECHECK_TAIL}"
@@ -159,7 +210,8 @@ AUTHORIZATIONS = {
 }
 
 _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
-SAFE_ARG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")  # a repo folder or branch that may go into a command line
+# A literal copy of stage_result.SAFE_ARG, the one definition (the machine imports no local module; a test pins the equality).
+SAFE_ARG = re.compile(r"^(?!.*(?:^|/)\.{1,2}(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 PARENT_KEYS = ("master_id", "master_repo", "master", "step")
 MASTER_ID = re.compile(r"^m-\d{1,12}-[0-9a-f]{8}$")
 STEP_LABEL = re.compile(r"^(?:0|[1-9][0-9]*)[a-z]?$")  # a step of a master: `3`, `6b`
@@ -246,6 +298,51 @@ def ready_text(chain: dict) -> str:
             f"{ci_steps_text(chain.get('ready_ci_steps'))}")
 
 
+MAIN_POLL_EVERY = 60  # seconds between reads of the push runs of the merge commit
+MAIN_NO_RUN_S = 1800  # no push run this long after the merge: nothing runs on main, the watch ends with no message
+MAIN_WATCH_S = 6 * 3600  # the watch ends here, whatever is still going on
+MAIN_FAILED = ("failure", "timed_out", "startup_failure")  # `cancelled` and `skipped` are not failures
+MAIN_SHA = re.compile(r"[0-9a-f]{40}")
+MAIN_KINDS = ("no-sha", "green", "no-run", "pr", "no-pr", "unlaunchable", "rerun-failed", "expired")
+
+
+def main_open(chain: dict) -> dict | None:
+    """The chain's main-branch watch while it is open (`main_run` with a sha and no end yet), else None."""
+    m = chain.get("main_run")
+    return m if isinstance(m, dict) and isinstance(m.get("sha"), str) and not m.get("done") else None
+
+
+def main_poll_due(chain: dict, now: int) -> bool:
+    """Is a read of the push runs of the merge commit due? Only a chain in `main-watch` with an open watch asks, every
+    MAIN_POLL_EVERY seconds (a fixer already owed asks again at every tick through its launch, not through a read)."""
+    m = main_open(chain)
+    if chain.get("state") != "main-watch" or m is None or m.get("fixer_end") or m.get("fixer_launched") \
+            or m.get("owed") is not None:
+        return False
+    last = m.get("polled_at")
+    return not is_int(last) or now < last or now - last >= MAIN_POLL_EVERY
+
+
+def main_run_problems(state: object) -> list[str]:
+    """Why a chain's optional `main_run` cannot be trusted."""
+    if not isinstance(state, dict):
+        return ["main_run is not an object"]
+    problems = []
+    sha = state.get("sha")
+    if sha is not None and not (isinstance(sha, str) and MAIN_SHA.fullmatch(sha)):
+        problems.append("main_run sha is not a 40-hex commit id or null")
+    if not is_int(state.get("since")):
+        problems.append("main_run since is not an integer")
+    if not isinstance(state.get("reruns"), dict):
+        problems.append("main_run reruns is not an object")
+    if not isinstance(state.get("fixer_launched"), bool):
+        problems.append("main_run fixer_launched is not a boolean")
+    done = state.get("done")
+    if done is not None and done not in MAIN_KINDS:
+        problems.append("main_run done is not a known end")
+    return problems
+
+
 def pr_poll_due(chain: dict, now: int) -> bool:
     """Is a read of the chain's PR due? Only a chain waiting for a merge reads one, every PR_POLL_EVERY seconds; a
     clock that went back or an unreadable last-read time reads at once (the read is read-only and cheap)."""
@@ -269,6 +366,11 @@ class Decision:
     def launches(self) -> list[dict]:
         return [action for action in self.actions if action["type"] in ("launch", "resume")]
 
+    @property
+    def steps(self) -> list[dict]:
+        """What the CLI performs for the decision, in order: a repair's `void-split` runs before its launch."""
+        return [action for action in self.actions if action["type"] in ("launch", "resume", "void-split")]
+
 
 def table_row(state: str, observation: str) -> tuple | None:
     for row in LAUNCH_TABLE:
@@ -283,6 +385,31 @@ def row_enabled(row: tuple) -> bool:
 
 def is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def usage_held(obs: dict, stage: object, now: int) -> bool:
+    """Is a launch or resume of `stage` held by a usage limit now? `usage_hold_until` holds every stage; a model limit
+    gives `usage_hold_stages` ({stage: until}) and holds only the stages on that model. Both come from the episode record."""
+    until = obs.get("usage_hold_until")
+    if is_int(until) and now < until:
+        return True
+    stages = obs.get("usage_hold_stages")
+    value = stages.get(stage) if isinstance(stages, dict) and isinstance(stage, str) else None
+    return is_int(value) and now < value
+
+
+def record_owner(record: object) -> tuple[str, str | None]:
+    """Who can clear a stopped stage's record: `("claude", <repair>)` only when `clears` is `claude` and `repair` is a
+    known repair that the record's stage may name; anything missing, unknown or malformed is `("user", None)`."""
+    if not isinstance(record, dict) or record.get("result") not in ("blocked", "needs-user"):
+        return ("user", None)
+    evidence = record.get("evidence")
+    if not isinstance(evidence, dict) or evidence.get("clears") != "claude":
+        return ("user", None)
+    repair = evidence.get("repair")
+    if not isinstance(repair, str) or repair not in REPAIRS or record.get("stage") not in REPAIR_STAGES[repair]:
+        return ("user", None)
+    return ("claude", repair)
 
 
 def _marks(c: dict) -> dict:
@@ -371,9 +498,140 @@ def chain_problems(chain: object) -> list[str]:
         problems += after_merge_problems(chain["after_merge"])
     elif chain.get("link") == AFTER_MERGE:
         problems.append("link is after-merge but the chain has no after_merge")
+    if "main_run" in chain:
+        problems += main_run_problems(chain["main_run"])
+    elif chain.get("state") == "main-watch":
+        problems.append("state is main-watch but the chain has no main_run")
     if "stop_kind" in chain:
         problems += stop_kind_problems(chain["stop_kind"])
-    return problems + _retry_chain_problems(chain) + _parent_problems(chain)
+    if "exit_wait" in chain:
+        problems += exit_wait_problems(chain["exit_wait"])
+    if "limit_stop" in chain:
+        problems += limit_stop_problems(chain["limit_stop"])
+    if "returned" in chain:
+        problems += returned_problems(chain["returned"])
+    if "stop_cause" in chain:
+        problems += stop_cause_problems(chain["stop_cause"])
+    if "cleanup" in chain:
+        problems += cleanup_problems(chain["cleanup"])
+    if "issue_close" in chain:
+        problems += issue_close_problems(chain["issue_close"])
+    return problems + _retry_chain_problems(chain) + _repair_chain_problems(chain) + _parent_problems(chain)
+
+
+def _repair_entry_problems(stage: object, entry: object) -> list[str]:
+    """Why one `repairs[<stage>]` entry cannot be trusted; empty when well formed."""
+    if not isinstance(stage, str) or stage not in KNOWN_STAGES or not isinstance(entry, dict) \
+            or set(entry) - {"tried"} != {"count", "nudged", "last", "floor"}:
+        return ["repairs is malformed"]
+    last, floor = entry["last"], entry["floor"]
+    tried = entry.get("tried", [])
+    bad = not isinstance(tried, list) or any(name not in REPAIRS for name in tried)
+    bad = bad or not is_int(entry["count"]) or not 0 <= entry["count"] <= MAX_REPAIRS or not isinstance(entry["nudged"], bool)
+    bad = bad or not isinstance(last, dict) or set(last) != {"repair", "reason_sha", "head", "main_sha", "at"} \
+        or last["repair"] not in REPAIRS or not isinstance(last["reason_sha"], str) or not isinstance(last["head"], str) \
+        or not (last["main_sha"] is None or isinstance(last["main_sha"], str)) or not is_int(last["at"])
+    bad = bad or not (floor is None or (isinstance(floor, dict) and set(floor) == {"stage", "record_id", "written_at"}
+                                         and isinstance(floor["stage"], str) and isinstance(floor["record_id"], str)
+                                         and is_int(floor["written_at"])))
+    return ["repairs is malformed"] if bad else []
+
+
+def _repair_chain_problems(chain: dict) -> list[str]:
+    """Why the optional repair keys (`repairs`, `launched`, `held_repair`, `pending_repair`) cannot be trusted."""
+    problems = []
+    found = chain.get("repairs")
+    if "repairs" in chain:
+        if not isinstance(found, dict):
+            problems.append("repairs is malformed")
+        else:
+            for stage, entry in found.items():
+                problems += _repair_entry_problems(stage, entry)
+    if "launched" in chain:
+        launched = chain["launched"]
+        if not isinstance(launched, dict) or not all(
+                isinstance(stage, str) and stage in KNOWN_STAGES and isinstance(item, dict)
+                and set(item) == {"record_id", "repo_dir", "branch"} and all(isinstance(v, str) for v in item.values())
+                for stage, item in launched.items()):
+            problems.append("launched is malformed")
+    pending = chain.get("pending_repair")
+    if "pending_repair" in chain and not (
+            isinstance(pending, dict)
+            and set(pending) == {"record_id", "written_at", "reason_sha", "head", "main_sha", "repo_dir", "branch", "since"}
+            and isinstance(pending["record_id"], str) and is_int(pending["written_at"]) and is_int(pending["since"])
+            and isinstance(pending["reason_sha"], str) and isinstance(pending["head"], str)
+            and (pending["main_sha"] is None or isinstance(pending["main_sha"], str))
+            and isinstance(pending["repo_dir"], str) and SAFE_ARG.match(pending["repo_dir"])
+            and isinstance(pending["branch"], str) and SAFE_ARG.match(pending["branch"])):
+        problems.append("pending_repair is malformed")
+    held = chain.get("held_repair")
+    if "held_repair" in chain and not (
+            isinstance(held, dict)
+            and set(held) == {"repair", "record_id", "written_at", "reason_sha", "head", "main_sha", "repo_dir", "branch",
+                              "pr", "merged_prs"}
+            and held["repair"] == "push-again"
+            and isinstance(held["merged_prs"], list) and all(is_int(n) and n > 0 for n in held["merged_prs"])
+            and isinstance(held["record_id"], str) and is_int(held["written_at"]) and is_int(held["pr"])
+            and isinstance(held["reason_sha"], str) and isinstance(held["head"], str)
+            and (held["main_sha"] is None or isinstance(held["main_sha"], str))
+            and isinstance(held["repo_dir"], str) and SAFE_ARG.match(held["repo_dir"])
+            and isinstance(held["branch"], str) and SAFE_ARG.match(held["branch"])):
+        problems.append("held_repair is malformed")
+    return problems
+
+
+def exit_wait_problems(found: object) -> list[str]:
+    """Why a chain's `exit_wait` (a resume this chain called off because the session it stopped was still exiting) cannot
+    be trusted; empty when well formed. Allowed in any non-terminal state."""
+    required = {"stage", "session_id", "attempts", "resume", "record_id", "on_launch"}
+    if not isinstance(found, dict) or not required <= set(found) <= {*required, "repair"} \
+            or ("repair" in found and not isinstance(found["repair"], dict)):
+        return ["exit_wait is malformed"]
+    problems = []
+    if not isinstance(found["stage"], str) or found["stage"] not in KNOWN_STAGES:
+        problems.append("exit_wait stage is not a known stage")
+    if not isinstance(found["session_id"], str) or not found["session_id"]:
+        problems.append("exit_wait session_id is not a string")
+    if not is_int(found["attempts"]) or not 1 <= found["attempts"] <= EXIT_WAIT_ATTEMPTS:
+        problems.append("exit_wait attempts is not within the limit")
+    resume = found["resume"]
+    if not isinstance(resume, dict) or resume.get("session_id") != found["session_id"] \
+            or not set(resume) <= {*RESUME_KEYS, "by_user"}:
+        problems.append("exit_wait resume is malformed")
+    if not (found["record_id"] is None or isinstance(found["record_id"], str)):
+        problems.append("exit_wait record_id is not a string")
+    on_launch = found["on_launch"]
+    if not isinstance(on_launch, dict) or not all(isinstance(k, str) and isinstance(v, (int, str)) for k, v in on_launch.items()):
+        problems.append("exit_wait on_launch is malformed")
+    return problems
+
+
+def issue_close_problems(found: object) -> list[str]:
+    """Why a chain's `issue_close` (the watcher's safety-net close of a finished stronghold topic's issues: `attempts`,
+    `next_at`, `state`, optionally `reason`) cannot be trusted; empty when well formed."""
+    if not isinstance(found, dict) or not {"attempts", "next_at", "state"} <= set(found) <= {"attempts", "next_at", "state", "reason"} \
+            or not is_int(found["attempts"]) or not is_int(found["next_at"]) or found["state"] not in ISSUE_CLOSE_STATES \
+            or not (found.get("reason") is None or isinstance(found["reason"], str)):
+        return ["issue_close is malformed"]
+    return []
+
+
+def cleanup_problems(found: object) -> list[str]:
+    """Why a chain's `cleanup` (the merged PRs' worktrees queued for removal by the watcher) cannot be trusted; empty when
+    well formed. Each entry: `repo_dir`, `branch`, `pr`, `head` (the merged PR's head, or None for a manifest row),
+    `queued_at`, `attempts`, `next_at`, `state` and optionally `reason`."""
+    if not isinstance(found, list):
+        return ["cleanup is not a list"]
+    keys = {"repo_dir", "branch", "pr", "head", "queued_at", "attempts", "next_at", "state"}
+    for item in found:
+        if not isinstance(item, dict) or not keys <= set(item) <= keys | {"reason"} \
+                or not all(isinstance(item[k], str) and item[k] for k in ("repo_dir", "branch")) \
+                or not (item["head"] is None or isinstance(item["head"], str)) \
+                or not all(is_int(item[k]) for k in ("pr", "queued_at", "attempts", "next_at")) \
+                or item["state"] not in CLEANUP_STATES \
+                or not (item.get("reason") is None or isinstance(item["reason"], str)):
+            return ["cleanup is malformed"]
+    return []
 
 
 def stop_kind_problems(found: object) -> list[str]:
@@ -382,6 +640,61 @@ def stop_kind_problems(found: object) -> list[str]:
     if not isinstance(found, dict) or set(found) != {"kind", "since"} or found["kind"] != SPLIT_PUSHED \
             or not is_int(found["since"]):
         return ["stop_kind is malformed"]
+    return []
+
+
+def limit_stop_problems(found: object) -> list[str]:
+    """Why a chain's `limit_stop` (the launch a daily or per-chain limit refused: `since` the stop's `state_since`, `stage`
+    the stage wanted, `trigger` the prerequisite stage whose record asked for it, `record_id`, `kind`, `on_launch`)
+    cannot be trusted; empty when well formed. Allowed in any state: honoured only while `since == state_since`."""
+    keys = {"since", "stage", "trigger", "record_id", "kind", "on_launch"}
+    if not isinstance(found, dict) or set(found) != keys or not is_int(found["since"]) \
+            or found["stage"] not in KNOWN_STAGES or found["kind"] not in LIMIT_STOP_KINDS \
+            or not (found["trigger"] is None or found["trigger"] in KNOWN_STAGES) \
+            or not (found["record_id"] is None or isinstance(found["record_id"], str)) \
+            or not (found["on_launch"] is None or (isinstance(found["on_launch"], dict)
+                                                   and all(isinstance(v, (int, str)) for v in found["on_launch"].values()))):
+        return ["limit_stop is malformed"]
+    return []
+
+
+def stop_cause_problems(found: object) -> list[str]:
+    """Why a chain's `stop_cause` (the cause a git-push `needs-user` record named: `stage`, `record_id`, `cause`, and `since`,
+    the `state_since` of the stop it describes) cannot be trusted; empty when well formed. Honoured only while
+    `since == state_since`."""
+    if not isinstance(found, dict) or set(found) != {"stage", "record_id", "cause", "since"} or found["stage"] != "git-push" \
+            or not isinstance(found["record_id"], str) or found["cause"] not in STOP_CAUSES or not is_int(found["since"]):
+        return ["stop_cause is malformed"]
+    return []
+
+
+def fresh_push_cause(chain: object) -> str | None:
+    """The cause (`merge-conflict` or `chain-check`) when this is the `needs-user` stop of a git-push session that named one,
+    so `chain-resume` starts a fresh git-push instead of refusing; None for every other stop (no cause, another cause, a
+    stage other than git-push, a stale mark: it behaves as before)."""
+    if not isinstance(chain, dict) or chain.get("state") != "needs-user" or chain.get("intent") is not None \
+            or chain.get("after_merge") is not None or (chain.get("waiting_link") or chain.get("link")) != "git-push":
+        return None
+    found = chain.get("stop_cause")
+    if stop_cause_problems(found) or found["since"] != chain.get("state_since"):
+        return None
+    return found["cause"]
+
+
+RETURNED_KEYS = {"stage", "record_id", "state", "reason", "state_since", "at", "cause", "was_used", "recheck_before"}
+
+
+def returned_problems(found: object) -> list[str]:
+    """Why a chain's `returned` (the stop the user settled in the stage's own chat: the state, reason and time it had, the
+    record that stopped it, its cause, and what the return changed in `used` and `recheck_stage`) cannot be trusted; empty
+    when well formed. Allowed while the chain runs; it ends with the next record, the restore, or the chain's end."""
+    if not isinstance(found, dict) or set(found) != RETURNED_KEYS or found["stage"] not in KNOWN_STAGES \
+            or not isinstance(found["record_id"], str) or found["state"] not in ("needs-user", "blocked") \
+            or not isinstance(found["reason"], str) or not is_int(found["state_since"]) or not is_int(found["at"]) \
+            or not (found["cause"] is None or isinstance(found["cause"], str)) \
+            or not isinstance(found["was_used"], bool) \
+            or not (found["recheck_before"] is None or isinstance(found["recheck_before"], str)):
+        return ["returned is malformed"]
     return []
 
 
@@ -582,10 +895,13 @@ class _Ctx:
                               "link": self.c.get("link"), **inputs})
 
     def alert(self, kind: str, text: str, *, command: str | None = None, link: str | None = None, shots: bool = False,
-              episode: str | None = None) -> None:
+              episode: str | None = None, main: bool = False) -> None:
         public = re.sub(r"\s+", " ", text).strip()[:MAX_NOTICE]
         action = {"type": "alert", "kind": kind, "plan": f"{self.c['repo']}/{self.c['plan']}",
                   "stage": self.c.get("link") or "?", "text": public}
+        if main:
+            action["main"] = True  # an end message of the main-branch watch: its link may be the fixer's PR
+            action["immediate"] = True  # and a later information notice of the chain never replaces it unread
         if shots:
             action["shots"] = True  # the notice names the plan's screenshots folder (resolved when it is sent)
         for key, value in (("command", command), ("link", link), ("episode", episode)):
@@ -596,6 +912,8 @@ class _Ctx:
     def set_state(self, state: str, reason: str = "", public: str | None = None, command: str | None = None,
                   shots: bool = False) -> None:
         previous = self.c["state"]
+        if state in ("needs-user", "blocked") and _main_fixer_stop(self, previous, reason):
+            return  # the main-branch fixer's stop ends the watch (one message, no stop for the user)
         if (state == "needs-user" and previous == "waiting-merge") or (
                 state in ("needs-user", "blocked") and previous not in ("needs-user", "blocked")
                 and self.c.get("link") == "pr-review-fixer" and is_int(self.c.get("pr"))):
@@ -604,13 +922,19 @@ class _Ctx:
         if state in ("needs-user", "blocked", "waiting-ui-push", "waiting-user", "parked") \
                 and previous not in ("needs-user", "blocked"):
             self.alert("needs-you", public if public is not None else (reason or state), command=command, shots=shots)
-        elif state == "finished" and self.c.get("review_only") is not True:  # a master review adds no routine message
+        elif state == "finished" and self.c.get("review_only") is not True \
+                and not (isinstance(self.c.get("main_run"), dict) and self.c["main_run"].get("told") is True):
+            # a master review adds no routine message; nor does a chain whose main-watch end message was already sent
             self.alert("info", public if public is not None else "chain finished")
         self.c["state"], self.c["state_since"], self.c["reason"] = state, self.now, reason[:MAX_TEXT]
         self.c["last_hold"] = None
         if state in TERMINAL:
             for key in RETRY_KEYS:
                 self.c.pop(key, None)
+        if state == "finished" and self.c.get("repo") == "stronghold" and self.c.get("shadow") is not True \
+                and "issue_close" not in self.c:
+            # the watcher runs the safe, repeatable `plan-lifecycle.sh close-issues` for the topic once it is in completed/
+            self.c["issue_close"] = {"attempts": 0, "next_at": self.now, "state": "pending"}
         self.event("transition", to=state, reason=reason[:MAX_TEXT], frm=previous)
 
     def needs_user(self, reason: str, public: str | None = None, command: str | None = None) -> None:
@@ -637,7 +961,7 @@ class _Ctx:
     # --- launch gate: every launch and resume goes through here
     def request(self, observation: str, kind: str, stage: str, record_id: str | None, *, trigger: str | None = None,
                 resume: dict | None = None, on_launch: dict | None = None, reuse: bool = False,
-                queued: bool = False) -> None:
+                queued: bool = False, repair: dict | None = None) -> None:
         c = self.c
         row = table_row(self.d.row_state, observation)
         if row is None:  # a coding error must not launch
@@ -651,6 +975,7 @@ class _Ctx:
             self.shadow_launch(observation, kind, stage, record_id)
             return
         key = f"{record_id}:{kind}:{stage}"
+        probing = bool((on_launch or {}).get("probe"))  # a probe of an unknown reset: the one resume the hold lets through
         if self.obs.get("mode") != "live":
             if key not in c["would_launch"]:
                 c["would_launch"].append(key)
@@ -661,36 +986,64 @@ class _Ctx:
             self.hold("kill switch is on or unreadable", observation, would=stage, record=record_id)
         elif self.config.get("valid") is not True:
             self.hold("config is corrupt", observation, would=stage, record=record_id)
-        elif is_int(self.obs.get("usage_hold_until")) and self.now < self.obs["usage_hold_until"]:
+        elif not probing and usage_held(self.obs, stage, self.now):
             self.hold("a usage limit is in force", observation, would=stage, record=record_id)
         elif c.get("intent") is not None and not queued:
             self.hold("an earlier launch is still unconfirmed", observation, would=stage, record=record_id)
         elif record_id is not None and record_id in c["used"] and not reuse and not queued:
             self.needs_user("record was already used by this chain")
-        elif launches_in_allowance(c) >= self.limit("max_launches_per_chain"):
+        elif not probing and launches_in_allowance(c) >= self.limit("max_launches_per_chain"):
+            self._limit_stop("per-chain", kind, stage, record_id, trigger, on_launch)
             self.needs_user(
                 f"the chain stopped itself after starting {self.limit('max_launches_per_chain')} sessions since it "
                 f"began or was last resumed; run {resume_command(c)} to let it go on")
-        elif not is_int(self.obs.get("launches_24h")) or self.obs["launches_24h"] < 0:
+        elif not probing and (not is_int(self.obs.get("launches_24h")) or self.obs["launches_24h"] < 0):
             self.hold("daily launch count unknown", observation, would=stage)
-        elif launches_today(c, self.obs["launches_24h"], self.now) >= self.limit("max_launches_per_day"):
+        elif not probing and launches_today(c, self.obs["launches_24h"], self.now) >= self.limit("max_launches_per_day"):
+            self._limit_stop("daily", kind, stage, record_id, trigger, on_launch)
             self.needs_user(
                 f"the chain stopped itself because {self.limit('max_launches_per_day')} sessions were started in "
                 f"the last 24 hours; run {resume_command(c)} to let it go on")
         elif stage == FIRST_STAGE and kind == "launch" and not step_startable(self.obs.get("step_ok")):
             self.step_stopped(self.obs.get("step_ok"))  # the master's step is no longer ours to plan: nothing starts
+        elif observation not in USAGE_OBSERVATIONS and is_int(self.obs.get("usage_releases_waiting")) \
+                and self.obs["usage_releases_waiting"] > 0 and is_int(self.obs.get("other_active")) \
+                and self.obs["other_active"] < self.limit("max_active") \
+                and self.obs["other_active"] + self.obs["usage_releases_waiting"] >= self.limit("max_active"):
+            # a limited chain whose release is due is owed the next free place: nothing else takes it first
+            self.hold("a released chain is owed the free place first", observation, would=stage, record=record_id)
         elif self.obs.get("capacity") is not True or not is_int(self.obs.get("other_active")) \
                 or self.obs["other_active"] < 0 or self.obs["other_active"] >= self.limit("max_active"):
-            if queued:
+            if queued or observation in USAGE_OBSERVATIONS or observation == "main-run-failed":
+                # a release the gate defers stays owed, asked for again each tick: never queued, so never `waiting-capacity`
                 self.hold("no capacity yet", observation)
             else:
                 c["intent"] = {"phase": "queued", "kind": kind, "stage": stage, "record_id": record_id,
                                "trigger": trigger, "resume": resume, "on_launch": on_launch, "reuse": reuse,
                                "queued_at": self.now, "from_observation": observation}
+                if repair is not None:
+                    c["intent"]["repair"] = repair
+                    if c.get("not_ready_key") == REPAIR_HELD_KEY:
+                        c["not_ready_key"] = c["not_ready_since"] = None  # a capacity wait is not a held repair
                 self.set_state("waiting-capacity", self.wait_reason())
                 self.d.observation = observation
         else:
-            self.commit_launch(observation, kind, stage, record_id, resume, on_launch)
+            self.commit_launch(observation, kind, stage, record_id, resume, on_launch, repair)
+
+    def _limit_stop(self, limit_kind: str, kind: str, stage: str, record_id: str | None, trigger: str | None,
+                    on_launch: dict | None) -> None:
+        """A launch stopped by a daily or per-chain limit (the caller's `needs_user` follows): remember the launch the
+        record asked for, so `chain-resume` goes to that stage and not back to the finished one. A queued launch is called
+        off with it (the resume would otherwise be refused as an unconfirmed earlier launch). A resume of a session is not
+        a stage launch and is left as it was."""
+        c = self.c
+        intent = c.get("intent")
+        if isinstance(intent, dict) and intent.get("phase") == "queued":
+            c["intent"] = None  # never a launching or launched one
+        if kind != "launch":
+            return
+        c["limit_stop"] = {"since": self.now, "stage": stage, "trigger": trigger, "record_id": record_id,
+                           "kind": limit_kind, "on_launch": copy.deepcopy(on_launch) if on_launch else None}
 
     def wait_reason(self) -> str:
         """Why a launch is queued: all chain slots taken, else the host (memory, the session limit, unmeasured)."""
@@ -700,7 +1053,7 @@ class _Ctx:
         return "not enough memory or too many sessions"
 
     def commit_launch(self, observation: str, kind: str, stage: str, record_id: str | None, resume: dict | None,
-                      on_launch: dict | None) -> None:
+                      on_launch: dict | None, repair: dict | None = None) -> None:
         c = self.c
         name = f"chain-{c['plan']}-{stage}"
         queued = c.get("intent") if isinstance(c.get("intent"), dict) and c["intent"].get("phase") == "queued" else None
@@ -711,6 +1064,8 @@ class _Ctx:
                        "newly_used": record_id is not None and record_id not in c["used"],
                        "from_state": self.d.row_state, "from_state_since": c["state_since"], "from_link": c["link"],
                        "from_link_since": c["link_since"], "on_launch": on_launch or {}, "queued_intent": queued}
+        if repair is not None:
+            c["intent"]["repair"] = copy.deepcopy(repair)  # a called-off resume keeps it (`exit_wait`); `abort_intent` gives the charge back
         if observation == "record-ready-after-stop" \
                 or (observation == "user-resume" and kind == "resume" and self.d.row_state in ("needs-user", "blocked")):
             # what lets the stop go on by itself, see `_stopped_by_result`; for a gone-session `chain-resume` it is also
@@ -722,10 +1077,28 @@ class _Ctx:
             # a stopped stage continued by the user: its retry count starts again once the resume is confirmed, never at the
             # request. `recheck_stage` stays (set below): the used blocked record must stay history while the session answers.
             c["intent"]["pop_keys"] = ["retry"]
+        if observation == "user-resume":
+            # the user said go on: the repairs the stage used and a held repair end once the launch is confirmed
+            if isinstance(c.get("repairs"), dict) and stage in c["repairs"]:
+                c["intent"]["drop_repairs"] = stage
+            if "held_repair" in c:
+                c["intent"]["drop_held_repair"] = True
         if isinstance(self.from_waiting_link, str):
             c["intent"]["from_waiting_link"] = self.from_waiting_link
+        stopped = c.pop("limit_stop", None)  # a launch happens: the stop is over, a marker never outlives it
+        if isinstance(stopped, dict) and stopped.get("stage") == stage:
+            c["intent"]["from_limit_stop"] = stopped  # what `abort_intent` and `fail_launch` put back
         self._retry_keys_for_launch(kind, stage, queued.get("from_observation") if queued else observation)
-        if "split_pending" in c:  # any launch: a wait for the earlier session cannot outlive the session it waited for
+        releasing = c["state"] == "usage-limited" and observation in (*USAGE_OBSERVATIONS, "exit-wait")
+        if releasing:
+            # the release resumes the same conversation: put-back copy of the usage keys first (`abort_intent`), then they go
+            c["intent"]["from_usage"] = {k: copy.deepcopy(c[k]) for k in USAGE_RELEASE_KEYS if k in c}
+            for key in USAGE_RELEASE_KEYS:
+                c.pop(key, None)
+            c.pop("usage_cause", None)
+            if split_pending_of(c) is not None:
+                c["not_ready_since"] = self.now  # the split wait clock restarts at the release; the wait itself stays
+        if "split_pending" in c and not releasing:  # any launch: a wait for the earlier session cannot outlive the session it waited for
             # the next part is being started: the wait for the earlier session is over. `abort_intent` gives it back
             # (same key, pr and since) when the launch is called off before `claude` ran.
             if isinstance(c["split_pending"], dict):
@@ -745,18 +1118,65 @@ class _Ctx:
                 _marks(c)[amount] = self.now  # this fix is tried once per commit: the same cause at the same head stops
             elif counter == "clear_usage":
                 c.pop("usage_released", None)  # the one resume owed after a usage limit is being made
+            elif counter == "probe":
+                # the try is on the chain until it is answered, limited again or silent (`_probe_check`); the episode counts it
+                held = (c["intent"].get("from_usage") or {})
+                c["usage_probe"] = {"at": self.now, "stage": stage, "rate_type": held.get("usage_rate_type"), "held_state": held.get("held_state"),
+                                    "hit_at": c.get("usage_hit_at")}
+                c["intent"]["probe"] = True
             elif counter == "retry" and is_int(amount) and isinstance(c.get("retry"), dict):
                 c["retry"]["count"] += amount  # the one charge of a re-check, made here and never at the re-block
-        if isinstance(resume, dict) and resume.get("recheck"):
+            elif counter == "repair" and is_int(amount) and isinstance(repair, dict):
+                self._charge_repair(repair, amount)
+            elif counter == "main_run" and is_int(amount) and isinstance(c.get("main_run"), dict):
+                c["main_run"].update(fixer_launched=True, run=amount, owed=None)  # one fixer per commit, never owed again
+        if isinstance(resume, dict) and (resume.get("recheck") or resume.get("repair")):
             c["recheck_stage"] = stage  # until a ready or continuing record of this stage is taken, its blocked record stays history
         action = {"type": "resume" if kind == "resume" else "launch", "stage": stage, "name": name,
                   "record_id": record_id, "chain": c["chain_id"], "observation": observation}
         if resume:
             action.update({k: v for k, v in resume.items() if k in RESUME_KEYS})
+        if is_int((on_launch or {}).get("main_run")):
+            action["main_run"] = on_launch["main_run"]  # the launch prompt names the failed run, not the chain's PR
+        pending = c.get("pending_repair")
+        if isinstance(repair, dict) and repair.get("repair") == "push-again" and kind == "launch" and isinstance(pending, dict):
+            # push-again: the original PR and split are voided first (the CLI runs the actions in this order), then git-push
+            # starts from the saved folder and branch
+            self.d.actions.append({"type": "void-split", "chain": c["chain_id"], "stage": "split-pr",
+                                   "record_id": pending["record_id"], "repo_dir": pending["repo_dir"],
+                                   "branch": pending["branch"]})
+            action.update(repo_dir=pending["repo_dir"], branch=pending["branch"], repair="push-again")
+        elif isinstance(repair, dict) and isinstance(repair.get("inputs"), dict) and kind == "launch":
+            action.update(repair["inputs"])  # rerun-stage: the folder and branch the chain accepted the stage with
+            action["repair"] = "rerun-stage"
+        if isinstance(repair, dict) and repair.get("stop") and kind == "launch":
+            # the CLI stops these (idle guard first) before anything else of the repair runs: on the `void-split` action when
+            # there is one (it runs first), else on the launch
+            if action.get("repair") == "push-again":
+                self.d.actions[-1]["stop_sessions"] = list(repair["stop"])
+            action["stop_sessions"] = list(repair["stop"])  # the launch repeats it: a stop already made is a no-op
         self.d.actions.append(action)
         self.d.observation = observation
         self.set_state("running", f"launching {stage}")
         self.event("launch-decided", stage=stage, kind=kind, record=record_id, name=name)
+
+    def _charge_repair(self, repair: dict, amount: int) -> None:
+        """The one charge of a repair, made when its launch is committed (never at the request): the count, the `nudged`
+        mark, what was repaired (`last`) and, for a fresh launch, the floor older records of the launched stage stay
+        under. The previous entry is kept in the intent so a called-off launch gives it back exactly."""
+        c, stage = self.c, repair["stage"]
+        repairs = c.setdefault("repairs", {})
+        c["intent"]["from_repair"] = {"stage": stage, "entry": copy.deepcopy(repairs.get(stage))}
+        entry = repairs.get(stage) or {"count": 0, "nudged": False, "last": None, "floor": None}
+        entry["count"] += amount
+        entry["nudged"] = entry["nudged"] or repair["repair"] == "finish-own-work"
+        entry["tried"] = [*_tried(entry), repair["repair"]]
+        entry["last"] = {"repair": repair["repair"], "reason_sha": repair["reason_sha"], "head": repair["head"],
+                         "main_sha": repair["main_sha"], "at": self.now}
+        if repair.get("floor") is not None:
+            entry["floor"] = copy.deepcopy(repair["floor"])
+        repairs[stage] = entry
+        self.event("repair-charged", stage=stage, repair=repair["repair"], count=entry["count"])
 
     def _retry_keys_for_launch(self, kind: str, stage: str, observation: str) -> None:
         """A fresh launch of the stage the retry keys name starts over: they go, so a stale count never carries on. For the
@@ -873,6 +1293,8 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
     floor = since if since is not None else (c["link_since"] if c["shadow"] else c["link_since"] - LIVE_SLACK)
     if written < floor:
         return "missing", None, ""
+    if not c["shadow"] and _under_repair_floor(c, stage, record):
+        return "missing", None, ""  # a repaired stage's older records are history: a fresh launch reads only newer ones
     if written > x.now + FUTURE_SLACK:
         return "bad", None, f"{stage} record is dated in the future (clock jump)"
     if stage in ("pr-review-fixer", "split-pr", AFTER_MERGE) and record["record_id"] in c["used"] and not c["shadow"]:
@@ -884,6 +1306,17 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         if not record["session_id"] or record["session_id"] not in mine:
             return "bad", None, f"{stage} record is from another session"
     return ("current" if status == "current" else "notcont"), record, ""
+
+
+def _under_repair_floor(c: dict, stage: str, record: dict) -> bool:
+    """Is this record of `stage` the repaired record itself, or no newer than it, for a repair that launched `stage` fresh?"""
+    repairs = c.get("repairs")
+    for entry in repairs.values() if isinstance(repairs, dict) else ():
+        floor = entry.get("floor") if isinstance(entry, dict) else None
+        if isinstance(floor, dict) and floor.get("stage") == stage \
+                and (record["record_id"] == floor.get("record_id") or record["written_at"] <= floor.get("written_at", 0)):
+            return True
+    return False
 
 
 def recheck_pending(c: dict, stage: str) -> bool:
@@ -997,16 +1430,39 @@ def _head_moved_record(x: _Ctx, stage: str) -> dict | None:
 def _push_exists(x: _Ctx, rec: dict) -> bool:
     """Is there already a `git-push` record for this plan and branch written at or after the run-plan record? Then the
     user pushed first (or a push is already recorded) and the chain must not start a second one."""
-    return push_recorded(x.obs.get("records"), rec)
+    return push_recorded(x.obs.get("records"), rec, x.c)
 
 
-def push_recorded(records: object, rec: dict) -> bool:
+def _is_chains_own_push(chain: dict, found: dict) -> bool:
+    """Is the `git-push` record `found` the chain's own (a session it launched, a record it already used) or no newer
+    than a repair's floor? Then it is not the user's push."""
+    mine = {s.get("session_id") for s in chain["sessions"] if s.get("stage") == "git-push"}
+    return found.get("session_id") in mine or found.get("record_id") in chain["used"] \
+        or (is_int(found.get("written_at")) and _under_repair_floor(chain, "git-push", found))
+
+
+def push_recorded(records: object, rec: dict, chain: dict | None = None) -> bool:
     """Does `records["git-push"]` hold a record for the branch of the run-plan record `rec`, written at or after it?
-    The launcher calls this again right before `claude` starts, with records read under the state lock."""
+    The launcher calls this again right before `claude` starts, with records read under the state lock. For a chain that
+    repaired a stage (`repairs`), a record that is the chain's own (a session it launched, or one it already used) or no
+    newer than a repair's floor is not the user's push: it never blocks the repair's own launch."""
     verdict = records.get("git-push") if isinstance(records, dict) else None
     found = verdict.get("record") if isinstance(verdict, dict) else None
+    if isinstance(found, dict) and isinstance(chain, dict) and chain.get("repairs") and _is_chains_own_push(chain, found):
+        return False
     return isinstance(found, dict) and is_int(found.get("written_at")) and found["written_at"] >= rec["written_at"] \
         and found.get("branch") == rec.get("branch") and found.get("repo_dir") == rec.get("repo_dir")
+
+
+def repair_push_recorded(records: object, chain: dict) -> bool:
+    """For a repair launch of `git-push` (no `run-plan` record authorizes it): is there a `git-push` record that is not this
+    chain's own, not already used and newer than the repair's floor? Then another session pushed and the repair's push is
+    not started. Only `push_recorded`'s own-record and floor exceptions apply; a chain with no repair floor sees any record."""
+    verdict = records.get("git-push") if isinstance(records, dict) else None
+    found = verdict.get("record") if isinstance(verdict, dict) else None
+    if not isinstance(found, dict) or not is_int(found.get("written_at")):
+        return False
+    return not _is_chains_own_push(chain, found)
 
 
 def _adopt_newer_push(x: _Ctx) -> None:
@@ -1069,6 +1525,14 @@ def _follow_pr(x: _Ctx, stage: str, rec: dict) -> None:
     c["link"], c["link_since"] = stage, x.now
 
 
+def _note_launched(c: dict, stage: str, rec: dict) -> None:
+    """Remember what the chain accepted to launch `stage` from: the authorizing record's id, repo folder and branch. Only
+    safe values are kept; a record without them leaves the entry as it was (a repair then reads the record as the user's)."""
+    repo_dir, branch = rec.get("repo_dir"), rec.get("branch")
+    if isinstance(repo_dir, str) and isinstance(branch, str) and SAFE_ARG.match(repo_dir) and SAFE_ARG.match(branch):
+        c.setdefault("launched", {})[stage] = {"record_id": rec["record_id"], "repo_dir": repo_dir, "branch": branch}
+
+
 def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, since: int | None = None) -> None:
     """A current, attributable, continuing record of `stage`: move the chain on."""
     c = x.c
@@ -1106,6 +1570,7 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
                                 "A /git-push for this branch already exists, so the chain pushes nothing")
         elif _pushable(rec):
             _remember_approval(c, rec)
+            _note_launched(c, "git-push", rec)
             x.request(observation or "record-ready", "launch", "git-push", rid, trigger=stage)
             if x.d.launches or (c["state"] == "waiting-capacity" and not c["shadow"]):
                 # a real launch (or one queued for capacity), not observe or shadow: say what is pushed and why
@@ -1126,7 +1591,12 @@ def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, sin
         c["split_handoff"] = evidence.get("handoff") if isinstance(evidence.get("handoff"), str) else None
         c["split_branch"] = rec.get("branch") if isinstance(rec.get("branch"), str) else None
         c["split"] = True  # the link changes when a fixer works on a part, so a split is remembered here
+        _note_launched(c, "split-pr", rec)
+        if isinstance(c.get("launched"), dict) and "git-push" in c["launched"]:
+            _note_launched(c, "git-push", rec)  # a git-push that moved the branch: its own handoff names the new one
         x.request(observation or default, "launch", "split-pr", rid, trigger=stage)
+    elif key == ("pr-review-fixer", "pr-opened") and main_open(c) is not None and c["main_run"].get("fixer_launched"):
+        _main_fixer_record(x, rec)  # the main-branch fixer: its own path, never the chain's PR
     elif key in (("git-push", "pr-opened"), ("split-pr", "waiting-merge"), ("pr-review-fixer", "pr-opened")):
         if key == ("split-pr", "waiting-merge") and x.d.row_state == "starting" and 14 not in ENABLED_STEPS:
             x.d.observation = observation or ""
@@ -1198,11 +1668,76 @@ def _finish_merged(x: _Ctx, reason: str, public: str, rec: dict | None) -> None:
     x.set_state("finished", reason, public)
 
 
-def _merged_done(x: _Ctx, observation: str, finish_reason: str, finish_public: str, rec: dict | None = None) -> None:
-    """The one place a merge ends a chain (a non-split PR merged, a `merged` event, a `split-complete` record): finished
-    when the plan has no after-merge items left, else one `after-merge` session first. `rec` is the split-complete
-    record, whose id is then the launch key; without it the key is `after-merge:pr<N>`. `observation` names the caller's
-    launch-table row (`pr-merged-checks`, `record-split-complete-checks`, or the caller's own after-stop/resume row)."""
+def queue_cleanup(x: _Ctx, repo_dir: object, branch: object, pr: object, head: object, *, manifest: bool = False) -> None:
+    """Queue the worktree of a merged PR for removal by the watcher (`stage_chain_cleanup.run_cleanup`). Pure: only the
+    chain's `cleanup` list changes. One entry per `(repo_dir, branch, pr)`: a merge site that runs again (split gate busy,
+    unreadable after-merge items, `split-complete`) leaves the existing entry exactly as it is. Nothing is queued for a
+    shadow chain or without a PR number (a stronghold branch that landed on main); a missing repo, branch or (unless
+    `manifest`, a split-manifest row that holds no head) head, or a repo or branch that is not a plain name
+    (`SAFE_ARG`, the guard `git_push_command` uses), queues nothing and logs one event."""
+    c = x.c
+    if c["shadow"] or not is_int(pr) or pr <= 0:
+        return
+    if not (isinstance(repo_dir, str) and SAFE_ARG.match(repo_dir) and isinstance(branch, str) and SAFE_ARG.match(branch)) \
+            or not (manifest or is_str_head(head)):
+        x.event("cleanup-not-queued", pr=pr, why="the PR's repository, branch or head is unknown or not a plain name")
+        return
+    entries = c.get("cleanup")
+    if not isinstance(entries, list):
+        entries = c["cleanup"] = []
+    if any(isinstance(e, dict) and (e.get("repo_dir"), e.get("branch"), e.get("pr")) == (repo_dir, branch, pr)
+           for e in entries):
+        return
+    entries.append({"repo_dir": repo_dir, "branch": branch, "pr": pr, "head": head if is_str_head(head) else None,
+                    "queued_at": x.now, "attempts": 0, "next_at": x.now + CLEANUP_DELAY_S, "state": "pending"})
+    x.event("cleanup-queued", pr=pr, branch=branch)
+
+
+def _queue_followed(x: _Ctx, head: object) -> None:
+    """The PR the chain follows has merged: queue its worktree. `head` is the polled document's head when the caller has
+    one, else the head the chain recorded; the removal pass checks the PR again at removal time."""
+    c = x.c
+    queue_cleanup(x, c.get("pr_repo_dir"), c.get("pr_branch"), c.get("pr"), head if is_str_head(head) else c.get("pr_head"))
+
+
+def _queue_manifest_parts(x: _Ctx, rec: dict) -> None:
+    """A `split-complete` record: every manifest part with status `merged` (followed by the chain or not) is queued. The
+    manifest holds no head, so such an entry has `head: None` and the pass compares the merged PR's head with the
+    worktree. `repo_dir` is the record's, else the chain's own. No rows key in the observation (not looked at) queues
+    nothing and says nothing; an unreadable manifest queues nothing more and logs one event."""
+    info = x.obs.get("after_merge")
+    if not isinstance(info, dict) or "rows" not in info:
+        return
+    rows = info["rows"]
+    if not isinstance(rows, list):
+        x.event("cleanup-manifest-unreadable")
+        return
+    repo_dir = rec.get("repo_dir") if isinstance(rec.get("repo_dir"), str) and rec["repo_dir"] else x.c.get("pr_repo_dir")
+    for row in rows:
+        if isinstance(row, dict):
+            queue_cleanup(x, repo_dir, row.get("branch"), row.get("pr"), None, manifest=True)
+
+
+def _merged_done(x: _Ctx, observation: str, finish_reason: str, finish_public: str, rec: dict | None = None,
+                 head: object = None) -> None:
+    """The one place a merge ends a chain (a non-split PR merged, a `merged` event, a `split-complete` record): the
+    merged PR's worktree is queued for removal (a `split-complete` record queues its manifest's merged parts instead),
+    then the main-branch watch runs first (`_enter_main_watch`), then the chain goes on as it always did
+    (`_merged_after`): finished when the plan has no after-merge items left, else one `after-merge` session first. `rec`
+    is the split-complete record, whose id is then the launch key; without it the key is `after-merge:pr<N>`.
+    `observation` names the caller's launch-table row (`pr-merged-checks`, `record-split-complete-checks`). `head` is
+    the merged PR's head as the caller read it."""
+    if rec is None:
+        _queue_followed(x, head)
+    else:
+        _queue_manifest_parts(x, rec)
+    if _enter_main_watch(x, observation, finish_reason, finish_public, rec):
+        return
+    _merged_after(x, observation, finish_reason, finish_public, rec)
+
+
+def _merged_after(x: _Ctx, observation: str, finish_reason: str, finish_public: str, rec: dict | None) -> None:
+    """What a merge does once the main-branch watch (if any) is over: see `_merged_done`."""
     c = x.c
     info = x.obs.get("after_merge")
     count = info.get("count") if isinstance(info, dict) else None
@@ -1227,6 +1762,175 @@ def _merged_done(x: _Ctx, observation: str, finish_reason: str, finish_public: s
         c["link"] = AFTER_MERGE  # a split keeps its link until the launch commits, so `_watching` re-reads its record
     key = rec["record_id"] if rec is not None else f"after-merge:pr{pr}"
     x.request(observation, "launch", AFTER_MERGE, key)
+
+
+# ----------------------------------------------------------------------------- the main-branch watch (item 19)
+
+def _enter_main_watch(x: _Ctx, observation: str, reason: str, public: str, rec: dict | None) -> bool:
+    """A merge was seen: watch the push runs of the merge commit first. True when the chain now waits in `main-watch`.
+    Never for a stronghold or shadow chain, and never twice for one chain (a watch that exists, ended or not, is the
+    only one: `chain-resume` and a second merge event never make another). A merge with no commit id says so once."""
+    c = x.c
+    if c["shadow"] or c["repo"] == "stronghold" or 13 not in ENABLED_STEPS or "main_run" in c:
+        return False
+    sha = c.get("merge_commit")
+    base = {"sha": None, "since": x.now, "reruns": {}, "fixer_launched": False}
+    if not (isinstance(sha, str) and MAIN_SHA.fullmatch(sha)):
+        c["main_run"] = {**base, "done": "no-sha", "told": False}
+        x.alert("info", "a PR merged but its merge commit is unknown, so the runs on main are not watched")
+        x.event("main-watch-skipped", why="no merge commit")
+        return False
+    then = {"observation": observation, "reason": reason, "public": public, "rid": rec["record_id"] if rec else None}
+    c["main_run"] = {**base, "sha": sha, "then": then, "repo_dir": c.get("pr_repo_dir"), "owed": None, "told": False}
+    x.set_state("main-watch", f"watching the runs on main for {sha[:7]}")
+    x.event("main-watch-started", sha=sha[:7])
+    return True
+
+
+def _main_fixer_stop(x: _Ctx, previous: str, reason: str) -> bool:
+    """A needs-user or blocked stop while the main-branch fixer runs (or is owed): never a stop for the user. The watch
+    is told to end (`fixer_end`) and the chain waits in `main-watch`, where the next pass sends the one end message.
+    True when the stop was taken over."""
+    c = x.c
+    m = main_open(c)
+    if m is None or m.get("fixer_end") or previous in ("needs-user", "blocked"):
+        return False
+    if m.get("fixer_launched") and c.get("link") == "pr-review-fixer":
+        why = "ended"
+    elif previous == "main-watch" and m.get("owed") is not None:
+        why = "unlaunchable"
+    else:
+        return False
+    m["fixer_end"], m["fixer_reason"] = why, reason[:MAX_TEXT]
+    c["state"], c["state_since"], c["reason"] = "main-watch", x.now, f"the main-branch fixer {why}: {reason}"[:MAX_TEXT]
+    c["last_hold"] = None
+    x.event("transition", to="main-watch", reason=c["reason"], frm=previous)
+    return True
+
+
+def _main_fixer_launch_over(c: dict, intent: dict, why: str) -> bool:
+    """A refused or unconfirmed launch of the main-branch fixer (`fail_launch`, `unknown_launch`): the watch ends as
+    "fixer ended without a PR" on the next pass. True when the intent was one."""
+    m = main_open(c)
+    if m is None or not is_int((intent.get("on_launch") or {}).get("main_run")):
+        return False
+    m.update(fixer_end="ended", fixer_reason=why[:MAX_TEXT])
+    return True
+
+
+def _main_watch(x: _Ctx) -> None:
+    """One pass over a chain in `main-watch`: finish what an ended watch still owes, end it on its clocks, or judge the
+    push runs a read brought and ask for the one fixer when a rerun failed again."""
+    c = x.c
+    m = c.get("main_run")
+    if not isinstance(m, dict):
+        x.needs_user("internal: main-watch without main_run")
+        return
+    if m.get("done"):
+        _main_continue(x)  # an after-merge read that failed is retried here every pass
+        return
+    if m.get("fixer_end"):
+        _main_end(x, "unlaunchable" if m["fixer_end"] == "unlaunchable" else "no-pr")
+        return
+    poll = x.obs.get("pr")
+    event = poll.get("event") if isinstance(poll, dict) else None
+    if event == "main-rerun-failed":
+        _main_end(x, "rerun-failed")
+    elif x.elapsed(m.get("since")) >= MAIN_WATCH_S:
+        _main_end(x, "unlaunchable" if m.get("owed") is not None else "expired")
+    elif m.get("owed") is not None:
+        _main_ask_fixer(x, m)  # deferred (capacity, usage hold, off switch): asked again every pass, never queued
+    elif event == "main-runs":
+        _main_runs(x, m, poll)
+
+
+def _main_runs(x: _Ctx, m: dict, poll: dict) -> None:
+    c = x.c
+    m["polled_at"] = x.now
+    runs = poll.get("runs")
+    if poll.get("error") or not isinstance(runs, list):
+        m["read_errors"] = m.get("read_errors", 0) + 1  # a failed read is never "no run"
+        x.event("main-read-failed", error=_public(poll.get("error") or "no answer", 120), in_a_row=m["read_errors"])
+        return
+    m["read_errors"] = 0
+    runs = [r for r in runs if isinstance(r, dict) and is_int(r.get("id"))]
+    if not runs:
+        if x.elapsed(m["since"]) >= MAIN_NO_RUN_S:
+            _main_end(x, "no-run")
+        return
+    fresh, again, pending = [], [], False
+    for run in runs:
+        attempt = run.get("attempt") if is_int(run.get("attempt")) else 1
+        saved = m["reruns"].get(str(run["id"]))
+        if run.get("status") != "completed" or (isinstance(saved, dict) and attempt <= saved.get("attempt", 0)):
+            pending = True  # still going, or still the conclusion from before the rerun: never counted again
+        elif run.get("conclusion") in MAIN_FAILED:
+            (again if saved is not None else fresh).append(run)
+    if pending:
+        return
+    for run in fresh:
+        attempt = run.get("attempt") if is_int(run.get("attempt")) else 1
+        m["reruns"][str(run["id"])] = {"attempt": attempt, "at": x.now}  # saved as attempted before the command is sent
+        m["url"] = run.get("url") if isinstance(run.get("url"), str) else m.get("url")
+        x.d.actions.append({"type": "rerun", "chain": c["chain_id"], "run_id": run["id"], "repo_dir": m.get("repo_dir")})
+        x.event("main-rerun-decided", run=run["id"])
+    if fresh:
+        return
+    if again:
+        m["owed"] = again[0]["id"]
+        m["url"] = again[0].get("url") if isinstance(again[0].get("url"), str) else m.get("url")
+        _main_ask_fixer(x, m)
+        return
+    _main_end(x, "green")
+
+
+def _main_ask_fixer(x: _Ctx, m: dict) -> None:
+    x.request("main-run-failed", "launch", "pr-review-fixer", f"main-run:{m['owed']}", on_launch={"main_run": m["owed"]})
+
+
+def _main_fixer_record(x: _Ctx, rec: dict) -> None:
+    """The main-branch fixer's `pr-opened` record, on its own path (`_fixer_record_ok` is about the chain's PR). It must
+    name the run the fixer was sent for; it ends the watch and is never followed as a PR."""
+    c, m, evidence = x.c, x.c["main_run"], rec["evidence"]
+    pr = evidence.get("pr")
+    if evidence.get("main_run") != m.get("run") or not is_int(pr) or pr <= 0:
+        x.needs_user("the fixer's record names another run or has no PR", "the main-branch fixer's record does not match its run")
+        return
+    c["used"][rec["record_id"]] = x.now
+    x.d.row_state = c["state"] = "main-watch"
+    _main_end(x, "pr", pr=pr)
+
+
+def _main_end(x: _Ctx, kind: str, pr: int | None = None) -> None:
+    """The watch is over: exactly one message for a non-success end (none for green or no run), then the chain goes on
+    as a merge does today."""
+    c, m = x.c, x.c["main_run"]
+    m["done"], m["owed"] = kind, None
+    sha = m["sha"][:7]
+    url = m.get("url") or None
+    why = _public(m.get("fixer_reason") or "", 100)
+    texts = {"pr": f"the runs on main failed twice at {sha}; the fixer opened PR {pr}",
+             "no-pr": f"the runs on main failed twice at {sha}; the fixer ended without a PR" + (f" ({why})" if why else ""),
+             "unlaunchable": f"the runs on main failed twice at {sha}; the fixer cannot be launched",
+             "rerun-failed": f"the runs on main failed at {sha}; the command to rerun them failed",
+             "expired": f"the runs on main at {sha} were not all done after 6 hours; the watch ended"}
+    m["told"] = kind in texts
+    if kind in texts:
+        link = None
+        if kind == "pr" and isinstance(c.get("pr_url"), str):
+            link = re.sub(r"/pull/\d+$", f"/pull/{pr}", c["pr_url"])
+        elif kind != "pr":
+            link = url
+        x.alert("info", texts[kind], link=link, main=True)
+    x.event("main-watch-ended", kind=kind, sha=sha)
+    _main_continue(x)
+
+
+def _main_continue(x: _Ctx) -> None:
+    then = x.c["main_run"].get("then") or {}
+    rid = then.get("rid")
+    _merged_after(x, then.get("observation") or "pr-merged-checks", then.get("reason") or "PR merged",
+                  then.get("public") or "PR merged", {"record_id": rid} if isinstance(rid, str) else None)
 
 
 def _after_merge_unreadable(x: _Ctx, observation: str, error: str) -> None:
@@ -1364,6 +2068,465 @@ def _blocked_with_cause(x: _Ctx, stage: str, rec: dict, caller: str) -> bool:
     return True
 
 
+def _repair_exhausted(entry: dict, repair: str, reason_sha: str, head: str, main_sha: str | None) -> bool:
+    """Has this stage used its repairs: two charged, `finish-own-work` already tried, or the same repair for the same reason,
+    head and `main` as the last one (nothing changed, so another try would only repeat it)?"""
+    last = entry["last"]
+    return entry["count"] >= MAX_REPAIRS or (repair == "finish-own-work" and entry["nudged"]) \
+        or (last["repair"], last["reason_sha"], last["head"], last["main_sha"]) == (repair, reason_sha, head, main_sha)
+
+
+def _tried(entry: dict) -> list[str]:
+    """The repairs a stage's entry has used, in order (an entry without the list names its last one)."""
+    tried = entry.get("tried")
+    if isinstance(tried, list) and tried:
+        return list(tried)
+    last = entry.get("last")
+    return [last["repair"]] if isinstance(last, dict) else []
+
+
+def _repair_limit(x: _Ctx, stage: str, record_id: str, entry: dict) -> None:
+    """The repair bound was reached: one constant alert and the chain waits for the user. The record is history."""
+    x.c["used"][record_id] = x.now
+    x.event("repair-limit", stage=stage, count=entry["count"], repair=entry["last"]["repair"])
+    x.needs_user(f"{stage} stopped again after {entry['count']} repairs ({', '.join(_tried(entry))}): needs you")
+
+
+def _repair_timer(x: _Ctx) -> bool:
+    """Time a repair that is wanted but not started (the session is not idle, the launch keeps being called off): after
+    NOT_READY_LIMIT the user is asked, once. False when that happened."""
+    c = x.c
+    if c.get("not_ready_key") != REPAIR_HELD_KEY or not is_int(c.get("not_ready_since")) \
+            or c["not_ready_since"] > x.now + FUTURE_SLACK:
+        c["not_ready_key"], c["not_ready_since"] = REPAIR_HELD_KEY, x.now
+        return True
+    waited = x.elapsed(c["not_ready_since"])
+    if waited < NOT_READY_LIMIT:
+        return True
+    c["not_ready_key"] = c["not_ready_since"] = None
+    x.event("repair-held-limit", waited=waited)
+    x.needs_user(REPAIR_HELD_REASON)
+    return False
+
+
+def _old_session_ready(x: _Ctx) -> bool:
+    """Is the session being repaired free to be resumed or replaced? A busy or waiting one is not; one still labelled live
+    but not shown idle (`idle` from the classification) is not either. Anything that ended, or no view of it, is."""
+    session = x.obs.get("session")
+    if not isinstance(session, dict):
+        return True
+    kind = session.get("kind")
+    if kind in ("busy", "waiting", "unknown"):
+        return session_idle(session, x.now)
+    return True
+
+
+def _owned_session_idle(session: dict, now: int) -> bool:
+    """Is one listed live chain session idle by the rule `_read_idle` applies right before a stop: a background session, not
+    busy, not waiting, awaiting nothing, labelled `blocked` or `done` (or `working` with status `idle`, quiet for
+    CLOSE_AFTER_WORKING) and with its background work read and none live? Anything unread is not idle. A mirror of
+    `stage_chain_sessions.idle_entry`, the authoritative rule (`IdleRuleAgreementTests` pins the agreement)."""
+    background = session.get("background")
+    if session.get("kind") != "background" or session.get("status") in ("busy", "waiting") or session.get("waitingFor") \
+            or not isinstance(background, dict) or background.get("live") != 0:
+        return False
+    if session.get("state") in ("blocked", "done"):
+        return True
+    progress = session.get("progress_at")
+    return session.get("state") == "working" and session.get("status") == "idle" and is_int(progress) \
+        and now - progress >= CLOSE_AFTER_WORKING
+
+
+def _fresh_repair_wait(x: _Ctx) -> tuple[bool, list[str], bool]:
+    """(ready, sessions to stop, an open question) for a fresh-launch repair: the stopped stage's session (the view in
+    `obs["session"]`) and every live session this chain owns for the stage being launched or the stopped stage
+    (`obs["repair_sessions"]`, read by the CLI) must be idle. A question being asked is its own case: it is never timed."""
+    ready, asking = _old_session_ready(x), _session_asks(x.obs.get("session"))
+    live = x.obs.get("repair_sessions")
+    stops: list[str] = []
+    if "repair_sessions" in x.obs and live is None:
+        ready = False  # the sessions could not be listed: nothing is stopped or launched on a guess
+    if isinstance(live, dict):
+        for sid, session in sorted(live.items()):
+            if not isinstance(session, dict):
+                ready = False
+            elif _owned_session_idle(session, x.now):
+                stops.append(sid)
+            else:
+                ready = False
+                asking = asking or session.get("status") == "waiting" or bool(session.get("waitingFor"))
+    return ready, stops, asking
+
+
+def _session_asks(session: object) -> bool:
+    """Does this session wait for the user's answer (an open question)?"""
+    return isinstance(session, dict) and (session.get("kind") == "waiting" or bool(session.get("waitingFor")))
+
+
+def _repair_ready(x: _Ctx, name: str) -> tuple[bool, list[str]]:
+    """Wait for the old session(s) of this repair (timed, an open question exempt) and say whether it may be requested, with
+    the sessions a fresh launch stops first. `finish-own-work` resumes the one session, so it stops nothing."""
+    observation = "repair-resume" if name == "finish-own-work" else "repair-launch"
+    if name == "finish-own-work":
+        ready, stops, asking = _old_session_ready(x), [], _session_asks(x.obs.get("session"))
+    else:
+        ready, stops, asking = _fresh_repair_wait(x)
+    return _repair_gate(x, ready, asking, observation), stops
+
+
+def session_idle(session: dict, now: int) -> bool:
+    """Is this live session idle, so it may be resumed or replaced? It is not busy or waiting, awaits nothing and has no
+    live background work, and its label is `blocked` or `done` (`idle` from the classification), or `working` with status
+    `idle` and quiet (`progress_at`) for CLOSE_AFTER_WORKING, the rule `closable_sessions` and the close path use. A
+    mirror of `stage_chain_sessions.idle_entry`, the authoritative rule (`IdleRuleAgreementTests` pins the agreement)."""
+    if _live_work(session) is not None:
+        return False
+    if session.get("idle") is True:
+        return True
+    progress = session.get("progress_at")
+    return session.get("quiet_idle") is True and is_int(progress) and now - progress >= CLOSE_AFTER_WORKING
+
+
+_MOVED = re.compile(r"^(?P<base>.+?)(?:-r(?P<n>\d+))?$")
+
+
+def _moved_from(older: str, newer: str) -> bool:
+    """Is `newer` the branch `older` moved to (`<branch>-r<N>`, a later `N` than `older`'s own suffix)?"""
+    old, new = _MOVED.match(older), _MOVED.match(newer)
+    if old is None or new is None or new["n"] is None or old["base"] != new["base"]:
+        return False
+    return int(new["n"]) > (int(old["n"]) if old["n"] is not None else 1)
+
+
+def _safe_pair(repo_dir: object, branch: object) -> tuple[str, str] | None:
+    """The folder and branch as a pair when both are strings that pass `SAFE_ARG`, else None."""
+    if isinstance(repo_dir, str) and isinstance(branch, str) and SAFE_ARG.match(repo_dir) and SAFE_ARG.match(branch):
+        return (repo_dir, branch)
+    return None
+
+
+def _launch_sources(x: _Ctx) -> list[tuple[str | None, str | None]]:
+    """Every source naming what the chain accepted to launch `split-pr` for this plan: `launched["split-pr"]`, the saved
+    split branch, the git-push `split-handoff` record, the handoff file and the manifest lines (the last three read by the
+    CLI into `obs["launch_sources"]`)."""
+    c, found = x.c, x.obs.get("launch_sources")
+    out: list[tuple[str | None, str | None]] = []
+    item = c["launched"].get("split-pr") if isinstance(c.get("launched"), dict) else None
+    if isinstance(item, dict):
+        out.append((item.get("repo_dir"), item.get("branch")))
+    if isinstance(c.get("split_branch"), str):
+        out.append((None, c["split_branch"]))
+    if isinstance(found, dict):
+        for key in ("handoff_record", "handoff_file", "manifest"):
+            part = found.get(key)
+            if isinstance(part, dict):
+                out.append((part.get("repo_dir"), part.get("branch")))
+    return out
+
+
+def _push_again_inputs(x: _Ctx) -> tuple[str, str] | None:
+    """The folder and branch a `push-again` launches git-push from (Contracts "launch inputs"): the saved `git-push` entry;
+    else what the chain accepted to launch the split with, every source naming a value agreeing on it, a split made before
+    the handoff lines existed covered by the plan's `branch:` paired with this chain's own `split-pr` record's folder. A
+    plan `branch:` that is a later `-r<N>` of the found branch wins (a moved branch). Nothing safe, nothing found, or a
+    disagreement: None, and the record reads as the user's."""
+    c, found = x.c, x.obs.get("launch_sources")
+    plan_branch = found.get("plan_branch") if isinstance(found, dict) and isinstance(found.get("plan_branch"), str) else None
+    launched = c.get("launched") if isinstance(c.get("launched"), dict) else {}
+    saved = launched.get("git-push")
+    if isinstance(saved, dict):
+        pair = _safe_pair(saved.get("repo_dir"), saved.get("branch"))
+        if pair is None:
+            return None
+        return (pair[0], plan_branch) if plan_branch and _moved_from(pair[1], plan_branch) \
+            and SAFE_ARG.match(plan_branch) else pair
+    sources = _launch_sources(x)
+    dirs = {d for d, _b in sources if isinstance(d, str)}
+    branches = {b for _d, b in sources if isinstance(b, str)}
+    if plan_branch is not None and not branches:
+        branches = {plan_branch}  # a split made before the handoff lines existed
+        own = found.get("split_record_repo_dir") if isinstance(found, dict) else None
+        dirs = dirs or ({own} if isinstance(own, str) else set())
+    elif plan_branch is not None and branches and all(b == plan_branch or _moved_from(b, plan_branch) for b in branches):
+        branches = {plan_branch}  # the branch moved: the older forms do not count as disagreeing
+    if len(dirs) != 1 or len(branches) != 1:
+        return None
+    return _safe_pair(next(iter(dirs)), next(iter(branches)))
+
+
+def _repair_floor(rec: dict, launched_stage: str) -> dict:
+    """The floor a repair launch records: records of `launched_stage` no newer than `rec` are not the user's."""
+    return {"stage": launched_stage, "record_id": rec["record_id"], "written_at": rec["written_at"]}
+
+
+def _repair_gate(x: _Ctx, ready: bool, asking: bool, observation: str) -> bool:
+    """May this repair be requested now? An open question holds it untimed; otherwise the hold is timed (`_repair_timer`,
+    which asks the user once after NOT_READY_LIMIT) and an old session that is not idle holds it. True: go ahead."""
+    if asking and not ready:
+        x.c["not_ready_key"] = x.c["not_ready_since"] = None
+        x.hold("the session being repaired is not idle", observation)
+        return False
+    if not _repair_timer(x):
+        return False
+    if not ready:
+        x.hold("the session being repaired is not idle", observation)
+        return False
+    return True
+
+
+def _request_repair(x: _Ctx, name: str, stage: str, rec_id: str, session_id: str | None, info: dict,
+                    stops: list[str] | None = None) -> None:
+    """Ask the launch gate for one repair. A resume is the session's own; a fresh launch carries the saved inputs and the
+    old sessions the CLI stops (through the idle guard) before it launches."""
+    on_launch = {"repair": 1}
+    if name == "finish-own-work":
+        x.request("repair-resume", "resume", stage, rec_id, resume={"session_id": session_id, "repair": name},
+                  on_launch=on_launch, reuse=True, repair=info)
+    else:
+        launch_stage = "git-push" if name == "push-again" else stage
+        if stops:
+            info = {**info, "stop": list(stops)}
+        x.request("repair-launch", "launch", launch_stage, rec_id, on_launch=on_launch, reuse=True, repair=info)
+
+
+def _follow_row(x: _Ctx, pr: int, repo_dir: str, branch: str) -> None:
+    """Follow one manifest row's PR as a held repair waits for it: the chain's `pr`, `pr_repo_dir` and `pr_branch` change
+    together and the head, the ready and poll keys start over, so the first poll adopts that PR's head."""
+    c = x.c
+    if c.get("pr") != pr:
+        c["round"], c["signature"] = 0, None
+    c["pr"], c["pr_head"], c["pr_head_adopt"] = pr, None, False
+    c["pr_repo_dir"], c["pr_branch"] = repo_dir, branch
+    for key in ("ready_head", "ready_url", "not_ready_key", "not_ready_since", "pr_polled_at", "pr_unavail_since",
+                "pr_unavail_alert_at", "stuck_notified", "ready_told_head", "ready_told_at", "ready_quiet", "ready_ci_steps"):
+        c[key] = None
+    c["link"], c["link_since"], c["split"] = "split-pr", x.now, True
+
+
+def _pushed_todo(x: _Ctx, merged: list[int]) -> list[dict] | str:
+    """The manifest's `pushed` rows whose PR is not in `merged` (a row in `merged` counts as merged whatever it says), or
+    why the manifest cannot be trusted (an unreadable manifest, a `pushed` row with no readable PR number)."""
+    info = x.obs.get("split_info")
+    if not isinstance(info, dict):
+        return []
+    if info.get("error"):
+        return "the split manifest could not be read"
+    rows = [r for r in (info.get("rows") or []) if isinstance(r, dict) and r.get("status") == "pushed"]
+    if any(not is_int(r.get("pr")) or r["pr"] <= 0 for r in rows):
+        return "a pushed part of the split has no readable PR number"
+    return [r for r in rows if r["pr"] not in merged]
+
+
+def _hold_for_pushed(x: _Ctx, rec: dict, caller: str, inputs: tuple[str, str], reason_sha: str, head: str,
+                     main_sha: str | None) -> bool:
+    """`push-again` while a part of the split is `pushed` with an open PR: nothing is voided until it merges. The repair is
+    saved (`held_repair`, nothing charged, no alert) and the chain follows that PR as it follows any part, so the
+    conflict fixer and the ready notice apply. True when handled here (held, or the manifest cannot be trusted)."""
+    c = x.c
+    merged = [c["pr"]] if caller == "split-gap" and is_int(c.get("pr")) else []
+    todo = _pushed_todo(x, merged)
+    if isinstance(todo, str):
+        c["used"][rec["record_id"]] = x.now
+        x.needs_user(f"{todo}, so the split cannot be set aside; look at the manifest")
+        return True
+    if not todo:
+        return False
+    row = todo[0]
+    c["used"][rec["record_id"]] = x.now  # acted on: a resume or another tick never reads this record again
+    c["not_ready_key"] = c["not_ready_since"] = None  # a held PR is never timed as a held repair
+    c["held_repair"] = {"repair": "push-again", "record_id": rec["record_id"], "written_at": rec["written_at"],
+                        "reason_sha": reason_sha, "head": head, "main_sha": main_sha, "pr": row["pr"],
+                        "repo_dir": inputs[0], "branch": str(row.get("branch") or inputs[1]), "merged_prs": merged}
+    if not SAFE_ARG.match(c["held_repair"]["branch"]):
+        del c["held_repair"]
+        c["used"].pop(rec["record_id"], None)
+        x.needs_user("a pushed part of the split has no usable branch name")
+        return True
+    _follow_row(x, row["pr"], inputs[0], c["held_repair"]["branch"])
+    x.event("repair-held-for-pr", pr=row["pr"], record=rec["record_id"])
+    x.set_state("waiting-merge", f"push-again waits for part PR {row['pr']} to merge")
+    return True
+
+
+def _held_merged(x: _Ctx, head: object = None) -> None:
+    """The PR a held repair follows merged: it joins `merged_prs`; another `pushed` row not yet merged is followed next,
+    else the repair is due (charged when it launches). Never starts `split-pr`. The merged part's worktree is queued
+    for removal first: following the next row replaces `pr` and `pr_branch`."""
+    c = x.c
+    _queue_followed(x, head)
+    held = c["held_repair"]
+    if is_int(c.get("pr")) and c["pr"] not in held["merged_prs"]:
+        held["merged_prs"].append(c["pr"])
+    todo = _pushed_todo(x, held["merged_prs"])
+    if isinstance(todo, str):
+        del c["held_repair"]
+        x.needs_user(f"{todo}, so the split cannot be set aside; look at the manifest")
+        return
+    if todo:
+        row = todo[0]
+        held["pr"], held["branch"] = row["pr"], str(row.get("branch") or held["branch"])
+        _follow_row(x, row["pr"], held["repo_dir"], held["branch"])
+        x.event("repair-held-for-pr", pr=row["pr"], record=held["record_id"])
+        return
+    _take_held(x)
+
+
+def _take_held(x: _Ctx) -> None:
+    """Every part PR the held repair waited for merged: it is admitted now (bounds re-checked), saved as `pending_repair`
+    and requested by `_pending_repair`."""
+    c = x.c
+    held = c.pop("held_repair")
+    entry = c.get("repairs", {}).get("split-pr") if isinstance(c.get("repairs"), dict) else None
+    if entry is not None and _repair_exhausted(entry, "push-again", held["reason_sha"], held["head"], held["main_sha"]):
+        _repair_limit(x, "split-pr", held["record_id"], entry)
+        return
+    inputs = _push_again_inputs(x)
+    if inputs is None:
+        x.needs_user("the held repair has no known folder and branch to push again from")
+        return
+    c["pending_repair"] = {"record_id": held["record_id"], "written_at": held["written_at"],
+                           "reason_sha": held["reason_sha"], "head": held["head"], "main_sha": held["main_sha"],
+                           "repo_dir": inputs[0], "branch": inputs[1], "since": x.now}
+    x.event("repair-held-due", record=held["record_id"])
+    _pending_repair(x)
+
+
+def _repair_admission(x: _Ctx, stage: str, rec: dict, caller: str) -> tuple[str, tuple[str, str] | None] | None:
+    """Admission of a stopped record Claude can clear: (repair name, launch folder and branch or None) when the repair may
+    be requested, else None (the record reads as the user's; the refusal is logged as a `repair-ignored` event).
+    Admission is `_retry_refusal`'s, with one addition: a moved-main `split-pr` record is also read at the split call sites."""
+    owner, name = record_owner(rec)
+    c = x.c
+    if owner != "claude" or rec["evidence"].get("retry") is not None:
+        return None
+    moved = (stage, name, rec["result"]) == ("split-pr", "push-again", "blocked") and caller in ("split-gap", "split-stop")
+    if c["shadow"] or (caller != "running" and not moved):
+        x.event("repair-ignored", stage=stage, caller=caller)
+        return None
+    if not any(s.get("stage") == stage and s.get("session_id") == rec["session_id"] for s in c["sessions"]):
+        x.event("repair-ignored", stage=stage, why="session")
+        return None
+    inputs, problems = _repair_inputs(x, stage, name)
+    if problems:
+        x.event("repair-ignored", stage=stage, why="inputs")  # the launch folder and branch are not known: the user's
+        return None
+    return name, inputs
+
+
+def _repair_inputs(x: _Ctx, stage: str, name: str | None) -> tuple[tuple[str, str] | None, list[str]]:
+    """(launch folder and branch, problems) of the repair `name`: a key that launches `git-push` or `split-pr` needs them;
+    `finish-own-work` (a resume) and any other key need none."""
+    if name == "push-again":
+        return _push_again_problems(x)
+    if name == "rerun-stage" and stage in ("git-push", "split-pr"):
+        return _rerun_stage_problems(x, stage)
+    return None, []
+
+
+def _push_again_problems(x: _Ctx) -> tuple[tuple[str, str] | None, list[str]]:
+    """The inputs of a `push-again` (`_push_again_inputs`), or why there are none."""
+    inputs = _push_again_inputs(x)
+    return inputs, ([] if inputs is not None else ["the folder and branch to push again from are not known"])
+
+
+def _rerun_stage_problems(x: _Ctx, stage: str) -> tuple[tuple[str, str] | None, list[str]]:
+    """The folder and branch the chain launched `stage` with (a `rerun-stage` launches it again), or why there are none."""
+    item = x.c["launched"].get(stage) if isinstance(x.c.get("launched"), dict) else None
+    if not isinstance(item, dict):
+        return None, [f"the chain has no saved launch of {stage}"]
+    return (item["repo_dir"], item["branch"]), []
+
+
+def _try_repair(x: _Ctx, stage: str, rec: dict, caller: str) -> bool:
+    """A stopped record the stage said Claude can clear (`record_owner`): ask for the one repair it names. True when the
+    record was handled here (a repair requested, held or stopped at its bound); False leaves today's path to the record."""
+    admitted = _repair_admission(x, stage, rec, caller)
+    if admitted is None:
+        return False
+    name, launched = admitted
+    _request_admitted_repair(x, stage, rec, caller, name, launched)
+    return True
+
+
+def _request_admitted_repair(x: _Ctx, stage: str, rec: dict, caller: str, name: str,
+                             launched: tuple[str, str] | None) -> None:
+    """The request step of an admitted repair: stop at its bound, hold for a pushed part, wait for the old session(s), or
+    ask the launch gate for the repair (`push-again` saves its inputs as `pending_repair` first)."""
+    c, evidence = x.c, rec["evidence"]
+    reason_sha = hashlib.sha256(str(rec.get("reason", "")).encode()).hexdigest()
+    head = evidence.get("head") if isinstance(evidence.get("head"), str) else ""
+    main_sha = evidence.get("main_sha") if isinstance(evidence.get("main_sha"), str) else None
+    entry = c.get("repairs", {}).get(stage) if isinstance(c.get("repairs"), dict) else None
+    if entry is not None and _repair_exhausted(entry, name, reason_sha, head, main_sha):
+        _repair_limit(x, stage, rec["record_id"], entry)
+        return
+    if name == "push-again" and launched is not None \
+            and _hold_for_pushed(x, rec, caller, launched, reason_sha, head, main_sha):
+        return
+    ok, stops = _repair_ready(x, name)
+    if not ok:
+        return
+    info = {"stage": stage, "repair": name, "reason_sha": reason_sha, "head": head, "main_sha": main_sha, "floor": None}
+    if name != "finish-own-work":
+        info["floor"] = _repair_floor(rec, "git-push" if name == "push-again" else stage)
+    if name == "push-again" and launched is not None:
+        c["pending_repair"] = {"record_id": rec["record_id"], "written_at": rec["written_at"], "reason_sha": reason_sha,
+                               "head": head, "main_sha": main_sha, "repo_dir": launched[0], "branch": launched[1],
+                               "since": x.now}
+    elif launched is not None:
+        info["inputs"] = {"repo_dir": launched[0], "branch": launched[1]}
+    x.event("repair-requested", stage=stage, repair=name, record=rec["record_id"])
+    _request_repair(x, name, stage, rec["record_id"], rec["session_id"], info, stops)
+
+
+def _pending_repair(x: _Ctx) -> bool:
+    """A `push-again` that was admitted and saved: until it launches, the only launch the chain asks for is git-push from
+    its folder and branch, with the repaired record's id as the authorizing id. The `split-pr` record is not judged again.
+    A stop raised after it was saved (`needs-user`/`blocked` at or after `since`) keeps the key and launches nothing."""
+    c = x.c
+    pending = c.get("pending_repair")
+    if pending is None or c.get("intent") is not None \
+            or c["state"] not in ("running", "waiting-user", "waiting-merge", "needs-user", "blocked"):
+        return False
+    if c["state"] in ("needs-user", "blocked") and c["state_since"] >= pending["since"]:
+        return True
+    ok, stops = _repair_ready(x, "push-again")
+    if not ok:
+        return True
+    _request_repair(x, "push-again", "split-pr", pending["record_id"], None, _pending_info(pending), stops)
+    return True
+
+
+def _pending_info(pending: dict) -> dict:
+    """The repair info of an admitted `push-again`, from its saved `pending_repair` (one source for the tick and the resume)."""
+    return {"stage": "split-pr", "repair": "push-again", "reason_sha": pending["reason_sha"], "head": pending["head"],
+            "main_sha": pending["main_sha"],
+            "floor": {"stage": "git-push", "record_id": pending["record_id"], "written_at": pending["written_at"]}}
+
+
+def _refusal_nudge(x: _Ctx, session: dict, kind: object) -> bool:
+    """The session said, in its own note (`obs["refusal"]`), that it stopped before it finished. A finished session, or a
+    live one that shows idle, is resumed once with the constant prompt; a busy or waiting one is left alone. True when handled."""
+    c, note, stage = x.c, x.obs.get("refusal"), x.c["link"]
+    sid = stage_session(c, stage)
+    if c["shadow"] or stage not in RETRY_STAGES or not isinstance(note, dict) or sid is None \
+            or note.get("session_id") != sid or not is_int(note.get("at")):
+        return False
+    launched_at = max((s["at"] for s in c["sessions"] if s.get("stage") == stage and is_int(s.get("at"))), default=0)
+    if note["at"] < launched_at or kind in LOST_KINDS or not session_idle(session, x.now):
+        return False
+    entry = c.get("repairs", {}).get(stage) if isinstance(c.get("repairs"), dict) else None
+    if entry is not None and _repair_exhausted(entry, "finish-own-work", "", "", None):
+        _repair_limit(x, stage, f"refusal:{sid}:{note['at']}", entry)
+        return True
+    if not _repair_gate(x, True, False, "repair-resume"):
+        return True
+    info = {"stage": stage, "repair": "finish-own-work", "reason_sha": "", "head": "", "main_sha": None, "floor": None}
+    x.event("repair-requested", stage=stage, repair="finish-own-work", record=None)
+    _request_repair(x, "finish-own-work", stage, f"refusal:{sid}:{note['at']}", sid, info)
+    return True
+
+
 def _not_continuing(x: _Ctx, stage: str, rec: dict, caller: str = "plain") -> None:
     """A valid record that is not a continuing result. `caller` names where it was read: only the running/watching call
     site (`running`) may turn a retryable block into a wait; the default fails closed to a plain stop and alert."""
@@ -1389,11 +2552,16 @@ def _not_continuing(x: _Ctx, stage: str, rec: dict, caller: str = "plain") -> No
                 x.event("wait-refreshed", record=rec["record_id"])
             return
         _wait_for_user_push(x, rec, "UI change (or unsure): the push is the user's")
+    elif _try_repair(x, stage, rec, caller):
+        return
     elif rec["result"] == "blocked":
         if not _blocked_with_cause(x, stage, rec, caller):
             x.set_state("blocked", f"{stage} reported blocked", f"{stage} is blocked{_goes_on(stage)}")
     else:  # needs-user, or ready with open items: the record text may hold a question, so it is not copied out
         x.needs_user(f"{stage} needs a decision", f"{stage} needs you{_goes_on(stage)}")
+        cause = rec["evidence"].get("cause")
+        if (stage, rec["result"]) == ("git-push", "needs-user") and cause in STOP_CAUSES:
+            x.c["stop_cause"] = {"stage": stage, "record_id": rec["record_id"], "cause": cause, "since": x.c["state_since"]}
 
 
 def _after_merge_stop(x: _Ctx, rec: dict) -> None:
@@ -1591,8 +2759,8 @@ def resume_help(chain: object, facts: object) -> tuple[str, str]:
     if found is None:
         if named is not None:
             return "none", named
-        if decision_stage(chain) is None:
-            return "fresh", ""
+        if decision_stage(chain) is None or fresh_push_cause(chain) is not None:
+            return "fresh", ""  # a push stop that named its cause starts a fresh push, whatever its session is doing
         if _open_session(mode, facts):
             return "none", "answer it in its chat"
         return ("reopen", "") if mode == "reopen" and waiting_session(chain) is not None else ("fresh", "")
@@ -1789,6 +2957,119 @@ def named_stop_line(chain: dict) -> str | None:
     return f"check its background job in session {short}, or make chain-cancel PLAN={chain['repo']}/{chain['plan']}"
 
 
+USER_RETURN_REASON = "the user answered in the stage's own session"
+
+
+def _stop_record(x: _Ctx, stage: str) -> dict | None:
+    """The `blocked` or `needs-user` record that stopped this chain, when the chain's own newest session of `stage` wrote it
+    (never another session's, never an older link's). Unlike `_verdict` it is still returned once the record is `used`."""
+    c = x.c
+    records = x.obs.get("records")
+    verdict = records.get(stage) if isinstance(records, dict) else None
+    rec = verdict.get("record") if isinstance(verdict, dict) else None
+    if not isinstance(verdict, dict) or verdict.get("status") != "not-continuing" or verdict.get("exit") != 1 \
+            or not isinstance(rec, dict) or rec.get("stage") != stage or rec.get("result") not in ("blocked", "needs-user") \
+            or not is_int(rec.get("written_at")) or not isinstance(rec.get("record_id"), str) \
+            or not isinstance(rec.get("session_id"), str) or not rec["session_id"] \
+            or not isinstance(rec.get("evidence"), dict):
+        return None
+    if rec["written_at"] < c["link_since"] - LIVE_SLACK or rec["written_at"] > x.now + FUTURE_SLACK \
+            or rec["session_id"] != stage_session(c, stage):
+        return None
+    return rec
+
+
+def return_candidate(chain: object) -> bool:
+    """Can this chain's stop be settled by the user in the stage's own chat? Only a stop the stage's own result made (same
+    case as `_stopped_by_result`), on a live chain's link that is not a split, a fixer round or the after-merge checks (those
+    sessions are over once they stop): the cheap test before anyone reads a conversation file."""
+    return isinstance(chain, dict) and chain.get("state") in ("needs-user", "blocked") and chain.get("shadow") is False \
+        and chain.get("link") not in ("pr-review-fixer", AFTER_MERGE) and chain.get("after_merge") is None \
+        and chain.get("intent") is None and not split_stop(chain) and _stopped_by_result(chain)
+
+
+def _user_return(x: _Ctx) -> bool:
+    """The one place a stopped chain goes back to `running` after the user answered in the stage's own session. Used by the
+    tick (`_dispatch`) and by `stage-chain.sh policy` (`user_return`), so they cannot disagree.
+
+    All of these hold: the chain is live (not observe mode, not off, a valid config, the clock sane) and `return_candidate`;
+    the stop's record came from the chain's own newest session of the link; `obs["user_turn"]` names that session and
+    record and a user turn after the record's `written_at`; and that session is observed busy now. The record is then
+    superseded (marked used with its re-check pending, as `recheck_stage` keeps a used record as history), so `_verdict`
+    never stops the chain on it again, and what is needed to put the stop back is saved in `returned`."""
+    c = x.c
+    if x.clock_back or not return_candidate(c) or x.obs.get("mode") != "live" or x.obs.get("off") is not False \
+            or x.config.get("valid") is not True:
+        return False
+    stage = c["link"]
+    rec = _stop_record(x, stage)
+    turn = x.obs.get("user_turn")
+    session = x.obs.get("session")
+    if rec is None or not isinstance(turn, dict) or turn.get("session_id") != rec["session_id"] \
+            or turn.get("record_id") != rec["record_id"] or not is_int(turn.get("at")) or turn["at"] <= rec["written_at"] \
+            or turn["at"] > x.now + FUTURE_SLACK:
+        return False
+    if not isinstance(session, dict) or session.get("kind") != "busy" or session.get("quiet_idle") is True:
+        return False
+    cause = rec["evidence"].get("cause")
+    retry = c.get("retry")
+    if not isinstance(cause, str) and isinstance(retry, dict) and isinstance(retry.get("cause"), str):
+        cause = retry["cause"]
+    c["returned"] = {"stage": stage, "record_id": rec["record_id"], "state": c["state"], "reason": c["reason"],
+                     "state_since": c["state_since"], "at": x.now, "cause": cause if isinstance(cause, str) else None,
+                     "was_used": rec["record_id"] in c["used"],
+                     "recheck_before": c["recheck_stage"] if isinstance(c.get("recheck_stage"), str) else None}
+    c["used"][rec["record_id"]] = x.now
+    c["recheck_stage"] = stage
+    x.event("returned-to-running", stage=stage, record=rec["record_id"], turn_at=turn["at"])
+    x.set_state("running", USER_RETURN_REASON)
+    return True
+
+
+def user_return(chain: object, obs: object, now: int, config: object) -> Decision | None:
+    """`stage-chain.sh policy` for a stopped chain: the same return the tick makes, or None when the chain does not return.
+    The caller saves `decision.chain` under the store lock before it grants anything."""
+    if not isinstance(chain, dict) or chain_problems(chain) or not is_int(now):
+        return None
+    x = _Ctx(chain, obs, now, config)
+    try:
+        return _done(x) if _user_return(x) else None
+    except Exception:  # noqa: BLE001 - a crash must never read as a grant
+        return None
+
+
+def _return_stop_back(x: _Ctx) -> bool:
+    """A returned session that went idle and left no newer record: the chain is exactly as it was stopped (state, reason,
+    time, the record's cause, and the used and re-check marks), with no alert. True when it did. Reached only when the
+    stage's record verdict is `missing` (a newer record, good or bad, is read by `_watching` first)."""
+    c = x.c
+    found = c.get("returned")
+    session = x.obs.get("session")
+    if not isinstance(found, dict) or returned_problems(found) or found["stage"] != c["link"] \
+            or not isinstance(session, dict) or x.clock_back:
+        return False
+    if session.get("kind") == "finished":
+        quiet = x.elapsed(session.get("finished_at")) >= RECORD_GRACE
+    else:
+        progress = session.get("progress_at")
+        quiet = session.get("kind") in ("unknown", "busy") and session_idle(session, x.now) and is_int(progress) \
+            and x.elapsed(progress) >= RECORD_GRACE
+    if not quiet or x.elapsed(found["at"]) < RECORD_GRACE:
+        return False
+    if found["was_used"]:
+        c["used"].setdefault(found["record_id"], found["at"])
+    else:
+        c["used"].pop(found["record_id"], None)
+    if found["recheck_before"] is None:
+        c.pop("recheck_stage", None)
+    else:
+        c["recheck_stage"] = found["recheck_before"]
+    c["state"], c["reason"], c["state_since"] = found["state"], found["reason"], found["state_since"]
+    del c["returned"]
+    x.event("returned-stop-restored", stage=found["stage"], record=found["record_id"], cause=found["cause"])
+    return True
+
+
 def _odd_stop_over(x: _Ctx) -> bool:
     """A chain stopped only because its session could not be read, or over a split part that turned out to be merged
     already, goes back to watching once the session is readable. Nothing is launched here."""
@@ -1828,6 +3109,10 @@ def _watch_session(x: _Ctx) -> None:
             x.event("park-called-off", why="the session is still running")
     if kind in ("busy", "waiting"):
         c.pop("usage_released", None)  # the session is alive: no resume is owed
+    if kind not in ("stopped-user", "stopped-unclear") and c.get("park_intent") is None and _limit_seen(x, session):
+        return  # a usage limit is read before every kind branch: the session is listed busy, idle, finished or lost alike
+    if _refusal_nudge(x, session, kind):  # ranked before the no-record alert below: the session said it stopped early
+        return
     if kind == "busy":
         if c["state"] == "waiting-user":
             x.set_state("running", "session is busy again")
@@ -1993,20 +3278,69 @@ def _transcript_ok(x: _Ctx, session: dict, stage: str, released: bool = False) -
     if isinstance(last, dict) and last.get("error"):
         entry_type, error = str(last.get("type"))[:40], str(last["error"])[:80]
         x.event("crash-last-entry", last_type=entry_type, last_error=error)
-        reset = last.get("reset_at")
-        if released and is_int(reset) and x.now >= reset + USAGE_HOLD:
-            return True  # the entry is the limit that was just waited out: the owed resume goes ahead (once)
-        if is_int(reset) and x.now < reset + USAGE_HOLD:
-            c["usage_reset_at"] = reset
-            c["held_state"] = c["state"] if c["state"] in ("starting", "running") else "running"
-            x.set_state("usage-limited", "the usage limit was hit; the chain waits for its reset")
-            x.alert("info", "a session hit the usage limit; the chain waits for the reset")
-        else:
-            x.needs_user(f"the session ended with an error ({entry_type}: {error}); whether it is a usage limit and "
-                         "when it resets cannot be read, so it is not retried",
-                         "a session ended with an error and is not retried")
+        if isinstance(last.get("limit"), dict):
+            return True  # a usage limit: `_watch_session` read it first (a handled entry is the limit that was waited out)
+        x.needs_user(f"the session ended with an error ({entry_type}: {error}); whether it is a usage limit and "
+                     "when it resets cannot be read, so it is not retried",
+                     "a session ended with an error and is not retried")
         return False
     return True
+
+
+def _limit_seen(x: _Ctx, session: dict) -> bool:
+    """The session's transcript ends in a usage limit this chain has not handled yet: the chain waits for its reset
+    (`usage-limited`), or goes to the user when the limit came a third time in 24 hours or has no readable reset (Step 6
+    owns that path). A limit not newer than `usage_handled_at` is the one already waited out and is ignored; an entry with
+    no time is handled once. True when the chain was moved."""
+    c = x.c
+    tr = session.get("transcript")
+    last = tr.get("last") if isinstance(tr, dict) else None
+    limit = last.get("limit") if isinstance(last, dict) else None
+    if not isinstance(limit, dict):
+        return False
+    hit, handled = limit.get("hit_at"), c.get("usage_handled_at")
+    if is_int(hit):
+        if is_int(handled) and hit <= handled:
+            return False
+    elif c.get("usage_none_handled") is True:
+        return False
+    stamp = hit if is_int(hit) else x.now
+    c["usage_handled_at"] = stamp
+    if not is_int(hit):
+        c["usage_none_handled"] = True
+    stage = c["link"]
+    reset = limit.get("reset_at")
+    reset = reset if is_int(reset) else None  # an unreadable reset holds all the same: one chain probes every USAGE_PROBE s
+    probe = c.pop("usage_probe", None)  # the limit that answers a probe is the probe's failure, not a new hold of the day
+    holds = [t for t in c.get("usage_holds", []) if is_int(t) and 0 <= x.now - t < USAGE_DAY]
+    if probe is None:
+        holds.append(stamp)
+    c["usage_holds"] = holds
+    if len(holds) >= USAGE_HOLDS_PER_DAY:
+        _usage_stop(x, "usage limit hit 3 times in a day", "the usage limit was hit 3 times in a day; the chain stopped")
+        return True
+    c["held_state"] = c["state"] if c["state"] in ("starting", "running") else "running"
+    c["usage_reset_at"], c["usage_hit_at"] = reset, stamp
+    c["usage_rate_type"] = limit.get("rate_type") if isinstance(limit.get("rate_type"), str) else None
+    taken = x.obs.get("usage_slots_taken")
+    c["usage_release_at"] = reset + USAGE_HOLD + (taken if is_int(taken) and taken > 0 else 0) * USAGE_SPREAD \
+        if reset is not None else None
+    c.pop("last_hold", None)  # an old "no capacity" marker must not read as this hold's release waiting for room
+    x.event("usage-limit-read", stage=stage, reset_at=reset, rate_type=c["usage_rate_type"], source=limit.get("source"),
+            probe=probe is not None)
+    x.set_state("usage-limited", "the usage limit was hit; the chain waits for its reset")
+    return True  # the one message about it is the episode's (`register_usage`), never one per chain
+
+
+def _usage_stop(x: _Ctx, reason: str, public: str) -> None:
+    """A usage stop for the user: it remembers the stage and session, so `chain-resume` continues that conversation."""
+    c = x.c
+    sid = stage_session(c, c["link"])
+    for key in USAGE_RELEASE_KEYS:
+        c.pop(key, None)
+    if sid is not None:
+        c["usage_cause"] = {"stage": c["link"], "session_id": sid, "at": x.now}
+    x.needs_user(reason, public)
 
 
 def _resume_lost(x: _Ctx, session: dict, kind: str) -> None:
@@ -2037,6 +3371,10 @@ def _resume_lost(x: _Ctx, session: dict, kind: str) -> None:
 
 def _watching(x: _Ctx) -> None:
     c = x.c
+    if "usage_probe" in c:
+        _probe_check(x)
+        if c["state"] == "usage-limited":
+            return  # the try was not answered: the chain waits for the next one
     stage = c["link"]
     pending = split_pending_of(c)
     if pending is not None and pending["pr"] != c.get("pr"):  # the chain follows another PR now: the wait is history
@@ -2054,6 +3392,8 @@ def _watching(x: _Ctx) -> None:
                     c["used"][rec["record_id"]] = x.now  # a resume must not read this stop again
     else:
         kind, rec, why = _verdict(x, stage, any_session=c["was_shadow"])
+    if kind != "missing" and "returned" in c:
+        del c["returned"]  # a newer record (or a fault) answers the user's turn: there is no stop to put back
     if kind in ("current", "notcont") and pending is not None:
         del c["split_pending"]  # the old session answered with a record: that is the result, nothing is waited for
     if kind in ("current", "notcont") and c["state"] == "waiting-user":
@@ -2073,6 +3413,8 @@ def _watching(x: _Ctx) -> None:
         _not_continuing(x, stage, rec, "running" if pending is None else "split-gap")
     elif pending is not None:
         _split_pending(x, pending)  # the one owner of the old session: `_watch_session` is not asked about it
+    elif "returned" in c and _return_stop_back(x):
+        return  # the user's turn ended with no new record: the chain is stopped as it was, and nobody is told again
     else:
         _watch_session(x)
 
@@ -2085,6 +3427,10 @@ def _split_pending(x: _Ctx, pending: dict) -> None:
       sessions unreadable) -> wait, and ask the user after NOT_READY_LIMIT.
     The old session is never resumed or reported lost from here: a vanished or stopped one reads `free`."""
     c = x.c
+    session = x.obs.get("session")
+    if isinstance(session, dict) and session.get("kind") not in ("stopped-user", "stopped-unclear") \
+            and c.get("park_intent") is None and _limit_seen(x, session):
+        return  # the split session hit the usage limit: the chain holds and keeps this wait (the release does not drop it)
     gate = x.obs.get("split_gate")
     kind = gate.get("kind") if isinstance(gate, dict) else None
     why = _public(gate.get("why"), 120) if isinstance(gate, dict) and gate.get("why") else "the sessions could not be checked"
@@ -2288,14 +3634,19 @@ def _pr_poll(x: _Ctx, poll: dict) -> None:
     c["pr_url"] = doc["url"]
     if exit_code == 0 and doc["state"] == "MERGED" and isinstance(doc.get("merged_at"), str) and doc["merged_at"]:
         c["ready_head"] = None
+        if isinstance(doc.get("merge_commit"), str) and MAIN_SHA.fullmatch(doc["merge_commit"]):
+            c["merge_commit"] = doc["merge_commit"]  # the deploy watch finds the push runs of this commit (`head` finds none)
         x.event("pr-merged", head=_public(doc.get("head"), 12))
-        if is_split(c):
-            _split_continue(x, f"merge:pr{c['pr']}")
+        if isinstance(c.get("held_repair"), dict):
+            _held_merged(x, doc.get("head"))  # never `split-pr` while a repair is held
+        elif is_split(c):
+            _split_continue(x, f"merge:pr{c['pr']}", doc.get("head"))
         else:
-            _merged_done(x, "pr-merged-checks", "PR merged", f"PR {c['pr']} merged")
+            _merged_done(x, "pr-merged-checks", "PR merged", f"PR {c['pr']} merged", head=doc.get("head"))
         return
     if exit_code == 1 and doc["state"] == "CLOSED" and not doc.get("merged_at"):
         c["ready_head"] = None
+        c.pop("held_repair", None)  # a held repair is dropped: the user decides
         x.needs_user(f"PR {c['pr']} was closed without merging", f"PR {c['pr']} was closed without merging")
         return
     if doc["state"] != "OPEN":  # exit code and document disagree (a merged PR on exit 1, a closed one on exit 0)
@@ -2323,7 +3674,7 @@ def is_split(c: dict) -> bool:
     return c.get("split") is True or c.get("link") == "split-pr"
 
 
-def _split_continue(x: _Ctx, key: str) -> None:
+def _split_continue(x: _Ctx, key: str, head: object = None) -> None:
     """A part PR of a split merged: start the next part, exactly once. The CLI reads the sessions (`split_gate`) and the
     machine decides:
       free / stop  -> one launch, keyed by `merge:pr<N>` (a repeated tick, a restart or the user also saying "merged" in
@@ -2334,6 +3685,7 @@ def _split_continue(x: _Ctx, key: str) -> None:
       anything else (another session works on this plan, sessions unreadable, no answer) -> wait, and ask after an hour.
     A merge never launches while a session of the split could be working: the gate fails closed."""
     c = x.c
+    _queue_followed(x, head)  # before the gap path: its `_advance` replaces `pr` and `pr_branch` with the next part's
     gap = _gap_record(x, c.get("pr"))
     if gap is not None:  # the split session already left its result, a few seconds before this merge was noticed
         c.pop("split_pending", None)
@@ -2452,9 +3804,14 @@ def _waiting_merge(x: _Ctx) -> None:
 def _pr_event(x: _Ctx, event: object, pr: object) -> None:
     if event in (None, "none"):
         return
-    if event == "merged":
-        _merged_done(x, "pr-merged-checks", "PR merged", "PR merged")
+    head = pr.get("head") if isinstance(pr, dict) else None
+    held = isinstance(x.c.get("held_repair"), dict)
+    if held and event in ("merged", "merged-split"):
+        _held_merged(x, head)
+    elif event == "merged":
+        _merged_done(x, "pr-merged-checks", "PR merged", "PR merged", head=head)
     elif event == "closed":
+        x.c.pop("held_repair", None)
         x.needs_user("PR closed unmerged", "a PR was closed without merging")
     elif event == "needs-user":
         x.needs_user(str(pr.get("reason") or "PR needs you"), "a PR needs you")
@@ -2463,7 +3820,7 @@ def _pr_event(x: _Ctx, event: object, pr: object) -> None:
         if not isinstance(key, str) or not key:
             x.needs_user("merged PR has no merge key")
         else:
-            _split_continue(x, f"merge:{key}")
+            _split_continue(x, f"merge:{key}", pr.get("head"))
     elif event in ("ci-failed", "dirty", "behind"):
         observation = {"ci-failed": "pr-ci-failed", "dirty": "pr-dirty", "behind": "pr-behind"}[event]
         row = table_row("waiting-merge", observation)
@@ -2569,6 +3926,29 @@ def _queued_recheck(x: _Ctx, intent: dict, stage: str) -> None:
                   resume=intent.get("resume"), on_launch=intent.get("on_launch"), reuse=True, queued=True)
 
 
+def _queued_repair(x: _Ctx, intent: dict) -> None:
+    """A repair that found no room: re-validated every tick (never by the lost-session rule of an ordinary queued resume).
+    The session being repaired must still be free to be resumed or replaced, and a `push-again` must still be pending;
+    otherwise the queued launch is dropped and the chain is the user's."""
+    c = x.c
+    if intent["repair"].get("repair") == "push-again" and not isinstance(c.get("pending_repair"), dict):
+        x.needs_user("the queued repair is no longer pending")
+        return
+    repair = dict(intent["repair"])
+    repair.pop("stop", None)  # the sessions to stop are read again now: a capacity wait is never timed, the idle check holds
+    if repair.get("repair") == "finish-own-work":
+        ready = _old_session_ready(x)
+    else:
+        ready, stops, _asking = _fresh_repair_wait(x)
+        if stops:
+            repair["stop"] = stops
+    if not ready:
+        x.hold("the session being repaired is not idle", "capacity-available")
+        return
+    x.request("capacity-available", intent["kind"], intent["stage"], intent.get("record_id"), resume=intent.get("resume"),
+              on_launch=intent.get("on_launch"), reuse=True, queued=True, repair=repair)
+
+
 def _waiting_capacity(x: _Ctx) -> None:
     c = x.c
     intent = c.get("intent")
@@ -2586,6 +3966,9 @@ def _waiting_capacity(x: _Ctx) -> None:
         x.needs_user("queued launch has unexpected contents")
         return
     _capacity_notice(x, stage)
+    if isinstance(on_launch, dict) and "repair" in on_launch and isinstance(intent.get("repair"), dict):
+        _queued_repair(x, intent)
+        return
     if intent["kind"] == "resume" and isinstance(intent.get("resume"), dict) and intent["resume"].get("recheck"):
         _queued_recheck(x, intent, stage)
         return
@@ -2667,7 +4050,7 @@ def _hold_reason(x: _Ctx) -> str | None:
         return "kill switch is on or unreadable"
     if x.config.get("valid") is not True:
         return "config is corrupt"
-    if is_int(x.obs.get("usage_hold_until")) and x.now < x.obs["usage_hold_until"]:
+    if usage_held(x.obs, x.c.get("link"), x.now):
         return "a usage limit is in force"
     return None
 
@@ -2742,22 +4125,189 @@ def _waiting_retry(x: _Ctx) -> None:
                   on_launch={"retry": 1}, reuse=True)
 
 
+def _running_again(session: object, hit: object) -> bool:
+    """Did the limited session go on by itself (Claude Code continued it after the reset)? A real reply, or a busy session
+    that is not merely idle-labelled `working`, with progress after the limit entry. Anything else is not proof."""
+    if not isinstance(session, dict) or not is_int(hit):
+        return False
+    tr = session.get("transcript")
+    reply = tr.get("last_reply_at") if isinstance(tr, dict) else None
+    if is_int(reply) and reply > hit:
+        return True
+    progress = session.get("progress_at")
+    return session.get("kind") == "busy" and session.get("quiet_idle") is not True and is_int(progress) and progress > hit
+
+
 def _usage_limited(x: _Ctx) -> None:
-    reset = x.obs.get("usage_reset_at", x.c.get("usage_reset_at"))
-    if not is_int(reset):
-        x.needs_user("usage-limit reset time unreadable", "usage limit hit and the reset time is unknown")
-    elif x.now >= reset + USAGE_HOLD and not x.clock_back:
-        previous = x.c.get("held_state")
-        x.d.observation = "usage-reset-passed"
-        x.c["usage_released"] = True  # the resume that follows is owed to the limit, not counted as a crash retry
-        x.set_state(previous if previous in ("starting", "running") else "running", "usage limit passed")
+    """A chain that waits for its limit's reset. Once its release slot is due (the hold's end plus its place in the
+    episode) the same decision resumes the session once: stopped first when it is still listed, never resumed twice."""
+    c = x.c
+    reset = c.get("usage_reset_at")
+    stage = c["link"]
+    session = x.obs.get("session")
+    probing = not is_int(reset)  # no reset time known: the episode's prober tries again every USAGE_PROBE s
+    if probing:
+        if x.clock_back:
+            return
+        if not _running_again(session, c.get("usage_hit_at")) and x.obs.get("usage_probe_turn") is not True:
+            return  # held: only the chosen prober, and only when its time has come, goes on
+    else:
+        release = c.get("usage_release_at")
+        due = max(reset + USAGE_HOLD, release if is_int(release) else 0)
+        if x.now < due or x.clock_back:
+            return
+    if _running_again(session, c.get("usage_hit_at")):
+        previous = c.get("held_state")
+        for key in USAGE_RELEASE_KEYS:
+            c.pop(key, None)
+        if probing:
+            c["usage_probe"] = {"at": x.now, "stage": stage, "result": "ok"}  # a real reply: the limit is over (the episode reads it)
+        x.event("usage-session-running-again", stage=stage)
+        x.set_state(previous if previous in ("starting", "running") else "running", "the session went on by itself")
+        return
+    sid = stage_session(c, stage)
+    if sid is None:
+        _usage_stop(x, "a usage-limited chain has no saved session to resume", "a usage-limited session cannot be resumed")
+        return
+    refused = c.get("usage_refused")
+    if isinstance(refused, dict) and is_int(refused.get("since")) and x.elapsed(refused["since"]) >= BACKGROUND_HUNG:
+        _usage_stop(x, f"the limited session could not be resumed for {BACKGROUND_HUNG // 60} minutes: "
+                       f"{_public(refused.get('why'), 100)}",
+                    "a usage-limited session stayed busy or open for 90 minutes and was left alone")
+        return
+    ask_again = isinstance(session, dict) and session.get("waiting_seen") is not False
+    if probing:
+        x.request("usage-probe", "resume", stage, None, resume={"session_id": sid, "ask_again": ask_again, "usage": True},
+                  on_launch={"probe": 1})
+        return
+    x.request("usage-reset-passed", "resume", stage, None,
+              resume={"session_id": sid, "ask_again": ask_again, "usage": True})
+
+
+def _probe_check(x: _Ctx) -> None:
+    """A chain whose session was resumed as the episode's probe: a real reply after the try ends it (`result` ok, which the
+    episode reads: the limit is over), a newer limit entry is read by `_limit_seen` (the try failed, the limit is
+    handled there), and a try that nothing answered by the next probe time is silent: its session is stopped and the chain
+    goes back to `usage-limited`, still without a reset time."""
+    c = x.c
+    probe = c.get("usage_probe")
+    if not isinstance(probe, dict) or not is_int(probe.get("at")) or "result" in probe:
+        return
+    if c["link"] != probe.get("stage"):
+        probe["result"] = "ok"  # the chain went on to another stage: the session answered
+        return
+    session = x.obs.get("session")
+    tr = session.get("transcript") if isinstance(session, dict) else None
+    last = tr.get("last") if isinstance(tr, dict) else None
+    limit = last.get("limit") if isinstance(last, dict) else None
+    if isinstance(limit, dict) and is_int(limit.get("hit_at")) and limit["hit_at"] >= probe["at"] - 1:
+        return  # the limit came back: `_limit_seen` takes it from here
+    reply = tr.get("last_reply_at") if isinstance(tr, dict) else None
+    if is_int(reply) and reply > probe["at"]:
+        probe["result"] = "ok"
+        x.event("usage-probe-answered", stage=probe["stage"])
+        return
+    if x.clock_back or x.elapsed(probe["at"]) < USAGE_PROBE:
+        return
+    sid = stage_session(c, probe["stage"])
+    if sid is not None and not c["shadow"]:
+        x.d.actions.append({"type": "stop-probe", "chain": c["chain_id"], "session_id": sid})
+    c.pop("usage_probe")
+    c.update(usage_reset_at=None, usage_release_at=None, usage_rate_type=probe.get("rate_type"),
+             usage_hit_at=probe.get("hit_at"), held_state=probe.get("held_state") or "running")
+    x.event("usage-probe-silent", stage=probe["stage"], waited=x.now - probe["at"])
+    x.set_state("usage-limited", "the probe was not answered; the chain waits for the next try")
+
+
+def usage_exhausted(chain: dict, now: int, episode: str) -> Decision:
+    """Probing is over (every try failed): the chain goes to the user with the stage and session remembered, so
+    `chain-resume` continues that conversation. The one notice is the episode's (`episode` names it), so the decision
+    carries no per-chain alert."""
+    x = _Ctx(chain, {}, now, {})
+    c = x.c
+    sid = stage_session(c, c["link"])
+    stage = c["link"]
+    for key in (*USAGE_RELEASE_KEYS, "usage_probe", "usage_probe_stuck"):
+        c.pop(key, None)
+    if sid is not None:
+        c["usage_cause"] = {"stage": stage, "session_id": sid, "at": now, "exhausted": episode}
+    x.needs_user(USAGE_EXHAUSTED_REASON)
+    x.d.actions = [a for a in x.d.actions if a.get("type") != "alert"]
+    x.event("usage-exhausted", stage=stage)
+    return _done(x)
+
+
+def _exit_wait(x: _Ctx) -> bool:
+    """A resume this chain called off because the session it had stopped was still exiting (`exit_wait`) is asked for
+    again, and it is the only resume requested for that session: nothing else in the tick runs. The marker applies to its
+    own stage and session only; a session that is busy again (someone revived it) or a marker of another stage drops it.
+    After EXIT_WAIT_ATTEMPTS called-off tries the chain is `needs-user`. True when the tick was handled here."""
+    c = x.c
+    found = c.get("exit_wait")
+    if found is None or c.get("intent") is not None or c["state"] == "waiting-capacity":
+        return False  # (a usage-limited chain's resume that waits for an exit is this one's too)
+    stage = found["stage"]
+    own = stage_session(c, stage) == found["session_id"] and (c.get("link") == stage or c.get("waiting_link") == stage)
+    facts = x.obs.get("session_facts")
+    revived = isinstance(facts, dict) and facts.get("listed") is True and facts.get("kind") == "busy"
+    if not own or revived:
+        c.pop("exit_wait")
+        x.event("exit-wait-dropped", stage=stage, why="the session is busy again" if own else "not this stage's session")
+        return False
+    if found["attempts"] >= EXIT_WAIT_ATTEMPTS:
+        c.pop("exit_wait")
+        x.event("exit-wait-gave-up", stage=stage, attempts=found["attempts"])
+        x.needs_user(EXIT_WAIT_REASON)
+        return True
+    x.event("exit-wait-retry", stage=stage, attempts=found["attempts"])
+    x.request("exit-wait", "resume", stage, found["record_id"], resume=copy.deepcopy(found["resume"]),
+              on_launch=copy.deepcopy(found["on_launch"]), reuse=True, repair=copy.deepcopy(found.get("repair")))
+    return True
+
+
+def exit_wait_called_off(chain: dict, why: str, now: int) -> dict:
+    """A resume called off after its session was stopped but not resumed (`StoppedNotResumed`): the launch is put back as
+    any called-off launch (counters returned, the record usable again), and the chain keeps a "stopped by the chain for a
+    resume" marker with the number of tries, the saved resume and the called-off intent's `record_id` and `on_launch`, so a
+    later tick asks for the same resume again (charged when it commits)."""
+    intent = chain.get("intent")
+    resume = intent.get("resume") if isinstance(intent, dict) else None
+    c = abort_intent(chain, why, now)
+    if not isinstance(intent, dict) or intent.get("kind") != "resume" or not isinstance(resume, dict) \
+            or not isinstance(resume.get("session_id"), str) or not isinstance(intent.get("stage"), str):
+        return c
+    previous = chain.get("exit_wait")
+    same = isinstance(previous, dict) and previous.get("stage") == intent["stage"] \
+        and previous.get("session_id") == resume["session_id"]
+    c["exit_wait"] = {"stage": intent["stage"], "session_id": resume["session_id"],
+                      "attempts": min(previous["attempts"] + 1, EXIT_WAIT_ATTEMPTS) if same else 1,
+                      "resume": copy.deepcopy(resume), "record_id": intent.get("record_id"),
+                      "on_launch": copy.deepcopy(intent.get("on_launch") or {})}
+    if isinstance(intent.get("repair"), dict):
+        c["exit_wait"]["repair"] = copy.deepcopy(intent["repair"])  # the repair that is charged when the resume commits
+    return c
+
+
+def resume_copied(chain: dict, now: int) -> dict:
+    """`claude --resume` started a copy twice; every copy was stopped and the original was never resumed. Nothing is
+    running untracked: the launch is given back like any refused one, and the chain waits for the user with a constant
+    reason (the stopped ids go in the event the caller writes)."""
+    c = fail_launch(chain, RESUME_COPIED_REASON, now)
+    c["reason"] = RESUME_COPIED_REASON
+    return c
 
 
 def _dispatch(x: _Ctx) -> None:
     state = x.c["state"]
     if state in TERMINAL or state == "parked":
         return
+    if "exit_wait" in x.c and _exit_wait(x):
+        return
+    if "pending_repair" in x.c and _pending_repair(x):
+        return
     if state in ("needs-user", "blocked"):
+        if _user_return(x):
+            return  # the user answered in the stage's own session: the next tick watches it as a running chain
         if not _odd_stop_over(x) and not _split_stop_records(x):
             _stopped(x)
     elif state == "starting":
@@ -2768,6 +4318,8 @@ def _dispatch(x: _Ctx) -> None:
         _waiting_ui_push(x)
     elif state == "waiting-merge":
         _waiting_merge(x)
+    elif state == "main-watch":
+        _main_watch(x)
     elif state == "waiting-capacity":
         _waiting_capacity(x)
     elif state == "waiting-retry":
@@ -2832,15 +4384,20 @@ def step(chain: object, obs: object, now: int, config: object) -> Decision:
 
 # ----------------------------------------------------------------------------- closing finished sessions
 
-STAGE_OVER = ("waiting-merge", "finished")  # nothing watches a session here: the last stage's session is over too
+STAGE_OVER = ("waiting-merge", "main-watch", "finished")  # nothing watches a session here: the last stage's session is over too
 
 
 def _next_stage_queued(chain: dict) -> bool:
     """Is the current link's stage done and only the launch of a DIFFERENT next stage waiting for room?"""
     intent = chain.get("intent")
-    return chain["state"] == "waiting-capacity" and isinstance(intent, dict) and intent.get("phase") == "queued" \
-        and intent.get("kind") == "launch" and intent.get("trigger") == chain["link"] \
-        and intent.get("stage") in KNOWN_STAGES and intent["stage"] != chain["link"]
+    if not (chain["state"] == "waiting-capacity" and isinstance(intent, dict) and intent.get("phase") == "queued"
+            and intent.get("kind") == "launch" and intent.get("stage") in KNOWN_STAGES):
+        return False
+    if intent.get("from_observation") == "pr-merged-split":
+        # the next split part (same stage, no trigger): the finished part's session closes unless the chain still waits on it
+        return intent.get("stage") == chain["link"] and split_pending_of(chain) is None \
+            and not isinstance(intent.get("from_split_pending"), dict)
+    return intent.get("trigger") == chain["link"] and intent["stage"] != chain["link"]
 
 
 def _after_merge_stopped(chain: dict) -> bool:
@@ -2849,22 +4406,23 @@ def _after_merge_stopped(chain: dict) -> bool:
     return chain["state"] in ("needs-user", "blocked") and chain["link"] == AFTER_MERGE
 
 
-def closable_sessions(chain: dict, now: int) -> list[str]:
+def closable_sessions(chain: dict, now: int, plan_over: bool = False) -> list[str]:
     """Full ids of this chain's own sessions whose stage ended at least CLOSE_AFTER ago: a later session of the chain
     took over, the chain only waits for a merge or is finished, or the next stage only waits for room (the finished
     session would hold the very room it needs). In every other state the session of the current link stays (it is being
-    watched, or the user has to settle something in it). A cancelled chain closes nothing."""
-    if chain["state"] == "cancelled":
-        return []
+    watched, or the user has to settle something in it). A cancelled chain, and a `needs-user`/`blocked` one whose plan
+    landed or whose PR merged elsewhere (`plan_over`, read by the caller), has nothing left to watch: all its sessions
+    are over (the close path still leaves one that is working, waiting for an answer or typed in)."""
     entries = [s for s in chain["sessions"] if isinstance(s.get("session_id"), str) and is_int(s.get("at"))]
     last_at = {s["session_id"]: index for index, s in enumerate(entries)}
     current = next((s["session_id"] for s in reversed(entries) if s.get("stage") == chain["link"]), None)
     out = []
+    nothing_left = chain["state"] == "cancelled" or (plan_over and chain["state"] in ("needs-user", "blocked"))
     for sid, index in last_at.items():
         if is_int(entries[index].get("closed_at")):
             continue
         ended = [s["at"] for s in entries[index + 1:]]
-        if chain["state"] in STAGE_OVER or _next_stage_queued(chain) or _after_merge_stopped(chain):
+        if chain["state"] in STAGE_OVER or nothing_left or _next_stage_queued(chain) or _after_merge_stopped(chain):
             ended.append(chain["state_since"])
         elif sid == current:
             continue
@@ -2873,12 +4431,43 @@ def closable_sessions(chain: dict, now: int) -> list[str]:
     return out
 
 
-def mark_closed(chain: dict, session_id: str, now: int) -> dict:
-    """The session is stopped or gone: it is not looked at again (a later resume adds a new, unmarked entry)."""
+def mark_closed(chain: dict, session_id: str, now: int, how: str = "stopped") -> dict:
+    """The session is stopped or gone: it is not looked at again (a later resume adds a new, unmarked entry). `how` is
+    `stopped` (the watcher stopped it) or `gone` (absent for GONE_TICKS_TO_CLOSE ticks); it is kept as `closed_by`.
+    The session's newest entry also gets the stage-end stop mark (`stopped_inside` pending, `stop_attempts` 0) that
+    `stage_chain_cleanup.run_stage_stops` acts on from a later tick; a shadow chain marks nothing."""
+    c = copy.deepcopy(chain)
+    closed = None
+    for entry in c["sessions"]:
+        if entry.get("session_id") == session_id and not is_int(entry.get("closed_at")):
+            entry["closed_at"] = now
+            entry["closed_by"] = how
+            entry.pop("gone_ticks", None)
+            closed = entry
+    if closed is not None and not c["shadow"]:
+        closed["stopped_inside"] = {"result": "pending"}
+        closed["stop_attempts"] = 0
+    return c
+
+
+def note_gone(chain: dict, session_id: str) -> tuple[dict, int]:
+    """The session was absent this tick: count one more consecutive tick on its newest entry. Returns the new chain and
+    the count."""
+    c = copy.deepcopy(chain)
+    ticks = 0
+    for entry in c["sessions"]:
+        if entry.get("session_id") == session_id and not is_int(entry.get("closed_at")):
+            ticks = (entry["gone_ticks"] if is_int(entry.get("gone_ticks")) else 0) + 1
+            entry["gone_ticks"] = ticks
+    return c, ticks
+
+
+def clear_gone(chain: dict, session_id: str) -> dict:
+    """The session is listed again: the count of consecutive absent ticks starts over."""
     c = copy.deepcopy(chain)
     for entry in c["sessions"]:
         if entry.get("session_id") == session_id:
-            entry["closed_at"] = now
+            entry.pop("gone_ticks", None)
     return c
 
 
@@ -2891,7 +4480,10 @@ def confirm_launch(chain: dict, short_id: str | None, now: int, session_id: str 
     intent = c.get("intent")
     if not isinstance(intent, dict) or intent.get("phase") not in ("launching", "launched"):
         return c
-    c["launches"].append(now)
+    if not (intent.get("on_launch") or {}).get("probe"):
+        c["launches"].append(now)  # a probe of an unknown reset is no launch: it never uses up the launch limits
+    c.pop("exit_wait", None)  # a committed launch or resume ends the wait for a stopped session's exit
+    c.pop("pending_repair", None)  # the repair launch is confirmed: it is carried by the session now
     if intent["kind"] == "launch":
         entry = {"stage": intent["stage"], "short_id": short_id, "session_id": session_id, "name": intent.get("name"),
                  "kind": "launch", "at": now}
@@ -2902,6 +4494,14 @@ def confirm_launch(chain: dict, short_id: str | None, now: int, session_id: str 
     for key in intent.get("pop_keys") or []:  # a user's `chain-resume` of a stopped stage: its retry keys end with the launch
         if key in ("retry", "recheck_stage"):
             c.pop(key, None)
+    if isinstance(intent.get("drop_repairs"), str) and isinstance(c.get("repairs"), dict):
+        c["repairs"].pop(intent["drop_repairs"], None)  # a confirmed `chain-resume`: the stage's repair count starts again
+        if not c["repairs"]:
+            del c["repairs"]
+    if intent.get("drop_held_repair") is True:
+        c.pop("held_repair", None)
+    if c.get("not_ready_key") == REPAIR_HELD_KEY:
+        c["not_ready_key"] = c["not_ready_since"] = None  # the repair (or any launch) started: nothing is held
     c["intent"] = None
     c["updated_at"] = max(now, c["updated_at"])
     return c
@@ -2929,21 +4529,43 @@ def fail_launch(chain: dict, error: str, now: int) -> dict:
         _give_back(c, intent)  # nothing started: the round and the commit mark are not spent
         if is_int(c.get("pr")):
             c["resume_to"] = "waiting-merge"
-    elif isinstance(intent, dict) and "retry" in (intent.get("on_launch") or {}):
-        _give_back(c, intent)  # a refused re-check never burns one; the `retry` and `recheck_stage` keys stay
+    elif isinstance(intent, dict) and ("retry" in (intent.get("on_launch") or {}) or "repair" in (intent.get("on_launch") or {})):
+        _give_back(c, intent)  # a refused re-check or repair never burns one; the `retry`, `recheck_stage` and `pending_repair` keys stay
     recheck = (intent.get("resume") or {}).get("recheck") if isinstance(intent, dict) else None
+    if isinstance(intent, dict) and isinstance(intent.get("from_usage"), dict) \
+            and isinstance((intent.get("resume") or {}).get("session_id"), str):
+        # a refused usage release (the stop failed): `chain-resume` takes the release path again, never a fresh launch
+        c["usage_cause"] = {"stage": intent["stage"], "session_id": intent["resume"]["session_id"], "at": now}
     c["intent"] = None
+    c.pop("exit_wait", None)  # a refused launch is a stop for the user: no automatic second try
     c["failures"].append({"at": now, "error": str(error)[:200], "kind": "launch"})
+    if isinstance(intent, dict) and _main_fixer_launch_over(c, intent, f"launch failed: {error}"):
+        c["state"], c["state_since"], c["reason"] = "main-watch", now, f"launch failed: {str(error)[:200]}"
+        c["intent"], c["link"] = None, intent.get("from_link") if isinstance(intent.get("from_link"), str) else c["link"]
+        c.pop("resume_to", None)  # never a way back to a PR watch
+        c["updated_at"] = max(now, c["updated_at"])
+        return c  # the main-branch watch ends as "fixer ended without a PR"; the user is not stopped
     c["state"], c["state_since"] = "needs-user", now
     c["reason"] = f"launch failed: {str(error)[:200]}"
+    if isinstance(intent, dict) and not limit_stop_problems(intent.get("from_limit_stop")):
+        # the failed launch was a resume of a limit stop: the stage wanted is still the one wanted, for this new stop
+        c["limit_stop"] = {**copy.deepcopy(intent["from_limit_stop"]), "since": now}
     if recheck in (*RETRY_CAUSES, RECHECK_REPORTED) and isinstance(intent.get("resume", {}).get("session_id"), str):
         # the conversation may already be stopped: `chain-resume` reopens it (and only while this stop is the current one)
         c["launch_recheck"] = {"stage": intent["stage"], "session_id": intent["resume"]["session_id"],
                                "recheck": recheck, "since": now}
     else:
         c.pop("launch_recheck", None)
+    _clear_repair_timer(c)
     c["updated_at"] = max(now, c["updated_at"])
     return c
+
+
+def _clear_repair_timer(c: dict) -> None:
+    """A launch that failed or has an unknown outcome ends the repair hour: a later fresh read starts it again, so it
+    never raises "could not be started for an hour" for an hour that ran before the failed try."""
+    if c.get("not_ready_key") == REPAIR_HELD_KEY:
+        c["not_ready_key"] = c["not_ready_since"] = None
 
 
 def abort_intent(chain: dict, why: str, now: int) -> dict:
@@ -2973,10 +4595,71 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
     c["reason"] = stopped if isinstance(stopped, str) else f"launch aborted: {why}"[:MAX_TEXT]
     if isinstance(intent.get("from_waiting_link"), str):
         c["waiting_link"] = intent["from_waiting_link"]  # the stop's own question is found again on a retry
+    if not limit_stop_problems(intent.get("from_limit_stop")):
+        c["limit_stop"] = copy.deepcopy(intent["from_limit_stop"])  # the launch the limit refused is still the one wanted
     c["last_hold"] = None
+    if isinstance(intent.get("from_usage"), dict):  # a release called off: the chain is still limited and the release still owed
+        c.update(copy.deepcopy(intent["from_usage"]))
     if isinstance(intent.get("from_resume_to"), str):
         c["resume_to"] = intent["from_resume_to"]
     c["updated_at"] = max(now, c["updated_at"])
+    return c
+
+
+def release_is_owed(chain: dict, now: int) -> bool:
+    """A usage-limited chain whose release slot has come and that is not refused by the idle guard: it is owed the next
+    free place, so no other chain's launch takes it first (a fresh `starting` chain never jumps a released one)."""
+    reset, release = chain.get("usage_reset_at"), chain.get("usage_release_at")
+    return chain.get("state") == "usage-limited" and is_int(reset) and chain.get("usage_refused") is None \
+        and now >= max(reset + USAGE_HOLD, release if is_int(release) else 0)
+
+
+def usage_resumable(chain: object) -> bool:
+    """Does `chain-resume` take the usage release path for this chain: a held (usage-limited) chain, or a chain the usage
+    machinery stopped for the user (it saved the stage and session in `usage_cause`)?"""
+    if not isinstance(chain, dict):
+        return False
+    cause = chain.get("usage_cause")
+    return chain.get("state") == "usage-limited" or (
+        chain.get("state") in ("needs-user", "blocked") and isinstance(cause, dict) and isinstance(cause.get("stage"), str)
+        and isinstance(cause.get("session_id"), str))
+
+
+def user_usage_release(chain: dict, now: int, release_at: int) -> Decision:
+    """`chain-resume` on a held chain or a usage stop: the hold is over for this chain, and its release (stop a still
+    listed session, resume the same conversation) is due at `release_at` (the caller spreads the episode's chains 90 s
+    apart). A hold the user ended does not count toward the 3 per day; a usage stop starts the count again. The tick does
+    the stop and the resume; nothing is launched here, so never a fresh session."""
+    x = _Ctx(chain, {}, now, {})
+    c = x.c
+    cause = c.pop("usage_cause", None)
+    if c["state"] == "usage-limited":
+        if c.get("usage_holds"):
+            c["usage_holds"] = c["usage_holds"][:-1]
+    else:
+        c["usage_holds"] = []
+        c["link"] = cause["stage"]
+        c["usage_hit_at"] = cause.get("at") if is_int(cause.get("at")) else now
+        c["held_state"] = "running"
+        x.set_state("usage-limited", "resumed by the user: the limited session is resumed")
+    reset = c.get("usage_reset_at")  # the user ended the hold: the reset no longer decides when the release is due
+    c["usage_reset_at"] = min(reset, now - USAGE_HOLD) if is_int(reset) else now - USAGE_HOLD
+    c["usage_release_at"] = release_at
+    c.pop("usage_refused", None)
+    x.event("usage-user-release", release_at=release_at)
+    x.d.message = f"the limited session of {c['plan']} is resumed after {max(release_at - now, 0)} s"
+    return _done(x)
+
+
+def usage_release_refused(chain: dict, why: str, now: int) -> dict:
+    """The idle guard refused a usage release (the session is open in a terminal, waiting, working or has background
+    work): the release stays owed and is asked for again each tick. The first refusal starts the window `_usage_limited`
+    gives up after (`usage_refused`); a later one keeps its clock and only refreshes the text."""
+    c = abort_intent(chain, why, now)
+    if c["state"] == "usage-limited":
+        refused = c.get("usage_refused")
+        since = refused["since"] if isinstance(refused, dict) and is_int(refused.get("since")) else now
+        c["usage_refused"] = {"since": since, "why": _public(why, 120)}
     return c
 
 
@@ -3003,10 +4686,23 @@ def _give_back(c: dict, intent: dict) -> None:
                 del c["resumes"][stage]
         elif counter == "clear_usage":
             c["usage_released"] = True
+        elif counter == "main_run" and isinstance(c.get("main_run"), dict):
+            c["main_run"].update(fixer_launched=False, run=None, owed=amount)  # the fixer never started: still owed
+        elif counter == "probe":
+            c.pop("usage_probe", None)  # the try never happened: it is not counted and the chain is limited as before
         elif counter == "retry" and is_int(amount) and isinstance(c.get("retry"), dict):
             c["retry"]["count"] = max(0, c["retry"]["count"] - amount)  # the key stays; only the charge goes back
         elif counter == "mark" and isinstance(amount, str):
             _marks(c).pop(amount, None)
+        elif counter == "repair":
+            given = intent.get("from_repair")  # the entry as it was before the charge; None: there was none
+            if isinstance(given, dict) and isinstance(given.get("stage"), str):
+                if isinstance(given.get("entry"), dict):
+                    c.setdefault("repairs", {})[given["stage"]] = copy.deepcopy(given["entry"])
+                elif isinstance(c.get("repairs"), dict):
+                    c["repairs"].pop(given["stage"], None)
+                    if not c["repairs"]:
+                        del c["repairs"]
         elif counter == "behind" and isinstance(amount, str) and c["behind"].get(amount, 0) > 0:
             c["behind"][amount] -= 1
             if c["behind"][amount] <= 0:
@@ -3037,9 +4733,16 @@ def unknown_launch(chain: dict, error: str, now: int, short_id: str | None = Non
     intent = c.get("intent")
     if isinstance(intent, dict) and isinstance(short_id, str) and intent.get("kind") == "launch":
         intent["phase"], intent["short_id"] = "launched", short_id
+    c.pop("exit_wait", None)
     c["failures"].append({"at": now, "error": str(error)[:200], "kind": "launch"})
+    if isinstance(intent, dict) and _main_fixer_launch_over(c, intent, f"launch outcome unknown: {error}"):
+        c["state"], c["state_since"] = "main-watch", now  # the watch ends at the next pass; the intent keeps the session found
+        c["reason"] = f"main-branch fixer launch outcome unknown: {str(error)[:200]}"
+        c["updated_at"] = max(now, c["updated_at"])
+        return c
     c["state"], c["state_since"] = "needs-user", now
     c["reason"] = f"launch outcome unknown, check for a running session: {str(error)[:200]}"
+    _clear_repair_timer(c)
     c["updated_at"] = max(now, c["updated_at"])
     return c
 
@@ -3062,8 +4765,11 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, f"nothing to resume in state {state}", f"chain is {state}; nothing to resume")
     x = _Ctx(chain, obs, now, config)
     c = x.c
+    c.pop("exit_wait", None)  # the user's own resume replaces the chain's waiting one (a refusal returns the chain unchanged)
     grant_allowance(c, obs, now)
     x.d.observation = "user-resume"
+    if isinstance(c.get("pending_repair"), dict) and c.get("intent") is None:
+        return _resume_pending_repair(x, chain, state)  # an admitted `push-again` that never launched: launch it now
     fixer_stop = c.get("link") == "pr-review-fixer" and is_int(c.get("pr")) and not c["was_shadow"]
     if c.get("resume_to") == "waiting-merge" or fixer_stop:
         # a fixer round that stopped for any reason (also a failed or unknown launch) goes back to watching the PR; an
@@ -3089,7 +4795,11 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         done = _resume_after_merge_count(x, chain)
         if done is not None:
             return done
-    c["link"] = stage
+    stopped = None if after_merge else _fresh_limit_stop(x)
+    if stopped is None:
+        c["link"] = stage
+    else:  # a launch limit stopped the chain: the stage its ready record asked for is the one this resume is about
+        stage = stopped["stage"]
     if c["was_shadow"]:
         kind, rec, _why = _verdict(x, stage, any_session=True, since=c["link_since"])
         if kind == "current" and rec is not None:  # a newer current record for the waited-on link is the result
@@ -3137,6 +4847,8 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, "a newer record of this stage cannot be read",
                         f"a record of {stage} written after the chain stopped cannot be used ({_public(_why, 100)}); "
                         f"check it, then run {stage_command(chain, stage)} yourself")
+    if stopped is not None:
+        return _resume_limit_stop(x, chain, state, stopped)
     if state == "waiting-retry":
         retry = chain["retry"]
         again = (retry["stage"], retry["session_id"], retry["cause"])
@@ -3146,6 +4858,8 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         done = _resume_recheck(x, chain, state, again)
         if done is not None:
             return done
+    elif fresh_push_cause(chain) is not None:
+        x.event("resume-fresh-push", cause=fresh_push_cause(chain))  # a push that named its cause: a fresh git-push, below
     elif decision_stage(chain) is not None and _open_session(session_mode(x.obs.get("session_facts")),
                                                              x.obs.get("session_facts")):
         return _refused(chain, "the stage asked for a decision", _answer_in_chat(chain, decision_stage(chain)))
@@ -3183,6 +4897,63 @@ def user_resume(chain: object, obs: object, now: int, config: object) -> Decisio
         return _refused(chain, x.d.held, f"held: {x.d.held}")
     if after_merge and c["state"] in ("needs-user", "blocked"):
         c["after_merge"].pop("answered_at", None)  # nothing was started: the answer is not spent
+    return _done(x)
+
+
+def _resume_pending_repair(x: _Ctx, chain: dict, state: str) -> Decision:
+    """`chain-resume` on a chain whose `push-again` was admitted (`pending_repair`) but never launched (a stop came
+    between): the user saying go on launches that repair, charged as usual, from the saved folder and branch. The old
+    sessions must be idle (the repair is held otherwise, and the resume says so)."""
+    c, pending = x.c, x.c["pending_repair"]
+    ready, stops, _asking = _fresh_repair_wait(x)
+    if not ready:
+        return _refused(chain, "the session being repaired is not idle", "held: the session being repaired is not idle")
+    x.d.row_state = state
+    _request_repair(x, "push-again", "split-pr", pending["record_id"], None, _pending_info(pending), stops)
+    if x.d.held and not x.d.launches and c["state"] == state:
+        return _refused(chain, x.d.held, f"held: {x.d.held}")
+    return _done(x)
+
+
+def _fresh_limit_stop(x: _Ctx) -> dict | None:
+    """The chain's `limit_stop` when it is the stop this `chain-resume` is about and the record that asked for the launch
+    still holds: well formed, `since` equal to the stop's `state_since`, a trigger and record id named, no stage question
+    pending, and that very record still the current, unused one for the trigger (judged for any session: a session outside
+    the chain may have written it). None otherwise: the stopped stage is resumed as it always was (fail closed)."""
+    c = x.c
+    found = c.get("limit_stop")
+    if limit_stop_problems(found) or found["since"] != c["state_since"] or x.from_waiting_link is not None \
+            or found["trigger"] is None or not isinstance(found["record_id"], str):
+        return None
+    kind, rec, _why = _verdict(x, found["trigger"], any_session=True, since=0)
+    if kind != "current" or rec is None or rec["record_id"] != found["record_id"] or rec["record_id"] in c["used"]:
+        return None
+    return found
+
+
+def _resume_limit_stop(x: _Ctx, chain: dict, state: str, stopped: dict) -> Decision:
+    """`chain-resume` after a launch limit: the stage the still-current record asked for is launched, with the guards the
+    chain's own launch of it would have had. A held resume leaves the chain (and its `limit_stop`) as it was."""
+    c = x.c
+    stage, trigger = stopped["stage"], stopped["trigger"]
+    rec = _verdict(x, trigger, any_session=True, since=0)[1]
+    if stage == "plan-reviewer" and x.obs.get("plan_ok") is not True:
+        return _refused(chain, "the plan is no longer open and parseable",
+                        f"cannot launch {stage}: the plan is not open and parseable; run {stage_command(chain, stage)} yourself")
+    if rec is None:
+        return _refused(chain, "the record that authorizes this stage is no longer current",
+                        f"cannot relaunch {stage}; run {stage_command(chain, stage)} yourself")
+    if stage == "git-push" and trigger == "run-plan":
+        if not _pushable(rec) or _push_exists(x, rec):  # never unapproved UI work or a second push
+            return _refused(chain, "the chain does not push this branch",
+                            f"the push is yours: run {stage_command(chain, stage)} yourself")
+        _remember_approval(c, rec)
+    x.d.row_state = state
+    x.event("resume-after-limit", stage=stage, record=rec["record_id"], limit=stopped["kind"])
+    x.request("user-resume", "launch", stage, rec["record_id"], trigger=trigger, on_launch=stopped["on_launch"] or None,
+              reuse=True)
+    if x.d.held and not x.d.launches and c["state"] == state:
+        return _refused(chain, x.d.held, f"held: {x.d.held}")
     return _done(x)
 
 

@@ -86,6 +86,7 @@ Run the repo's **Build** command (from its `## Claude Config` → Commands → B
   - The repo's **UI tests** make target (from its Commands table) scoped to the relevant marker/tag `MARKER_NAME`; report the pass/fail counts and, on failure, each failing test name and error.
   - For a specific test file: the repo's single-file test target (for example `test-file f=<path>`).
 - **Use the repo's UI tests command as declared in the Commands table** — for some stacks this deliberately runs against pre-built assets rather than a dev server, so prefer whatever "built" UI target the repo specifies.
+- Stop any dev server you started for a UI check (the repo's `make dev-web-stop`-style Commands target) before the stage ends; the chain watcher stops a closed session's leftovers only as a backstop.
 - Scope UI runs to the repo's own UI test markers/tags (as declared in its test config / Commands conventions) — do not assume any particular marker set.
 
 #### For Unit / Integration Tests:
@@ -109,15 +110,16 @@ Run with `run-suite.sh`:
 #### Tick the Step's Body Boxes:
 - Tick every `- [ ]` under the completed step's `### N.` heading to `- [x]` (the body boxes are the only progress record; do not create or update a `## Progress Tracking` section).
 - Leave boxes marked `(post-merge)` / `(manual, post-merge)` or `[~]` as they are; they are completed by reconcile, a human, or deferral.
+- **Never tick a box whose work is unwritten.** Planned tests or behaviour not done are done now, or the box stays open as `- [ ] ... (gap: <what is left>)` and the step is not complete. Work that is impossible or pointless becomes `- [~] ... (not possible: <reason>)` or `(not needed: <reason>)`; the reason is never empty. Before `finished: true`, run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> box-check` beside `plan-status.sh --verify`; exit 8 lists a ticked gap or bad marker to fix, or an invalid one_pr key (ask the user; never remove it). The shared rule for stopping is `~/code/.claude/stage-stopping.md`.
 - **Never turn a check you could make into a manual box.** Run it (local stack, Playwright, emulator, the repo's test harness) before the step is done. When the step already carries a `(manual ...)` box that you can check before the merge, check it and tick it with the result. A screen-reader listening pass never keeps a step or the plan open: do the automated half and tick the box on that.
 - **A check only the PR's CI can make never keeps a step or the plan open.** When a `Must be true:` item or a plain box can only be proven by the PR's own CI run ("confirmed on the PR's first CI run") and everything provable locally is proven, write it under the step as `- [ ] (post-merge) [ci: <exact CI step name>] <the item>`, replacing the plain box or list item, and leave it unticked. Then set the Finished Flag as usual: the open box records honestly what is not yet confirmed. Only for a check that needs GitHub; anything you could run here is run here.
 
 #### Update the Finished Flag:
-- If all steps are complete, first run `~/code/.claude/scripts/plan-status.sh <repo>/<plan-name> --verify`; on exit 5 STOP and report the unticked boxes it prints. Otherwise set `finished: true` under the plan's `## Status` heading (never in frontmatter).
+- If all steps are complete, first run `~/code/.claude/scripts/plan-status.sh <repo>/<plan-name> --verify`; on exit 5 STOP and report the unticked boxes it prints. Also run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> box-check` and fix every `gap:`/`marker:` line it prints (exit 8), or an invalid one_pr key (ask the user; never remove it). Otherwise set `finished: true` under the plan's `## Status` heading (never in frontmatter).
 
 #### Stamp the Step Done:
 - Right after the Finished Flag edit (the last plan Edit in this step, so no Edit follows a plan-mark rewrite; plan-mark resolves the plan in `open/` or `completed/`, so ordering against "Move the Finished Topic" is safe), run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> done <N>`. If a verify failure stopped you before the Finished Flag, do not stamp `done`.
-- Same non-blocking handling as the start stamp: a stamp failure does not block; exit 6 retried once, exits 5 and 3 reported without retry, any other non-zero reported, then continue. Plan mode only.
+- Same non-blocking handling as the start stamp: a stamp failure does not block; exit 6 retried once, exits 5 and 3 reported without retry, any other non-zero reported, then continue. Plan mode only. **Exception: `done N` exit 8 is not a stamp failure and blocks:** write the missing work, or leave the step open with the box marked `(gap: ...)`, before continuing; never report it and pass over it.
 
 #### Reconcile the Master Plan:
 - After a sub-plan finishes, run `~/code/.claude/scripts/plan-lifecycle.sh reconcile <repo-dir> <topic>` (its edits are covered by the end-of-step stronghold sync). Exit 1 (no master step in the topic), exit 4 and exit 6 (a plan file was locked and skipped; rerun-safe, a later reconcile converges) are non-fatal: note them in the report and continue.
@@ -346,6 +348,7 @@ If the fix subagent reports `VALIDATION: FAIL` or has `UNRESOLVED` items, the ma
 - **Follow existing patterns**: Read code before making changes
 - **Clean up**: Remove debug artifacts (debug logging, global leaks, debug hacks) per the repo's CLAUDE.md
 - **Investigate every test failure** — never dismiss a failure as "pre-existing" or "flaky" because the test file wasn't modified on this branch. Current changes can break tests indirectly (shared fixtures, CSS/selector changes, templates, timing, imports). For each failure: read the traceback, check if branch changes could affect the failing path, and either fix it or confirm it's unrelated by rerunning in isolation 2-3 times. Include this rule in all subagent prompts that run or evaluate tests.
+- **Test fixtures**: build a token-shaped value at run time from parts (a prefix plus a generated tail); never commit a literal (the pre-commit hook refuses it).
 
 ## Sync to Stronghold (final step — always run)
 

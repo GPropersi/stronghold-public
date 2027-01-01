@@ -54,7 +54,7 @@ Judge only from the DD text. A guardrail trips only when the DD text itself stat
 
 ## Always ask (measured too unreliable to automate)
 
-Spec-gap (R2, 94% overall but 86% clean), precedent (R3, 70% clean), docs-drift (R4, 83%), hints (R7, 80% clean), keep-minor-nit (R10, 83%), plus: reviewer conflicts, scope expansion, anything with two or more fixes that each close the gap without a MARKER or a stated consequence downside, and every DD no rule fires on.
+Spec-gap (R2, 94% overall but 86% clean), precedent (R3, 70% clean), docs-drift (R4, 83%), hints (R7, 80% clean), keep-minor-nit (R10, 83%), plus: reviewer conflicts, scope expansion, anything with two or more fixes that each close the gap without a MARKER or a stated consequence downside, and every DD no rule fires on. A one PR versus split decision (anything that writes `one_pr`) is always `ask` tier, whatever rule or `(Recommended)` marker would otherwise fire: the key may only come from the user.
 
 ## Calibration notes
 

@@ -18,7 +18,11 @@
 #
 # State: ~/.local/state/stronghold/land.lock (shared with stronghold-sync.sh), ~/.local/state/stage-chain/landing,
 # <git-common-dir>/stronghold-gate/landed-<gate_tree>-<sha7>.json (never overwritten), log /tmp/claude/stronghold-land-<sha7>.txt.
-# Exit: 0 landed | 1 push refused | 2 usage | 3 precondition | 4 could not run (lock, fetch, hook, pass wait, push timeout)
+# A docs-class main (notes, plans, changelog) is merged first; when that changes the gate tree the checks that can
+# read notes (lib/land_carry.py) rerun through the queue and record the carried pass, without the land lock.
+# Exit: 0 landed | 1 push refused | 2 usage | 3 precondition (a failed carry check included) | 4 could not run (lock,
+#       fetch, hook, pass wait, push timeout) | 75 a carry check is still queued (run `land` again)
+#       | 90 a carry check is too big alone under host memory pressure (STOP, check the host)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -26,11 +26,14 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Protocol
 
 import stage_chain
 import stage_chain_background as background
+import stage_chain_limit as limit_reader
+import stage_chain_userturn as userturn
 import stage_chain_world as world
 import stage_result
 
@@ -48,6 +51,9 @@ LAUNCH_SETTINGS = '{"worktree": {"bgIsolation": "none"}}'
 RESUMABLE_STATES = ("stopped", "failed", "done", "working", "blocked")  # working/blocked only with a dead pid
 BACKGROUNDED = re.compile(r"backgrounded\s*[·.]\s*([0-9a-f]{8})\b")
 COPY_NOTE = re.compile(r"started a copy|keeps its own saved options", re.IGNORECASE)
+# The id `claude --resume` prints after a copy ("... so this started a copy as 4b5db929."): 8 hex characters or a full uuid.
+COPY_ID = re.compile(r"\bcopy as ([0-9a-f]{8}(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?)(?![0-9a-zA-Z-])")
+RESUME_LOG_CHARS = 500  # how much of a resume call's output the log keeps, rc 0 included
 ANSI = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 SHORT_ID = re.compile(r"^[0-9a-f]{8}$")
@@ -78,8 +84,24 @@ class LaunchCalledOff(LaunchRefused):
     called off without a failure, never counted toward the breaker."""
 
 
+class StoppedNotResumed(LaunchCalledOff):
+    """A session this call stopped was not resumed: its process did not exit in time, it did not read stopped in time, the
+    sessions could not be listed, or the tick's deadline hit. Nothing was resumed, so nothing failed: the caller keeps a
+    "stopped by the chain for a resume" marker (`exit_wait`) and asks for the same resume again on a later tick."""
+
+
 class AdapterError(Exception):
     """The call may have had an effect (or failed in a way that cannot be told); the outcome is unknown."""
+
+
+class ResumeCopied(AdapterError):
+    """`claude --resume` started a copy twice (the original was resumed by neither call). Every copy whose id was read was
+    stopped; `short_ids` names them."""
+
+    def __init__(self, short_ids: list[str]) -> None:
+        super().__init__("claude --resume started a copy of the session twice; both copies were stopped: "
+                         + ", ".join(short_ids))
+        self.short_ids = list(short_ids)
 
 
 class LaunchUnknown(AdapterError):
@@ -107,6 +129,9 @@ class Sessions(Protocol):
 
     def resume(self, session_id: str, prompt: str) -> None:
         """`claude --resume <sessionId> --bg "<prompt>"`: prompt only, no other flag."""
+
+    def resume_once(self, session_id: str, prompt: str) -> str:
+        """One resume call, its output text returned (a copy's note included): what `resume_handling_copies` runs, once or twice."""
 
     def stop(self, session_id: str) -> None:
         """`claude stop <id>`; the conversation is kept. A session that is not listed is already gone: no error."""
@@ -138,6 +163,12 @@ class Sessions(Protocol):
         """The user prompts found in the first and the last PROMPT bytes of the conversation file (masked, one line
         each, bounded in size, count and read time), [] when none, None when the file cannot be read in time."""
 
+    def user_turn_at(self, session_id: str, after: int) -> int | None:
+        """The epoch second of the newest prompt the user typed (or AskUserQuestion answer they gave) in this session after
+        it ended a turn that came at or after `after`; None when there is none or when it cannot be told (unreadable file,
+        a bad id, an entry that cannot be classified): unsure is never a user turn. Tool results, meta and injected
+        entries, task notifications, compaction summaries, subagent messages and chain-sent prompts never count."""
+
 
 ENDED_STATES = ("stopped", "failed", "done")  # the non-working members of RESUMABLE_STATES
 LIVE_CHECKED_STATES = ("working", "blocked")  # RESUMABLE_STATES members that count as ended only with a dead pid
@@ -166,6 +197,11 @@ def _entry_ended(entry: dict) -> bool:
     return state in ENDED_STATES
 
 
+def listed_gone(entry: dict) -> bool:
+    """A session the watcher counts as gone (`stage_chain_cli._close_one`): stopped, or done with no process."""
+    return entry.get("state") == "stopped" or (entry.get("state") == "done" and entry.get("pid") is None)
+
+
 def waiting_session_gone(chain: dict, listing: list | None) -> bool | None:
     """`session_ended` for the session a chain stopped by its stage's question is waiting on; None when it waits on none."""
     waiting = stage_chain.waiting_session(chain)
@@ -174,16 +210,42 @@ def waiting_session_gone(chain: dict, listing: list | None) -> bool | None:
 
 STOP_WAIT = 10.0  # seconds a stopped session gets to read stopped before nothing is resumed
 STOP_POLL = 2.0
+EXIT_WAIT = 15.0  # seconds a stopped session's process gets to leave /proc before nothing is resumed (a copy's too)
+EXIT_POLL = 0.5
+SETTLE_DELAY = 3.0  # the wait after a stop when the listing showed no pid (probe 2026-12-30: research/resume-probe.md)
 
 
-def _idle_entry(entry: dict) -> bool:
-    """A listed live session that is waiting for nothing: state `blocked`, not busy, not waiting, no `waitingFor`."""
-    return entry.get("state") == "blocked" and entry.get("status") not in ("busy", "waiting") and not entry.get("waitingFor")
+def idle_entry(entry: dict, quiet: bool = False) -> bool:
+    """A listed live session that is waiting for nothing: not busy, not waiting, no `waitingFor`, and labelled `blocked` or
+    `done`, or (`quiet`: its transcript has been silent for CLOSE_AFTER_WORKING) `working` with status `idle`.
+    Authoritative: `stage_chain._owned_session_idle` and `stage_chain.session_idle` mirror it, and
+    `IdleRuleAgreementTests` fails when they drift."""
+    if entry.get("status") in ("busy", "waiting") or entry.get("waitingFor"):
+        return False
+    return entry.get("state") in ("blocked", "done") or (quiet and entry.get("state") == "working" and entry.get("status") == "idle")
 
 
-def _read_idle(adapter: Sessions, session_id: str) -> dict | None:
-    """The one listed entry of `session_id` when it is a live, idle background session with no live background work
-    (`found` True and `live` 0; `found` None is unknown, never idle); None for a session with no live pid. Raises
+def _quiet_working(adapter: Sessions, entry: dict) -> bool:
+    """Has a session labelled `working` with status `idle` been quiet (`progress_at`) for CLOSE_AFTER_WORKING? Unknown: no."""
+    if entry.get("state") != "working" or entry.get("status") != "idle":
+        return False
+    try:
+        progress = adapter.progress_at(entry["sessionId"])
+    except Exception:  # noqa: BLE001 - unknown progress is never quiet
+        return False
+    return isinstance(progress, (int, float)) and not isinstance(progress, bool) \
+        and time.time() - progress >= stage_chain.CLOSE_AFTER_WORKING
+
+
+def _listed_pid(entry: dict) -> int | None:
+    pid = entry.get("pid")
+    return pid if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 else None
+
+
+def _read_idle(adapter: Sessions, session_id: str) -> tuple[dict | None, int | None]:
+    """(entry, pid): the one listed entry of `session_id` when it is a live, idle background session with no live
+    background work (`found` True and `live` 0; `found` None is unknown, never idle), and the pid the listing showed
+    (read before any stop; None when it showed none). The entry is None for a session with no live pid. Raises
     `LaunchCalledOff` for every reading that no longer permits a stop: this is the last guard before `claude stop`."""
     try:
         listed = adapter.list()
@@ -195,11 +257,12 @@ def _read_idle(adapter: Sessions, session_id: str) -> dict | None:
     if len(entries) != 1:
         raise LaunchCalledOff("the session is listed more than once")
     entry = entries[0]
+    pid = _listed_pid(entry)
     if not world.pid_alive(entry.get("pid")):
-        return None  # nothing runs: a plain resume (which re-checks the state itself)
+        return None, pid  # nothing runs: a plain resume (which re-checks the state itself)
     if entry.get("kind") != "background":
         raise LaunchCalledOff("the session is open in a terminal, not a background session")
-    if not _idle_entry(entry):
+    if not idle_entry(entry, _quiet_working(adapter, entry)):
         raise LaunchCalledOff("the session is working or waiting on a question")
     try:
         work = adapter.background_work(session_id)
@@ -209,19 +272,70 @@ def _read_idle(adapter: Sessions, session_id: str) -> dict | None:
         raise LaunchCalledOff("its background work could not be read")
     if work.get("live") != 0:
         raise LaunchCalledOff("the session has live background work")
-    return entry
+    return entry, pid
+
+
+def wait_for_exit(pid: int | None, deadline: float | None = None, wait: float | None = None, poll: float | None = None,
+                  settle: float | None = None, alive: Callable[[object], bool] = world.pid_alive) -> str | None:
+    """Wait until the process `pid` (read from the listing before the stop) has left /proc, bounded by `wait` and never
+    past `deadline`. With no pid known (the listing showed none) the wait is the fixed `settle` delay. Returns None when
+    the process is gone, else why it is not. The defaults are EXIT_WAIT, EXIT_POLL and SETTLE_DELAY, read at call time."""
+    wait = EXIT_WAIT if wait is None else wait
+    poll = EXIT_POLL if poll is None else poll
+    settle = SETTLE_DELAY if settle is None else settle
+    limit = time.monotonic() + (wait if pid is not None else settle)
+    if deadline is not None:
+        limit = min(limit, deadline)
+    if pid is None:
+        pause = limit - time.monotonic()
+        if pause > 0:
+            time.sleep(pause)
+        if deadline is not None and time.monotonic() >= deadline:
+            return "the tick's time ran out while the stopped session settled"
+        return None
+    while alive(pid):
+        if time.monotonic() + poll > limit:
+            return f"the stopped session's process {pid} did not exit in time"
+        time.sleep(poll)
+    return None
+
+
+def _wait_until_stopped(adapter: Sessions, session_id: str, deadline: float | None, wait: float, poll: float,
+                        error_type: type[Exception], what: str) -> None:
+    """Poll the listing until the stopped session reads ended (or is no longer listed), for at most `wait` seconds and
+    never past `deadline`. A listing that cannot be read, or a session that does not read stopped in time, raises
+    `error_type` with `what` (what happened to the session so far) in the message."""
+    limit = time.monotonic() + wait
+    if deadline is not None:
+        limit = min(limit, deadline)
+    while True:
+        try:
+            listed = adapter.list()
+            ended = session_ended(listed, session_id) is True \
+                or not any(isinstance(e, dict) and e.get("sessionId") == session_id for e in listed)
+        except Exception as exc:  # noqa: BLE001
+            raise error_type(f"{what}: the sessions could not be listed ({type(exc).__name__})") from exc
+        if ended:
+            return
+        if time.monotonic() + poll > limit:
+            raise error_type(f"{what}: it did not read stopped in time")
+        time.sleep(poll)
 
 
 def continue_session(adapter: Sessions, session_id: str, prompt: str, deadline: float | None = None,
-                     wait: float = STOP_WAIT, poll: float = STOP_POLL) -> None:
+                     wait: float = STOP_WAIT, poll: float = STOP_POLL, exit_wait: float | None = None,
+                     exit_poll: float | None = None, settle: float | None = None, alive: Callable[[object], bool] = world.pid_alive) -> None:
     """Ask an idle background session to check again. It re-reads the listing and the background work itself and trusts
     nothing decided earlier. A live idle session with no live work is stopped, given `wait` seconds to read stopped
-    (never past `deadline`), then resumed; a session with no live pid is resumed as it is.
+    (never past `deadline`), then until the pid the listing showed before the stop has left /proc (`exit_wait`; a fixed
+    `settle` delay when the listing showed none), then resumed; a session with no live pid is resumed as it is.
       precondition no longer holds -> LaunchCalledOff, before any stop (nothing changed);
-      stop failed, did not read stopped in time, or the deadline hit after the stop -> LaunchRefused ("stopped, not
-        resumed": nothing was resumed, so `chain-resume` may reopen it);
+      stop failed -> LaunchRefused (nothing was resumed);
+      did not read stopped in time, the process did not exit in time, the sessions could not be listed after the stop, or
+        the deadline hit after the stop -> StoppedNotResumed (a LaunchCalledOff: stopped by this call, never resumed, so a
+        later tick asks for the same resume again);
       `resume` refused for certain -> LaunchRefused as it is; any other `resume` error propagates (it MAY have started)."""
-    entry = _read_idle(adapter, session_id)
+    entry, pid = _read_idle(adapter, session_id)
     if entry is not None:
         if deadline is not None and time.monotonic() >= deadline:
             raise LaunchCalledOff("too little of this tick is left to stop and resume the session")
@@ -229,23 +343,78 @@ def continue_session(adapter: Sessions, session_id: str, prompt: str, deadline: 
             adapter.stop(session_id)
         except Exception as exc:  # noqa: BLE001 - a failed stop resumes nothing
             raise LaunchRefused(f"the session could not be stopped, nothing was resumed ({type(exc).__name__}: {exc})") from exc
-        limit = time.monotonic() + wait
-        if deadline is not None:
-            limit = min(limit, deadline)
-        while True:
-            try:
-                listed = adapter.list()
-                ended = session_ended(listed, session_id) is True \
-                    or not any(isinstance(e, dict) and e.get("sessionId") == session_id for e in listed)
-            except Exception as exc:  # noqa: BLE001
-                raise LaunchRefused(f"the session was stopped but not resumed: the sessions could not be listed "
-                                    f"({type(exc).__name__})") from exc
-            if ended:
-                break
-            if time.monotonic() + poll > limit:
-                raise LaunchRefused("the session was stopped but not resumed: it did not read stopped in time")
-            time.sleep(poll)
+        _wait_until_stopped(adapter, session_id, deadline, wait, poll, StoppedNotResumed,
+                            "the session was stopped but not resumed")
+        gone = wait_for_exit(pid, deadline, exit_wait, exit_poll, settle, alive)
+        if gone is not None:
+            raise StoppedNotResumed(f"the session was stopped but not resumed: {gone}")
     adapter.resume(session_id, prompt)
+
+
+def stop_idle(adapter: Sessions, session_id: str, deadline: float | None = None, wait: float = STOP_WAIT,
+              poll: float = STOP_POLL, exit_wait: float | None = None, exit_poll: float | None = None,
+              settle: float | None = None, alive: Callable[[object], bool] = world.pid_alive) -> None:
+    """Stop one idle chain session before a repair starts a fresh one (never resumed). The same last guard as
+    `continue_session` (`_read_idle`): a live session that is not idle, is in a terminal, has live background work or
+    cannot be read is never stopped (LaunchCalledOff, nothing changed). A session with no live process, or one that is no
+    longer listed, is already stopped. A stop that fails is a LaunchRefused; one that does not read stopped, or whose process
+    does not leave /proc, in time is a LaunchCalledOff (a later tick asks again)."""
+    try:
+        entry, pid = _read_idle(adapter, session_id)
+    except LaunchCalledOff:
+        raise  # the guard says no (a race, not a failure): nothing is stopped, the caller tries again later
+    except LaunchRefused:
+        return  # no longer listed: nothing runs
+    if entry is None:
+        return
+    if deadline is not None and time.monotonic() >= deadline:
+        raise LaunchCalledOff("too little of this tick is left to stop the old session")
+    try:
+        adapter.stop(session_id)
+    except Exception as exc:  # noqa: BLE001
+        raise LaunchRefused(f"the old session could not be stopped, nothing was started ({type(exc).__name__}: {exc})") from exc
+    _wait_until_stopped(adapter, session_id, deadline, wait, poll, LaunchCalledOff, "the old session was stopped")
+    gone = wait_for_exit(pid, deadline, exit_wait, exit_poll, settle, alive)
+    if gone is not None:
+        raise LaunchCalledOff(f"the old session was stopped but did not exit: {gone}")
+
+
+def stop_copy(adapter: Sessions, short_id: str, wait: float | None = None, poll: float | None = None,
+              alive: Callable[[object], bool] = world.pid_alive) -> None:
+    """Stop the copy `claude --resume` started (its id read from the call's output) and wait until its process is gone.
+    A copy that is not listed is already gone. Any failure raises `AdapterError` naming the copy: its state is unknown."""
+    wait = EXIT_WAIT if wait is None else wait
+    poll = EXIT_POLL if poll is None else poll
+    try:
+        before = [e for e in adapter.list() if isinstance(e, dict) and str(e.get("sessionId", "")).startswith(short_id[:8])]
+        pids = [pid for pid in (_listed_pid(e) for e in before) if pid is not None]
+        adapter.stop(short_id)
+    except Exception as exc:  # noqa: BLE001
+        raise AdapterError(f"the copy {short_id} could not be stopped ({type(exc).__name__}: {exc})") from exc
+    limit = time.monotonic() + wait
+    while any(alive(pid) for pid in pids):
+        if time.monotonic() + poll > limit:
+            raise AdapterError(f"the copy {short_id} was stopped but its process did not exit in time")
+        time.sleep(poll)
+
+
+def resume_handling_copies(adapter: Sessions, session_id: str, prompt: str, wait: float | None = None,
+                           poll: float | None = None, alive: Callable[[object], bool] = world.pid_alive) -> None:
+    """Run `adapter.resume_once(session_id, prompt)` (one resume; returns its output text) and handle a copy. A copy whose id is printed is stopped, its
+    exit awaited, and the original resumed once more; a second copy is stopped too and raises `ResumeCopied`. A copy note
+    with no parseable id raises `AdapterError` and stops nothing (an id is never guessed)."""
+    copied: list[str] = []
+    for _attempt in range(2):
+        text = adapter.resume_once(session_id, prompt)
+        if not COPY_NOTE.search(text):
+            return
+        ids = sorted(set(COPY_ID.findall(text)))
+        if len(ids) != 1:
+            raise AdapterError("claude --resume started a copy of the session instead of continuing it "
+                               "(its id could not be read, so nothing was stopped)")
+        copied.append(ids[0])
+        stop_copy(adapter, ids[0], wait, poll, alive)
+    raise ResumeCopied(copied)
 
 
 def timeout_for(default: int) -> float:
@@ -471,6 +640,7 @@ class RealSessions:
         self._claude = claude
         self.projects_dir = projects_dir or Path.home() / ".claude" / "projects"
         self.cache_dir = cache_dir  # where background scan state is kept; None: the watcher's state folder
+        self.shapes_path: Path | None = None  # the limit-shape record; None: `limit-shapes.jsonl` in the state folder
         self.last_background_bytes = 0
         self.journal: list[dict] = []
         self._env: dict | None = None
@@ -545,16 +715,23 @@ class RealSessions:
                 err_sink.seek(0)
                 err_text = ANSI.sub("", err_sink.read(MAX_OUTPUT).decode("utf-8", errors="replace"))
         seconds = round(time.monotonic() - started, 2)
-        self._log(verb, rc, seconds, timed_out, (err_text if split_stderr and spawned else "") or text[:2000])
+        self._log(verb, rc, seconds, timed_out, (err_text if split_stderr and spawned else "") or text[:2000],
+                  keep_output=verb == "resume")
         return Outcome(spawned, rc, text, seconds, timed_out)
 
-    def _log(self, verb: str, rc: int | None, seconds: float, timed_out: bool, text: str) -> None:
+    def _log(self, verb: str, rc: int | None, seconds: float, timed_out: bool, text: str, keep_output: bool = False) -> None:
+        """`keep_output` (a resume): the call's output is logged masked and cut to RESUME_LOG_CHARS even for rc 0, so a
+        copy's id can be traced afterwards."""
         error = stage_result.mask(" ".join(text.split()))[:300] if (rc != 0 or timed_out) else ""
+        output = stage_result.mask(" ".join(text.split()))[:RESUME_LOG_CHARS] if keep_output else ""
         entry = {"event": "claude-call", "verb": verb, "rc": rc, "seconds": seconds, "timed_out": timed_out,
                  "error": error}
+        if keep_output:
+            entry["output"] = output
         self.journal.append(entry)
         stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        print(f"{stamp} stage-chain: claude {verb} rc={rc} dur={seconds}s timed_out={timed_out} err={error!r}",
+        shown = f" out={output!r}" if keep_output else ""
+        print(f"{stamp} stage-chain: claude {verb} rc={rc} dur={seconds}s timed_out={timed_out} err={error!r}{shown}",
               file=sys.stderr)
 
     # --- list
@@ -629,15 +806,6 @@ class RealSessions:
         return stage_result.mask(" ".join(text.split()))[:200]
 
     # --- resume
-    @staticmethod
-    def _predates_boot(entry: dict) -> bool:
-        """True when the listing's own start time is before this boot: no process of that session can exist, so a
-        `working` state with no pid is a leftover of a reboot, not a session that is only just starting."""
-        started, booted = entry.get("startedAt"), world.boot_time()
-        if not isinstance(started, int) or isinstance(started, bool) or booted is None or not 0 < started < 10 ** 14:
-            return False
-        return started / 1000 < booted - 5
-
     def resume(self, session_id: str, prompt: str) -> None:
         if not isinstance(session_id, str) or not world.SESSION_ID.match(session_id):
             raise LaunchRefused("resume needs a full session id")
@@ -657,17 +825,21 @@ class RealSessions:
         if state not in RESUMABLE_STATES:  # fail closed: an unknown state may be a running session
             raise LaunchRefused(f"session state {state!r} is not one a resume is allowed from")
         malformed = pid is not None and (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0)
-        if state in ("working", "blocked") and (malformed or world.pid_alive(pid)
-                                                or (pid is None and not self._predates_boot(entry))):
+        if world.pid_alive(pid):  # any state: a `stopped` or `done` entry whose process is still there is not ended
+            raise LaunchRefused("session may be running (its process is still alive): a resume would start a copy")
+        if state in ("working", "blocked") and (malformed or (pid is None and not world.entry_predates_boot(entry))):
             raise LaunchRefused("session may be running (live or not-yet-known pid): a resume would start a copy")
+        resume_handling_copies(self, session_id, prompt)
+
+    def resume_once(self, session_id: str, prompt: str) -> str:
+        """One `claude --resume <id> --bg <prompt>` call; its output (a copy's note included)."""
         out = self._run("resume", [self._binary(), "--resume", session_id, "--bg", prompt], timeout_for(CALL_TIMEOUT))
         if not out.spawned:
             raise LaunchRefused(f"claude could not be started: {out.text[:200]}")
         if out.timed_out or out.rc != 0:
             raise AdapterError(f"claude --resume failed (rc={out.rc}, timed_out={out.timed_out}): "
                                + self._brief(out.text))
-        if COPY_NOTE.search(out.text):
-            raise AdapterError("claude --resume started a copy of the session instead of continuing it")
+        return out.text
 
     # --- stop
     def stop(self, session_id: str) -> None:
@@ -743,26 +915,23 @@ class RealSessions:
         if path is None:
             return {"found": False, "last": None}
         try:
-            with path.open("rb") as handle:
-                size = handle.seek(0, os.SEEK_END)
-                handle.seek(max(0, size - TAIL_BYTES))
-                chunk = handle.read()
-                partial_first = size > TAIL_BYTES
+            entries = read_tail_entries(path)
         except OSError:
             return {"found": None, "last": None}
-        lines = chunk.split(b"\n")
-        if partial_first:
-            lines = lines[1:]  # the cut-off first line is not a whole entry
-        for raw in reversed(lines):
-            if not raw.strip():
-                continue
-            try:
-                entry = json.loads(raw)
-            except ValueError:
-                continue  # a half-written last line: the entry before it is the last complete one
-            if isinstance(entry, dict):
-                return {"found": True, "last": entry_summary(entry)}
-        return {"found": True, "last": None}
+        if not entries:
+            return {"found": True, "last": None}
+        last = entry_summary(entries[-1])
+        extra: list[dict] = []
+        try:
+            for sub in sorted((path.parent / session_id / "subagents").glob("*.jsonl"))[:SUBAGENT_FILES_MAX]:
+                extra += read_tail_entries(sub)
+        except OSError:
+            pass  # an unreadable subagent file only narrows the scan to the main file
+        limit, last_reply_at = limit_reader.find_limit(limit_reader.order(entries, extra))
+        last["limit"] = limit
+        if limit is not None:
+            limit_reader.record_shape(self.shapes_path or stage_result.state_dir() / "limit-shapes.jsonl", session_id, last, limit)
+        return {"found": True, "last": last, "last_reply_at": last_reply_at}
 
     def _transcript_path(self, session_id: str) -> Path | None:
         for project in self.projects_dir.iterdir():
@@ -862,6 +1031,17 @@ class RealSessions:
                             break
         return texts
 
+    def user_turn_at(self, session_id: str, after: int) -> int | None:
+        if not isinstance(session_id, str) or not world.SESSION_ID.match(session_id) or not isinstance(after, int):
+            return None
+        try:
+            path = self._transcript_path(session_id)
+            if path is None:
+                return None
+            return userturn.user_turn_at(userturn.read_since(path, after), after)
+        except (OSError, ValueError):
+            return None  # unreadable is unsure, and unsure is not a user turn
+
 
 class Prompts(list):
     """The user prompts read from a conversation file. `partial` is true when part of the conversation was not read (a
@@ -876,6 +1056,7 @@ PROMPT_CHARS = 400
 USER_PROMPT_CHARS = 20000  # per prompt, for matching only (the windows hold 128 KB at most)
 USER_PROMPTS_MAX = 60
 PROMPT_READ_BUDGET = 2.0  # seconds for one transcript
+SUBAGENT_FILES_MAX = 20  # subagent files scanned for a limit entry
 
 
 def _message_text(entry: dict) -> str | None:
@@ -898,9 +1079,29 @@ def short_text(value: object, limit: int) -> str:
     return text[:limit]
 
 
+def read_tail_entries(path: Path) -> list[dict]:
+    """The complete JSON entries in the last `TAIL_BYTES` of a conversation file, oldest first. A cut-off first line and
+    a half-written last line are skipped. Raises OSError when the file cannot be read."""
+    with path.open("rb") as handle:
+        size = handle.seek(0, os.SEEK_END)
+        handle.seek(max(0, size - TAIL_BYTES))
+        chunk = handle.read()
+    lines = chunk.split(b"\n")
+    if size > TAIL_BYTES:
+        lines = lines[1:]  # the cut-off first line is not a whole entry
+    return limit_reader.parse_lines(lines)
+
+
 def entry_summary(entry: dict) -> dict:
-    """{"type", "error"} of one transcript entry: `error` is None unless the entry carries an error (an `error` field
-    or `isApiErrorMessage`). A string error is kept as short masked text, a structured one is reduced to its `type`."""
+    """{"type", "error", "limit"} of one transcript entry: `error` is None unless the entry carries an error (an `error`
+    field or `isApiErrorMessage`). A string error is kept as short masked text, a structured one is reduced to its
+    `type`. `limit` is None here: only the backward scan in `transcript_info` finds a usage-limit stop."""
+    summary = _error_summary(entry)
+    summary["limit"] = None
+    return summary
+
+
+def _error_summary(entry: dict) -> dict:
     kind = short_text(entry.get("type", "?"), 40) or "?"
     error = entry.get("error")
     if isinstance(error, dict):
@@ -934,10 +1135,15 @@ class FakeSessions:
         self.prompt_lists: dict[str, list[str]] = {}  # session id -> user_prompts answer (default: the first prompt, if any)
         self.unreadable: set[str] = set()  # session ids whose transcript cannot be read (user_prompts -> None)
         self.partial: set[str] = set()  # session ids whose prompt_lists answer covers only part of the conversation
+        self.user_turns: dict[str, int] = {}  # session id -> the time of the user's newest turn (user_turn_at; default: none)
         self.fail_prepare: Exception | None = None  # makes prepare() raise (e.g. LaunchRefused)
         self.fail_attach: Exception | None = None  # makes attach_command() raise
         self.attach_argv: list[str] = ["claude", "attach"]  # attach_command() returns these plus the short id
         self.attach_env: dict = {}
+        self.copy_next = 0  # the next this many resume calls start a copy (a listed session) instead of waking the original
+        self.copy_has_id = True  # the copy note names the copy's id (False: a note with no id)
+        self.copies: list[str] = []  # the short ids of the copies started so far
+        self.stuck_pids: set[int] = set()  # pids whose process stays after a stop (the wait for exit never ends)
         self._counter = 0
 
     def prepare(self, refresh: bool = False) -> None:
@@ -973,20 +1179,40 @@ class FakeSessions:
         return short
 
     def resume(self, session_id: str, prompt: str) -> None:
+        resume_handling_copies(self, session_id, prompt, wait=0.05, poll=0.01, alive=self._alive)
+
+    def resume_once(self, session_id: str, prompt: str) -> str:
+        """One resume call: the output the real `claude` prints. With `copy_next` > 0 the call starts a listed copy and
+        prints the copy note with its id (`copy_has_id` False: a note with no id)."""
         self.calls.append(("resume", session_id, prompt))
         self._maybe_fail()
+        if self.copy_next <= 0:
+            return f"note: woke session {session_id[:8]} with its saved options (-n, --settings, --model)."
+        self.copy_next -= 1
+        self._counter += 1
+        short = f"c{self._counter:07x}"
+        self.sessions[short] = {"sessionId": f"{short}-0000-4000-8000-000000000000", "id": short, "kind": "background",
+                                "name": "copy", "state": "working", "pid": 3000 + self._counter, "copy_of": session_id}
+        self.copies.append(short)
+        if not self.copy_has_id:
+            return f"note: session {session_id[:8]} is already running in the background, so this started a copy."
+        return (f"note: session {session_id[:8]} is already running in the background, so this started a copy as "
+                f"{short}. `claude attach {session_id[:8]}` opens the original.")
+
+    def _alive(self, pid: object) -> bool:
+        return pid in self.stuck_pids
 
     def stop(self, session_id: str) -> None:
         self.calls.append(("stop", session_id))
         if self.on_stop is not None:
             self.on_stop(session_id)
-        if self.stop_changes_state:
-            for session in self.sessions.values():
-                if session["sessionId"] == session_id:
-                    session.update(state="stopped", pid=None)
+        for session in self.sessions.values():
+            if session["sessionId"].startswith(session_id[:8]) and (self.stop_changes_state or "copy_of" in session):
+                session.update(state="stopped", pid=None)
 
     def continue_session(self, session_id: str, prompt: str, deadline: float | None = None) -> None:
-        continue_session(self, session_id, prompt, deadline, wait=0.05, poll=0.01)
+        continue_session(self, session_id, prompt, deadline, wait=0.05, poll=0.01, exit_wait=0.05, exit_poll=0.01,
+                         settle=0.02, alive=self._alive)
 
     def progress_at(self, session_id: str, extra: tuple | list = ()) -> float | None:
         self.calls.append(("progress_at", session_id, tuple(str(p) for p in extra)))
@@ -1015,6 +1241,13 @@ class FakeSessions:
             found.partial = session_id in self.partial
             return found
         return [self.prompts[session_id]] if session_id in self.prompts else []
+
+    def user_turn_at(self, session_id: str, after: int) -> int | None:
+        self.calls.append(("user_turn_at", session_id, after))
+        if session_id in self.unreadable:
+            return None
+        at = self.user_turns.get(session_id)
+        return at if isinstance(at, int) and at > after else None
 
     def _maybe_fail(self) -> None:
         if self.fail_next is not None:

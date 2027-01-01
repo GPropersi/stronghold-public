@@ -27,10 +27,16 @@
 #   * Stages ONLY the docs class (lib/stronghold_paths.py): plans/, changelog/, misc/*.md and root-level
 #     *.md except CLAUDE.md — never a blanket `git add -A`. Changed code paths are left alone and listed
 #     ("left behind"). The commit uses an explicit pathspec, so anything another session staged stays
-#     staged and uncommitted.
+#     staged and uncommitted. A staged rename or removal of a docs path (old file gone from disk) is
+#     committed as it is. A staged rename from a docs path to a code path commits the docs-side
+#     removal only, and the code side is listed as left behind.
+#   * The plans lint runs over the whole tree before anything is staged. A plan topic that is new or
+#     changed and not yet committed, and whose files carry a plans-lint error, is left behind whole
+#     (plan, reviews, research; unstaged changes and all), named with its errors; everything else is
+#     committed and pushed. An error the script cannot tie to such a topic (a committed plan, a loose
+#     file) still refuses (exit 1).
 #   * Hygiene lint (secrets, mock PNGs, changelog format) runs on the staged docs only, in a scratch
-#     checkout built from HEAD plus those docs, so code lint errors never block a docs sync; the plans
-#     lint still runs over the whole tree and blocks.
+#     checkout built from HEAD plus those docs, so code lint errors never block a docs sync.
 #   * Range secret scan over origin/main..HEAD before every push (a token added and removed again in
 #     two commits still blocks: exit 1, nothing pushed).
 #   * Commits with the message passed as $1 (or a generic timestamped default), then pushes main (timeout
@@ -40,7 +46,7 @@
 #     branch is the default branch — so it can never fire inside a sub-repo working tree or on a feature branch.
 #
 # Exit: 0 ok | 1 lint/secret finding or push refused | 3 precondition (unlanded code commits, ff/rebase
-#       cannot apply) | 4 could not run (lock, fetch, push timeout, helper missing): "busy / retry later", not
+#       cannot apply) | 4 could not run (lock, fetch, git init/add/commit, push timeout, helper missing): "busy / retry later", not
 #       a failure of the content; nothing was committed and the next run picks the same files up.
 #
 # Usage:
@@ -88,7 +94,12 @@ fi
 mkdir -p /tmp/claude
 rebase_dir=""
 lint_dir=""
+plans_lint_log=""
+plans_left_file=""
 cleanup() {
+  if [ -n "$plans_lint_log" ] || [ -n "$plans_left_file" ]; then
+    rm -f -- "$plans_lint_log" "$plans_left_file"
+  fi
   if [ -n "$rebase_dir" ]; then
     git worktree remove --force "$rebase_dir" >/dev/null 2>&1 || true
     rm -rf -- "$rebase_dir"
@@ -190,6 +201,32 @@ if [ "${#code[@]}" -gt 0 ]; then
   printf '  %s\n' "${code[@]:0:10}" >&2
 fi
 
+# --- plans lint: a new or changed topic that fails it is left behind whole ---------------------
+if [ "${#docs[@]}" -gt 0 ]; then
+  plans_lint_log="$(mktemp /tmp/claude/stronghold-sync-plans-lint.XXXXXX)"
+  plans_left_file="$(mktemp /tmp/claude/stronghold-sync-plans-left.XXXXXX)"
+  gate_rc=0
+  python3 "$LIB/plans_lint_gate.py" --root "$STRONGHOLD" --lint "$SCRIPT_DIR/workflow-lint.sh" >"$plans_left_file" 2>"$plans_lint_log" || gate_rc=$?
+  cat "$plans_lint_log" >&2
+  if [ "$gate_rc" -eq 1 ]; then
+    die 1 "workflow-lint plans errors (full output: $plans_lint_log), refusing to commit."
+  elif [ "$gate_rc" -ne 0 ]; then
+    die 4 "the plans lint could not run (rc=$gate_rc) — nothing committed."
+  fi
+  if [ -s "$plans_left_file" ]; then
+    mapfile -d '' -t left_topics <"$plans_left_file"
+    kept=()
+    for f in "${docs[@]}"; do
+      skip=0
+      for t in "${left_topics[@]}"; do
+        case "$f" in "$t"/*) skip=1 ;; esac
+      done
+      [ "$skip" -eq 1 ] || kept+=("$f")
+    done
+    docs=("${kept[@]+"${kept[@]}"}")
+  fi
+fi
+
 # doc_group <path>: the staging group a docs path belongs to.
 doc_group() {
   case "$1" in
@@ -200,16 +237,22 @@ doc_group() {
   esac
 }
 
+# needs_add <path>: false for a staged deletion or the old side of a staged rename (gone from both
+# the worktree and the index). git add rejects such a path; the commit's pathspec still records it.
+needs_add() {
+  [ -e "$1" ] || [ -L "$1" ] || git ls-files --error-unmatch -- "$1" >/dev/null 2>&1
+}
+
 # --- path-scoped staging (the docs class only, never a blanket add) ----------
 for p in plans changelog misc root-docs; do
   group=()
   for f in "${docs[@]+"${docs[@]}"}"; do
-    if [ "$(doc_group "$f")" = "$p" ]; then
+    if [ "$(doc_group "$f")" = "$p" ] && needs_add "$f"; then
       group+=("$f")
     fi
   done
   if [ "${#group[@]}" -gt 0 ]; then
-    git add -A -- "${group[@]}"
+    git add -A -- "${group[@]}" || die 4 "staging the $p docs failed — nothing committed. Retry."
   fi
 done
 
@@ -249,15 +292,16 @@ if [ "$staged_docs" -eq 1 ]; then
   # docs as they are now staged on top. Code in the live tree (or staged by another session) is never
   # seen, so a code lint error cannot block a docs sync.
   lint_dir="$(mktemp -d /tmp/claude/stronghold-sync-lint.XXXXXX)"
-  git -C "$lint_dir" init -q -b main
+  git -C "$lint_dir" init -q -b main || die 4 "creating the lint scratch repo failed — nothing committed."
   for f in .claude/secret-scan-allow.txt .claude/seam-keys.json .claude/scripts/stronghold-sync.sh .claude/scripts/lib/access-gate.sh CLAUDE.md "${docs[@]}"; do
     if git cat-file -e "HEAD:$f" 2>/dev/null; then
       mkdir -p "$lint_dir/$(dirname "$f")"
       git show "HEAD:$f" >"$lint_dir/$f"
     fi
   done
-  git -C "$lint_dir" add -A
-  git -C "$lint_dir" -c user.name=sync -c user.email=sync@localhost -c commit.gpgsign=false commit -q --allow-empty -m base
+  git -C "$lint_dir" add -A || die 4 "staging the lint scratch copy failed — nothing committed."
+  git -C "$lint_dir" -c user.name=sync -c user.email=sync@localhost -c commit.gpgsign=false commit -q --allow-empty -m base ||
+    die 4 "creating the lint scratch base commit failed — nothing committed."
   for f in "${docs[@]}"; do
     if [ -e "$f" ]; then
       mkdir -p "$lint_dir/$(dirname "$f")"
@@ -266,20 +310,22 @@ if [ "$staged_docs" -eq 1 ]; then
       rm -f -- "$lint_dir/$f"
     fi
   done
-  git -C "$lint_dir" add -A
-  if ! STRONGHOLD_DIR="$lint_dir" "$SCRIPT_DIR/workflow-lint.sh" --group hygiene --staged >&2; then
+  git -C "$lint_dir" add -A || die 4 "staging the lint scratch copy failed — nothing committed."
+  lint_rc=0
+  lint_out="$(STRONGHOLD_DIR="$lint_dir" "$SCRIPT_DIR/workflow-lint.sh" --group hygiene --staged 2>&1)" || lint_rc=$?
+  if [ "$lint_rc" -ne 0 ]; then
+    printf '%s\n' "$lint_out" >&2
+    # A token-shaped value is a content problem, not a busy signal: say so and never invite a retry.
+    secret_rows="$(printf '%s\n' "$lint_out" | grep -F 'secrets.no-token-patterns' | cut -f3 | cut -d: -f1-2 | sort -u | head -n 5)" || secret_rows=""
+    if [ -n "$secret_rows" ]; then
+      die 1 "a secret-shaped value was found in the staged docs (rows above; file:line: $(printf '%s' "$secret_rows" | tr '\n' ' ')): remove or redact it from the file, then sync again. Nothing was committed."
+    fi
     die 1 "workflow-lint hygiene errors in the staged docs, refusing to commit."
   fi
 
-  # --- plans lint (frontmatter, master-step fields, links); catches what hygiene misses ---
-  plans_lint_log=/tmp/claude/stronghold-sync-plans-lint.txt
-  if ! STRONGHOLD_DIR="$STRONGHOLD" "$SCRIPT_DIR/workflow-lint.sh" --group plans >"$plans_lint_log" 2>&1; then
-    grep -P "^error\t" "$plans_lint_log" >&2
-    die 1 "workflow-lint plans errors (full output: $plans_lint_log), refusing to commit."
-  fi
-
   # --- commit: explicit pathspec, so other sessions' staged files stay staged and uncommitted ---
-  git commit -m "$msg" -m "Co-Authored-By: Claude <noreply@anthropic.com>" -- "${docs[@]}"
+  git commit -m "$msg" -m "Co-Authored-By: Claude <noreply@anthropic.com>" -- "${docs[@]}" ||
+    die 4 "git commit failed — nothing committed. Retry."
   scan_range
 fi
 

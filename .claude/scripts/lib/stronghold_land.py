@@ -4,7 +4,9 @@ one locked step (stdlib plus the stage-chain modules). The cwd selects the check
 primary clone of the same repository (SL_LIVE_DIR overrides it).
 
     stronghold_land.py land <branch> [--plan <repo>/<plan>]
-                                       cwd = the branch's worktree: lock, fetch, merge a plans-only main,
+                                       cwd = the branch's worktree: fetch, merge a docs-class main (plans, changelog,
+                                       notes; code on main refuses) and carry the gate pass over a changed gate
+                                       tree (lib/land_carry.py, no lock; exit 75 queued, 90 too big alone), then lock,
                                        pre-check the hook rule and the live tree, pause chains, re-check the chain
                                        policy for --plan, push, ff the live tree, then close the plan's issue
                                        (a failed close warns with the retry command and still exits 0)
@@ -42,6 +44,8 @@ from pathlib import Path
 LIB_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(LIB_DIR))
 
+import land_carry  # noqa: E402
+import main_merge  # noqa: E402
 import stage_chain_alerts as alerts  # noqa: E402
 import stage_chain_landing as landing  # noqa: E402
 import stage_chain_store as store  # noqa: E402
@@ -143,23 +147,14 @@ def recovery_command() -> str:
 
 # ----------------------------------------------------------------------------- checks
 
-def merge_plans_only_main(root: Path) -> None:
-    """Merge origin/main into the branch when every commit it gained touches only live_only paths."""
-    if gate.git(root, "merge-base", "--is-ancestor", f"origin/{gate.MAIN}", "HEAD").returncode == 0:
-        return
+def merge_docs_main(root: Path) -> bool:
+    """Merge a docs-class origin/main (plans, changelog, notes) into the branch; True when it moved HEAD.
+
+    Any code change on main refuses (exit 3), as does a conflict; the checkout stays clean."""
     try:
-        paths = prepush.changed_paths(root, "HEAD", f"origin/{gate.MAIN}")
-    except prepush.Deny as exc:
-        raise gate.Stop(3, str(exc)) from None
-    other = sorted(p for p in paths if not stronghold_paths.is_live_only(p))
-    if other:
-        raise gate.Stop(3, "main moved with code or notes changes (" + ", ".join(other[:5]) + "): run "
-                           f"`git merge origin/{gate.MAIN}`, then `stronghold-gate.sh run <branch>` again "
-                           "(the review carries over when the patch id is unchanged)")
-    merged = gate.git(root, "merge", "--no-edit", f"origin/{gate.MAIN}")
-    if merged.returncode != 0:
-        gate.git(root, "merge", "--abort")
-        raise gate.Stop(3, f"merging origin/{gate.MAIN} (plans/changelog only) failed: {merged.stderr.strip()[:200]}")
+        return main_merge.merge_docs_main(root) is not None
+    except main_merge.MainMergeBlocked as exc:
+        raise gate.Stop(3, exc.message) from None
 
 
 def precheck_hook(root: Path, sha: str, origin_main: str) -> None:
@@ -390,6 +385,20 @@ def fast_forward_live(live: Path, target: str) -> str | None:
 
 
 def land(root: Path, branch: str, plan: str | None = None) -> int:
+    """Without the lock: fetch, merge a docs main and carry the gate pass over a changed gate tree (its 75 and
+    90 are this command's exit codes). Then land under the lock; when the merge made there changed the gate tree
+    again, release the lock and carry again, at most MAX_ROUNDS times."""
+    for _ in range(land_carry.MAX_ROUNDS):
+        gate.check_checkout(root, branch)
+        land_carry.prepare(root, branch)
+        try:
+            return land_locked(root, branch, plan)
+        except land_carry.GateTreeMoved:
+            continue
+    raise gate.Stop(3, f"main gained notes {land_carry.MAX_ROUNDS} times while landing: run `land` again")
+
+
+def land_locked(root: Path, branch: str, plan: str | None = None) -> int:
     sha = gate.git_out(root, "rev-parse", "HEAD")
     run = Run((sha or "unknown")[:7])
     started = False  # the landing file is ours and still `running`
@@ -404,7 +413,8 @@ def land(root: Path, branch: str, plan: str | None = None) -> int:
                 gate.fetch_main(root)
             gate.check_hook_file(root)
             with run.phase("merge"):
-                merge_plans_only_main(root)
+                if merge_docs_main(root) and land_carry.carry_pending(root):
+                    raise land_carry.GateTreeMoved()
                 gate.check_live_only(root)
             sha, origin_main = gate.git_out(root, "rev-parse", "HEAD"), gate.git_out(root, "rev-parse", f"origin/{gate.MAIN}")
             live = live_dir(root)

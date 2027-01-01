@@ -8,6 +8,7 @@ step a session through "alive", "gone" and "rebooted" without touching a real pr
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,7 @@ RECHECK_SECONDS = 15  # a vanished pid is looked at again this much later (the s
 MIN_AVAILABLE_KB = 3 * 1024 * 1024  # 3 GB of MemAvailable
 MAX_LIVE_SESSIONS = 15  # idle ones count too; the user wants no limit once the host has 64 GB (2026-12-27)
 WT_TIMEOUT = 20
+PLAIN_COUNT = re.compile(r"[0-9]{1,18}")  # a cgroup counter: ASCII digits only (no sign, spaces, underscores)
 SESSION_ID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -70,6 +72,35 @@ def boot_time() -> int | None:
     return None
 
 
+NO_PID_GRACE = 300  # a session with no pid is dead only when its launch or resume is older than this (a new one reads pid null)
+
+
+def entry_predates_boot(entry: dict) -> bool:
+    """True when the listing's own start time is before this boot: no process of that session can exist, so a `working`
+    state with no pid is a leftover of a reboot, not a session that is only just starting."""
+    started, booted = entry.get("startedAt"), boot_time()
+    if not isinstance(started, int) or isinstance(started, bool) or booted is None or not 0 < started < 10 ** 14:
+        return False
+    return started / 1000 < booted - 5
+
+
+def dead_session(entry: dict, now: int, first_seen: object, launched_at: object) -> bool:
+    """THE dead-session rule (split gate, `is_live`, `live_duplicate`, `_activity`), for a chain session listed
+    `blocked` or `working`. A dead pid is dead at once. With no pid it is dead only when it predates the boot, or when
+    it read that way already at `first_seen` (at least RECHECK_SECONDS ago) and its launch or resume (`launched_at`) is
+    older than NO_PID_GRACE. A malformed pid, an unknown time or any doubt is not dead (a starting session is never
+    stopped, ignored or duplicated)."""
+    if entry.get("state") not in ("working", "blocked"):
+        return False
+    pid = entry.get("pid")
+    if pid is not None:
+        return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and not pid_alive(pid)
+    if entry_predates_boot(entry):
+        return True
+    ints = all(isinstance(v, int) and not isinstance(v, bool) for v in (now, first_seen, launched_at))
+    return ints and now - first_seen >= RECHECK_SECONDS and now - launched_at >= NO_PID_GRACE
+
+
 def mem_available_kb() -> int | None:
     try:
         for line in (proc_dir() / "meminfo").read_text().splitlines():
@@ -78,6 +109,35 @@ def mem_available_kb() -> int | None:
     except (OSError, ValueError, IndexError):
         return None
     return None
+
+
+def claude_slice_dir() -> Path:
+    """The cgroup directory of `claude.slice` (path pattern as in hostq.sh GOV_PROTECT_PSI); `STAGE_CHAIN_CGROUP_DIR`
+    replaces it under the test seams."""
+    value = stage_result.seam_env("STAGE_CHAIN_CGROUP_DIR")
+    if value:
+        return Path(value)
+    uid = os.getuid()
+    return Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/claude.slice")
+
+
+def read_claude_slice() -> dict | None:
+    """`{"current": bytes, "high": cumulative soft-limit hits}` from `memory.current` and the `high` line of `memory.events`,
+    or None when either is missing, unreadable or not a plain non-negative integer."""
+    base = claude_slice_dir()
+    try:
+        current_text = (base / "memory.current").read_text().strip()
+        high_text = None
+        for line in (base / "memory.events").read_text().splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "high":
+                high_text = parts[1]
+    except OSError:
+        return None
+    if high_text is None or not PLAIN_COUNT.fullmatch(current_text) or not PLAIN_COUNT.fullmatch(high_text):
+        return None
+    current, high = int(current_text), int(high_text)
+    return {"current": current, "high": high}
 
 
 # ----------------------------------------------------------------------------- capacity
@@ -207,15 +267,21 @@ def classify_session(session_id: str, entry: dict | None, watch: object, now: in
         w["lost_since"], w["stop_kind"], w["finished_at"], w["last_alive_boot"] = None, None, None, boot
         if state == "blocked" and (status == "waiting" or entry.get("waitingFor")):
             w["waiting_seen"] = True
-            return {"kind": "waiting", "waiting_seen": True}, w
+            return {"kind": "waiting", "waiting_seen": True, "idle": False}, w
         if ((state == "working" and status != "waiting") or status == "busy") and not entry.get("waitingFor"):
             w["waiting_seen"] = False
-            return {"kind": "busy", "waiting_seen": False}, w
-        return odd()
+            # `working` + status `idle` is idle only once quiet for CLOSE_AFTER_WORKING: the machine reads `quiet_idle`
+            # with the session's `progress_at` (the label can stay behind); a busy one never is
+            return {"kind": "busy", "waiting_seen": False, "idle": False,
+                    "quiet_idle": state == "working" and status == "idle"}, w
+        result, w = odd()
+        if result is not None and state == "blocked" and status != "busy" and not entry.get("waitingFor"):
+            result["idle"] = True  # a stopped-for-the-user label with nothing awaited: free to be resumed
+        return result, w
     if state == "done":
         if not isinstance(w["finished_at"], int):
             w["finished_at"] = now
-        return {"kind": "finished", "finished_at": w["finished_at"]}, w
+        return {"kind": "finished", "finished_at": w["finished_at"], "idle": True}, w
     if state == "failed":
         return lost("failed")
     if state == "stopped":

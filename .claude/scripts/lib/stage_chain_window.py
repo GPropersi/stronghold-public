@@ -29,6 +29,7 @@ import stage_chain  # noqa: E402
 import stage_chain_sessions as sessions_mod  # noqa: E402
 import stage_chain_store as store  # noqa: E402
 import stage_chain_text as text  # noqa: E402
+import stage_chain_usage as stage_usage  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
 import stage_chain_world as world  # noqa: E402
 import stage_result  # noqa: E402
@@ -226,6 +227,7 @@ class ScreenFacts:
     off: bool = False
     moved_on: str | None = None
     session_gone: bool | None = None  # the waiting session was closed (True), live (False), unknown (None)
+    hold: dict | None = None  # the usage hold (`stage_chain_usage.hold_view`), None when none is in force
 
 
 def wrap_items(line: str, width: int) -> list[str]:
@@ -268,7 +270,7 @@ def _body(owner: dict, chain: dict | None, run: dict | None, facts: ScreenFacts,
     if item is None:
         return lines + [f"{owner.get('title') or owner.get('key')}", "status not available", f"updated {_clock(now)}"]
     if cw.waits_on_user(chain) or cw.waits_on_user(run):
-        needed = text.master_next_action(run) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain, facts.session_gone)
+        needed = text.master_next_action(run) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain, facts.session_gone, None, facts.hold)
         lines.append(f"YOU: {needed}")
     lines.append(f"updated {_clock(now)}")
     lines.append(str(owner.get("title") or owner.get("key")))
@@ -281,9 +283,9 @@ def _body(owner: dict, chain: dict | None, run: dict | None, facts: ScreenFacts,
         lines.append(f"{label}{text.chain_where(chain)}")
         lines.append(f"{chain['state']} for {text.age(now - since)}")
         if run is None:
-            lines.append(f"next: {text.next_action(chain, facts.session_gone)}")
+            lines.append(f"next: {text.next_action(chain, facts.session_gone, None, facts.hold)}")
         elif run.get("state") != "needs-user":
-            lines.append(f"step next: {text.next_action(chain, facts.session_gone)}")
+            lines.append(f"step next: {text.next_action(chain, facts.session_gone, None, facts.hold)}")
         if chain.get("pr_url"):
             lines.append(f"PR: {chain['pr_url']}")
         elif chain.get("pr"):
@@ -642,8 +644,16 @@ class Program:
         shown = "" if attachable or reason == NEEDS_CHECK else reason
         facts = ScreenFacts(reason=shown, attachable=attachable, detached=self.detached, prompt=False,
                             tick_stamp=store.read_heartbeat(), off=store.read_off() is not False,
-                            moved_on=self.moved_on, session_gone=self._gone_for(chain))
+                            moved_on=self.moved_on, session_gone=self._gone_for(chain), hold=self._hold(wall))
         self._paint(run, chain, facts, wall, now)
+
+    @staticmethod
+    def _hold(wall: int) -> dict | None:
+        """The usage hold as `chain-ls` shows it; unreadable state shows no hold (the window never fails for it)."""
+        try:
+            return stage_usage.hold_view(cw.read_state_named()[0], wall)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _paint(self, run, chain, facts: ScreenFacts, wall: int, now: float) -> None:
         cols, rows = self.term.size()

@@ -36,8 +36,9 @@ session that has none of the push session's context. When `--handoff` is given:
 
 ## Entry check (replaces Skill Steps 1a and 1c)
 
-1. **No PR may exist.** `GH_TOKEN=$(<token-generator>) gh pr view <branch>` must report no PR. If one
-   exists, drop `--pre-pr` and run normal mode (green CI gate).
+1. **No open PR may exist.** `GH_TOKEN=$(<token-generator>) gh pr list --head <branch> --state open --json number`
+   must print `[]`. If an open PR exists, drop `--pre-pr` and run normal mode (green CI gate). A closed or
+   merged PR for the branch (a re-split closed the original PR first) does not count.
 2. **Record the head SHA.** `git rev-parse <branch>`; note the literal 40 characters (never a shell
    variable, per Skill Step 1d).
 3. **The push gate stands in for green CI.** `~/code/.claude/scripts/push-gate.sh --status <branch>`
@@ -45,6 +46,8 @@ session that has none of the push session's context. When `--handoff` is given:
    (a commit landed after the gate) or a missing result file: **STOP** and route back to `/git-push`.
    Never run the gate from here to manufacture the evidence: the gate result is only meaningful as
    the end of `/git-push`'s review, which is what makes the code reviewed.
+
+4. **One-PR key read** (only when items 1-3 did not stop the run). Right after the plan named by the handoff is resolved (a branch with no plan skips it) run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> one-pr` as in Skill Step 1a: any exit other than 0 or 8, or output that is not the JSON line, counts as `invalid`. Skill Step 1b judges it at its usual point (after the stale-row check, before any part is resumed, built or cut): a `valid` or `invalid` key refuses with the fixed `blocked` record and reason of 1b, and the final report says that this run pushed nothing and that a new `/git-push` of the branch pushes it as one PR (for `invalid`, once the key is fixed). The same exemption applies: a `split-manifest.md` whose non-`HP` rows are all `merged`, the `HP` part exempt too.
 
 Skill Step 1b (resume) and 1d (pin the base) run unchanged.
 
@@ -59,6 +62,26 @@ Same five artifacts, so 1f's and `disposition.md` §2's `test -s` checks hold un
 | `review-threads.md`     | the push-review record instead of PR threads: the `/git-push` review file path under `<plan-dir>/reviews/`, its final verdict and round count, or the literal `no findings: no review file (git-push 4b)` |
 | `original-pr.md`        | `none: pre-PR split from /git-push Step 7e`, the branch, head SHA, pinned literal `BASE`, and the push-gate result (file path, status, suites with counts) in place of check-run IDs                       |
 
+## A re-split after `void` rows
+
+A `split-manifest.md` with `void` rows beside a handoff means a split was voided (`main` moved) and
+`/git-push` has handed off what remains. Plan a **new split of what remains**:
+
+- **Merged rows are untouched** and their content is in no new part (git-push merged `origin/<default>`
+  into the branch, so the merged parts are already in the base).
+- **The base is pinned again** at the current merge-base (Skill 1d's resume guard does not apply to it).
+  **On later resumes 1d compares against the base-SHA of the rows that are not `merged`, never a merged
+  row's.**
+- **Provenance is archived again**, with `original-series.patch` as the diff `BASE`..branch (the commit
+  series would re-apply the merged parts).
+- **The `void` rows are replaced by the new parts in one write**, with part numbers and branch names no
+  merged row uses and no existing local or remote branch has (a part cut before the conflict may have left
+  one). Rewrite the manifest's `branch:` line to the branch being split.
+- In a `void`-row re-split, 2d's "boundaries changed" rule compares only that the `merged` rows are
+  unaltered; new parts for the remainder are accepted by the chain without a question.
+- An in-session heal handoff carries `in-session-heal: <epoch>`: see 2d's "Two re-splits need no
+  acceptance question".
+
 ## Later step deltas
 
 - **Steps 2, 3, 4, 5a-5c, 5f-5i:** unchanged.
@@ -68,8 +91,8 @@ Same five artifacts, so 1f's and `disposition.md` §2's `test -s` checks hold un
   `pr-loop.md` §5 holds.
 - **5e (issue):** with no issue in the plan frontmatter (`github_issue`), create one once, before
   part 1, the way `/git-push` Step 2d would; then wire `Part of` / `Closes` as normal.
-- **6a:** skip: there is no original PR to cross-link or close. Each part body already links the
-  siblings and the push review.
+- **6a:** skip: there is no original PR to cross-link or close (or it is already closed: a re-split
+  closed it first). Each part body already links the siblings and the push review.
 - **6b:** the original branch was never pushed. The same safety gate (`disposition.md` §2b:
   delete without asking when every check holds, else ask) covers the local `git branch -D`; skip the remote `refs/heads` DELETE unless
   `git ls-remote --heads origin <branch>` shows the ref.

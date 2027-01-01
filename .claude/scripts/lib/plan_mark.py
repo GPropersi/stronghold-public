@@ -3,10 +3,17 @@
 
 Usage: plan_mark.py <repo>/<plan> start|done <N>
        plan_mark.py <repo>/<plan> deployed|live-checked <N|6b>
+       plan_mark.py <repo>/<plan> box-check
+       plan_mark.py <repo>/<plan> one-pr
        plan_mark.py <repo>/<plan> after-merge-list
        plan_mark.py <repo>/<plan> after-merge-done <box_id> --expect "<text prefix>" --result "<one line>"
        plan_mark.py <repo>/<plan> after-merge-leave [--reason "<one line>"]
 
+`box-check` is read-only: it prints `gap: step N: <text>` (a ticked `(gap: ...)` box) or `marker: step N: <text>` (an
+empty-reason or misplaced `(not possible: ...)`/`(not needed: ...)` tag) per failing box and exits 8, else prints
+`box-check: ok`. `done N` exits 8, writing no stamp, when step N has such a box.
+`box-check` also prints `one_pr: <error> (ask the user; never remove the key)` and exits 8 when the plan's `one_pr` key is invalid.
+`one-pr` is read-only: prints `{"state": absent|valid|invalid, "reason": ..., "error": ...}`; exit 8 for invalid.
 `after-merge-list` prints `<box_id><TAB><text>` for each unticked `(manual, post-merge)` box and writes nothing (no
 output when none is left).
 `after-merge-done` ticks one `(manual, post-merge)` box (id `<step>:<n>` or `stray:<n>`) and appends
@@ -26,11 +33,13 @@ exclusive flock on $PLAN_MARK_LOCK (default /tmp/claude/plan-mark.lock, 10 s bou
 Stdout: `marked <verb> step N` or `already marked <verb> step N`, plus `; rolled up to <repo>/<master> step M` when
 `start` also wrote the master step (the sub-plan's `**Master plan:**` backref; retried on every `start`).
 Exit: 0 ok | 2 usage | 3 malformed existing stamp | 4 plan or step not found | 5 ambiguous plan name |
-6 lock timeout or lock/temp/chmod/replace OSError | 7 not merged yet (deployed/live-checked only; 3 does not apply).
+6 lock timeout or lock/temp/chmod/replace OSError | 7 not merged yet (deployed/live-checked only; 3 does not apply) |
+8 ticked gap or bad marker (box-check, done).
 """
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import sys
@@ -749,7 +758,97 @@ def _after_merge(argv: list[str]) -> int:
     return 0
 
 
+class BoxCheckFailed(ValueError):
+    """Step N has a ticked gap box or a bad marker, so `done N` refuses."""
+
+
+def done_refusal(text: str, n: int) -> str | None:
+    """The `done N` refusal message when step N has a ticked gap or a bad marker, else None."""
+    doc = plan_parse.parse_text(text, "")
+    step = next((s for s in doc.steps if s.n == n), None)
+    if step is None:
+        return None
+    problems = plan_parse.rows_problems([(str(step.n), box) for box in step.boxes])
+    if not problems:
+        return None
+    if problems[0].startswith("gap:"):
+        return f"step {n} has a ticked gap box ({problems[0]}): write the missing work, or untick it and leave (gap: ...)"
+    return f"step {n} has a bad marker ({problems[0]}): fix the marker in the box text"
+
+
+def _stamp_checked(text: str, n: int, verb: str, ts: str) -> str | None:
+    if verb == "done":
+        refusal = done_refusal(text, n)
+        if refusal:
+            raise BoxCheckFailed(refusal)
+    return stamp_step(text, n, verb, ts)
+
+
+def _box_check(argv: list[str]) -> int:
+    """`box-check`: read-only; one line per failing box, exit 8 when any, else `box-check: ok` (exit 0, 4, 5)."""
+    if len(argv) != 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    spec = argv[1]
+    try:
+        path = resolve_plan(default_plans_dir(), spec)
+        text = path.read_text()
+    except ValueError as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 2
+    except AmbiguousPlan as err:
+        print(f"plan-mark: ambiguous plan name {spec}; candidates:", file=sys.stderr)
+        for candidate in err.candidates:
+            print(f"  {candidate}", file=sys.stderr)
+        return 5
+    except PlanNotFound as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 4
+    except (OSError, UnicodeDecodeError) as err:
+        print(f"plan-mark: plan cannot be read: {err}", file=sys.stderr)
+        return 4
+    doc = plan_parse.parse_text(text, path)
+    problems = plan_parse.box_problems(doc)
+    one_pr = plan_parse.one_pr(doc)
+    if one_pr.state == "invalid":
+        problems.append(f"one_pr: {one_pr.error} (ask the user; never remove the key)")
+    for line in problems:
+        print(line)
+    if problems:
+        return 8
+    print("box-check: ok")
+    return 0
+
+
+def _one_pr(argv: list[str]) -> int:
+    """`one-pr`: read-only; one JSON line `{state, reason, error}`, exit 8 for `invalid` (exit 0, 2, 4, 5)."""
+    if len(argv) != 3:
+        print(__doc__, file=sys.stderr)
+        return 2
+    spec = argv[1]
+    try:
+        path = resolve_plan(default_plans_dir(), spec)
+    except ValueError as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 2
+    except AmbiguousPlan as err:
+        print(f"plan-mark: ambiguous plan name {spec}; candidates:", file=sys.stderr)
+        for candidate in err.candidates:
+            print(f"  {candidate}", file=sys.stderr)
+        return 5
+    except PlanNotFound as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 4
+    result = plan_parse.one_pr(plan_parse.parse_plan(path))
+    print(json.dumps({"state": result.state, "reason": result.reason, "error": result.error}))
+    return 8 if result.state == "invalid" else 0
+
+
 def main(argv: list[str]) -> int:
+    if len(argv) >= 3 and argv[2] == "box-check":
+        return _box_check(argv)
+    if len(argv) >= 3 and argv[2] == "one-pr":
+        return _one_pr(argv)
     if len(argv) >= 3 and argv[2] in AFTER_VERBS:
         return _after_merge(argv)
     if len(argv) != 4 or argv[2] not in (*VERBS, *RECORD_VERBS):
@@ -777,7 +876,10 @@ def main(argv: list[str]) -> int:
     n = int(argv[3])
     ts = now_stamp()
     try:
-        changed = locked_rewrite(path, lambda text: stamp_step(text, n, verb, ts))
+        changed = locked_rewrite(path, lambda text: _stamp_checked(text, n, verb, ts))
+    except BoxCheckFailed as err:
+        print(f"plan-mark: {err}", file=sys.stderr)
+        return 8
     except MalformedStamp as err:
         print(f"plan-mark: {err}", file=sys.stderr)
         return 3

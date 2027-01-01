@@ -5,9 +5,12 @@
 # worktree (never the primary clone): the cwd selects the checkout, the script's own location never does.
 #
 # Usage:
-#   stronghold-gate.sh precheck <branch>   refusals only (fetch + preconditions): no suite, no record
+#   stronghold-gate.sh precheck <branch>   refusals only (fetch, preconditions, range secret scan): no suite, no
+#                                          record, never changes the checkout, never stops for a moved main
 #   stronghold-gate.sh run <branch>        precheck, then `make scripts-check` and the range secret scan
-#                                          through hostq; writes <git-common-dir>/stronghold-gate/gate-<tree>.json
+#                                          through hostq; writes <git-common-dir>/stronghold-gate/gate-<tree>.json.
+#                                          A main that moved is merged inside the job before any suite when the
+#                                          review still holds (`gate: merged main, HEAD now <sha>`)
 #   stronghold-gate.sh check <sha>         read-only: pass|fail|interrupted|running|missing (exit 0 = pass)
 #   stronghold-gate.sh --status <branch>   the record for the branch HEAD, or `none`
 #   stronghold-gate.sh review-record <branch> --review <file>
@@ -18,8 +21,10 @@
 # The gate tree excludes plans/ and changelog/, so a plans sync never invalidates a pass.
 #
 # Env: SG_HOSTQ (queue wrapper, default hostq.sh next to this script; empty disables queuing)
-#      SG_MEM_NEED (hostq --mem-need, default 6G), SG_LOG_DIR, SG_HOOKS_PATH (see lib/stronghold_gate.py)
-# Exit: 0 pass | 1 a suite failed | 2 usage | 3 precondition | 4 could not run | 75 still queued (rerun)
+#      SG_MEM_NEED (hostq --mem-need; default lib/gate_mem_need.py: twice the largest recent peak, 3G-6G, 6G
+#      without data), SG_LOG_DIR, SG_HOOKS_PATH (see lib/stronghold_gate.py)
+# Exit: 0 pass | 1 a suite failed | 2 usage | 3 precondition (a main conflict or a failed review check included)
+#       | 4 could not run | 5 the range secret scan found something (findings on stdout) | 75 still queued (rerun)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -60,7 +65,12 @@ if [ "$mode" = "run" ] && [ -n "$HOSTQ" ] && [ -x "$HOSTQ" ] && [ -z "${HOSTQ_JO
   fi
   sha="$(git rev-parse HEAD)"
   slug="$(basename -- "$(git rev-parse --show-toplevel)")"
-  exec "$HOSTQ" run --label "stronghold-gate $slug $arg" --weight 2 --mem-need "${SG_MEM_NEED:-6G}" \
+  mem_need="${SG_MEM_NEED:-}"
+  if [ -z "$mem_need" ]; then
+    mem_need="$(python3 "$SCRIPT_DIR/lib/gate_mem_need.py" 2>/dev/null)" || mem_need=""
+  fi
+  mem_need="${mem_need:-6G}"
+  exec "$HOSTQ" run --label "stronghold-gate $slug $arg" --weight 2 --mem-need "$mem_need" \
     -- "$SCRIPT_DIR/stronghold-gate.sh" run "$arg" --sha "$sha"
 fi
 exec python3 "$LIB" "$mode" "$arg" ${extra[@]+"${extra[@]}"}

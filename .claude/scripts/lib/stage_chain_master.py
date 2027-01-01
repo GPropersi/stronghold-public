@@ -128,6 +128,9 @@ def run_problems(run: object) -> list[str]:
         problems.append("released is not a list of chain ids")
     if "sync" in run and not isinstance(run["sync"], dict):
         problems.append("sync is not an object")
+    if "deploy" in run and not (isinstance(run["deploy"], dict) and all(isinstance(key, str) and isinstance(value, dict)
+                                                                         for key, value in run["deploy"].items())):
+        problems.append("deploy is not an object of objects")
     return problems
 
 

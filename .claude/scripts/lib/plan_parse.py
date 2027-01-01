@@ -48,6 +48,10 @@ CI_TAG_RE = re.compile(r"^\(post-merge\)[ \t]*\[ci:[ \t]*([^\]]+?)[ \t]*\]")  # 
 # Any `[ci:]`-tagged post-merge box, plain or manual: only the PR's own CI proves it, so it is never an after-merge item.
 CI_TAG_ANY_RE = re.compile(r"^\((?:manual,[ \t]*)?post-merge\)[ \t]*\[ci:")
 STATES = ("open", "completed")
+CODE_SPAN_RE = re.compile(r"`[^`]*`")
+MARKER_RE = re.compile(r"\((gap|not possible|not needed): ?([^)]*)\)")
+MARKER_KINDS = {"gap": "gap", "not possible": "not-possible", "not needed": "not-needed"}
+BOX_MARKERS = ("gap", "not-possible", "not-needed")
 
 
 class AfterBox(NamedTuple):
@@ -62,6 +66,8 @@ class Box:
     text: str
     line: int  # 1-based line number in the file
     checkbox: str = " "  # raw marker character: ' ', 'x', 'X' or '~'
+    marker: str | None = None  # gap | not-possible | not-needed (an inline `(gap: ...)` style tag), else None
+    marker_ok: bool = True  # False for a tag with an empty reason, or not-possible/not-needed on a box that is not `[~]`
 
 
 @dataclass
@@ -123,6 +129,47 @@ def _classify(marker: str, text: str) -> str:
     if POST_TAG_RE.match(text):
         return "post-merge"
     return "open"
+
+
+def box_marker(checkbox: str, text: str) -> tuple[str | None, bool]:
+    """(marker, marker_ok) of a box: the first `(gap: R)`, `(not possible: R)` or `(not needed: R)` tag outside inline code.
+
+    A tag with an empty reason is not ok; so is not-possible/not-needed on a box that is not `[~]`. An empty `(gap:)`
+    is not a tag at all.
+    """
+    found = MARKER_RE.search(CODE_SPAN_RE.sub("", text))
+    if not found:
+        return None, True
+    kind = MARKER_KINDS[found.group(1)]
+    reason = bool(found.group(2).strip())
+    if kind == "gap":
+        return (kind, True) if reason else (None, True)
+    return kind, reason and checkbox == "~"
+
+
+def box_problems(doc: PlanDoc) -> list[str]:
+    """One `gap: step N: <text>` / `marker: step N: <text>` line per failing box (stray boxes as `step -`)."""
+    rows = [("-", box) for box in doc.stray_boxes] + [(str(step.n), box) for step in doc.steps for box in step.boxes]
+    return rows_problems(rows)
+
+
+def failing_step_labels(doc: PlanDoc) -> list[str]:
+    """The step label (`N`, or `-` for the stray boxes, last) of every step with a failing box, the labels `box_problems` names."""
+    labels = [str(step.n) for step in doc.steps if rows_problems([(str(step.n), box) for box in step.boxes])]
+    if rows_problems([("-", box) for box in doc.stray_boxes]):
+        labels.append("-")
+    return labels
+
+
+def rows_problems(rows: list[tuple[str, Box]]) -> list[str]:
+    """`box_problems` over (step label, box) rows, in line order."""
+    found: list[str] = []
+    for label, box in sorted(rows, key=lambda row: row[1].line):
+        if box.marker == "gap" and box.checkbox in ("x", "X"):
+            found.append(f"gap: step {label}: {box.text}")
+        elif box.marker is not None and not box.marker_ok:
+            found.append(f"marker: step {label}: {box.text}")
+    return found
 
 
 def ci_steps(doc: PlanDoc) -> list[str]:
@@ -200,6 +247,83 @@ def _split_frontmatter(lines: list[str]) -> tuple[dict, int]:
                         front[found.group(1)] = _unquote(found.group(2))
                 return front, index + 1
     return {}, 0
+
+
+@dataclass(frozen=True)
+class OnePr:
+    state: str  # absent | valid | invalid
+    reason: str | None = None
+    error: str | None = None
+
+
+ONE_PR_KEY_RE = re.compile(r"^(one[-_ ]?prs?)(\s*):(.*)$", re.IGNORECASE)
+ONE_PR_MAX = 300
+ONE_PR_BARE = frozenset({"true", "false", "yes", "no", "null", "none", "~"})
+# Mirrors pr_closing_check.KEYWORD plus its `\s*:?\s*` separator; also the full issue URL form.
+ONE_PR_CLOSING_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
+    r"(?:(?:[\w.-]+/[\w.-]+)?#\d+|GH-\d+|https://github\.com/[\w.-]+/[\w.-]+/issues/\d+)"
+)
+
+
+def _one_pr_invalid(error: str) -> OnePr:
+    return OnePr("invalid", None, error)
+
+
+def _one_pr_value(raw: str) -> OnePr:
+    """Judge one raw `one_pr:` value (text after the colon)."""
+    value = raw.strip()
+    if not value:
+        return _one_pr_invalid("one_pr is empty")
+    if value[0] in "[{|>":
+        return _one_pr_invalid("one_pr must be a plain one-line reason, not a list, map or block")
+    if value[0] in "'\"":
+        if len(value) < 2 or value[-1] != value[0]:
+            return _one_pr_invalid("one_pr has an unbalanced quote")
+        value = value[1:-1].strip()
+        if not value:
+            return _one_pr_invalid("one_pr is empty")
+    elif value.lower() in ONE_PR_BARE:
+        return _one_pr_invalid("one_pr must be a reason, not a bare true/false/null value")
+    if len(value) > ONE_PR_MAX:
+        return _one_pr_invalid(f"one_pr is longer than {ONE_PR_MAX} characters")
+    if "@" in value:
+        return _one_pr_invalid("one_pr reason must not contain `@` (it is copied into the PR body and would notify that account)")
+    if ONE_PR_CLOSING_RE.search(value):
+        return _one_pr_invalid("one_pr reason has a closing keyword before an issue reference (it is copied into the PR body)")
+    return OnePr("valid", value, None)
+
+
+def one_pr(doc: PlanDoc) -> OnePr:
+    """Read the `one_pr` frontmatter key from the raw plan file. A written key is never read as absent."""
+    try:
+        lines = Path(doc.path).read_text().splitlines()
+    except (OSError, UnicodeDecodeError):
+        return _one_pr_invalid("plan file is unreadable")
+    if lines:
+        lines[0] = lines[0].removeprefix("\ufeff")
+    if not lines or lines[0].rstrip() != "---":
+        return OnePr("absent")
+    closed = False
+    block: list[str] = []
+    for line in lines[1:]:
+        if line.rstrip() == "---":
+            closed = True
+            break
+        block.append(line)
+    found = [m for m in (ONE_PR_KEY_RE.match(line) for line in block) if m]
+    if not found:
+        return OnePr("absent")
+    if not closed:
+        return _one_pr_invalid("frontmatter is never closed, so one_pr cannot be read")
+    for match in found:
+        if match.group(1) != "one_pr":
+            return _one_pr_invalid(f"misspelled key `{match.group(1)}`, the key is `one_pr`")
+        if match.group(2):
+            return _one_pr_invalid("one_pr must have no space before the colon")
+    if len(found) > 1:
+        return _one_pr_invalid("one_pr appears more than once")
+    return _one_pr_value(found[0].group(3))
 
 
 def parse_plan(path: str | Path) -> PlanDoc:
@@ -295,7 +419,8 @@ def parse_text(text: str, path: str | Path) -> PlanDoc:
         box = BOX_RE.match(line)
         if box and not in_progress:
             marker, content = box.group(1), box.group(2)
-            item = Box(_classify(marker, content), content, number, marker)
+            tag, tag_ok = box_marker(marker, content)
+            item = Box(_classify(marker, content), content, number, marker, tag, tag_ok)
             if current is not None:
                 current.boxes.append(item)
             else:

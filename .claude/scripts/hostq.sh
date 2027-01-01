@@ -8,8 +8,11 @@
 #
 # Usage:
 #   hostq.sh run [--label L] [--weight N] [--mem-need SIZE] [--max-wait SEC] [--exclusive] [--detach|--inline] -- <cmd> [args...]
-#   hostq.sh status [--all] [--json]      queue, running jobs, host pressure (--all adds the newest HOSTQ_STATUS_RECENT
-#                                         finished). Read-only: never deletes or marks lost; a waiting/running job whose
+#   hostq.sh status [--all] [--json] [--cmd] [--id <job>]
+#                                         queue, running jobs, host pressure (--all adds the newest HOSTQ_STATUS_RECENT
+#                                         finished). --json carries `session` and `mode` per job, and `cmd` (control
+#                                         characters turned to spaces; arguments may carry secrets) only with --cmd or
+#                                         --id. Read-only: never deletes or marks lost; a waiting/running job whose
 #                                         worker is gone is flagged worker_gone (JSON) / [worker gone] (text) until the
 #                                         governor marks it lost (next tick, about a minute)
 #   hostq.sh wait <id> [--max SEC]        follow a job's output until it ends; exits with its rc
@@ -89,7 +92,16 @@
 #     workers) lives in Docker's cgroup, so stopping a job does not stop those. Therefore a job that is
 #     cancelled, lost, or killed by a signal (rc >= 128) for a cwd inside a `.claude/worktrees/<slug>`
 #     also gets that worktree's compose stack `docker stop`ped (lib/host_stacks.py stop; logged to
-#     reap.log; HOSTQ_NO_STACK_STOP=1 disables). Containers are stopped, never removed.
+#     reap.log; HOSTQ_NO_STACK_STOP=1 disables, and on a `cancel` it is recorded on the job (`nostack`) so the worker's
+#     own end-of-job stop honours it too). Containers are stopped, never removed.
+#   * Cancel: TERM only, never KILL. A process is the job's when it is in the job's unit cgroup or has HOSTQ_JOB_ID=<id>
+#     in its environ (plus the worker while its pid and start time match), so a reused pid or process group is never
+#     signalled. `cancel` waits up to HOSTQ_CANCEL_WAIT s (default 10) for them to go and exits non-zero naming the
+#     survivors; the state is recorded `cancelled` first, and a `cancel` on a cancelled job that still has processes
+#     retries the stop. Jobs record the submitting Claude session (`session`, from CLAUDE_CODE_SESSION_ID); `status
+#     --json` lists `session` and `mode` per job, and `cmd` (whole command, control characters as spaces; arguments may
+#     carry secrets) only with `status --json --cmd` or `--id`; `status --id <job>` (repeatable) lists exactly those jobs
+#     in any state (how a caller finds a finished job's leftovers).
 #   * Cleanup: manual only for now. `cleanup` ignores the cooldown (HOSTQ_CLEANUP_COOLDOWN is read only by the later
 #     automatic trigger); a real run writes $HOSTQ_DIR/cleanup-stamp (its start epoch) at start, a dry run never does.
 #     One `cleanup` event per step and one `cleanup-end` per run; step output goes to cleanup.log prefixed `step=<name>`.
@@ -297,6 +309,16 @@ jread() { # var id key: first line of a single-line job file into var, no fork (
   _jr_out=""
   [ -z "${HOSTQ_TRACE_OPENS:-}" ] || jtrace "$2" "$3"
   if [ -r "$_jr_f" ]; then IFS= read -r _jr_out <"$_jr_f" || true; fi
+  return 0
+}
+
+jreadall() { # var id key: the WHOLE job file into var (a multi-line value too), no fork (empty when missing)
+  local -n _ja_out=$1
+  local _ja_f="$JOBS/$2/$3"
+  _ja_out=""
+  [ -z "${HOSTQ_TRACE_OPENS:-}" ] || jtrace "$2" "$3"
+  if [ -r "$_ja_f" ]; then IFS= read -r -d '' _ja_out <"$_ja_f" || true; fi
+  _ja_out=${_ja_out%$'\n'}
   return 0
 }
 
@@ -618,6 +640,9 @@ stop_stacks() { # id reason [ids-file: record the stopped containers so a rerun 
   local id=$1 reason=$2 cwd helper
   local -a record=()
   [ "${HOSTQ_NO_STACK_STOP:-0}" = 1 ] && return 0
+  # A cancel that was asked to leave the stack up (HOSTQ_NO_STACK_STOP=1 on the cancel) recorded that on the job, so
+  # the worker's own finish_job (its environment never saw the variable) honours it too.
+  ! jexists "$id" nostack || return 0
   cwd="$(jget "$id" cwd)"
   helper="$(dirname "$SELF")/lib/host_stacks.py"
   # test seam, only in test mode: a stray export in a live shell must never skip the real container stop
@@ -1446,6 +1471,7 @@ cmd_run() {
   jset "$id" maxwait "$maxwait"
   jset "$id" cwd "$PWD"
   jset "$id" cmd "$*"
+  jset "$id" session "${CLAUDE_CODE_SESSION_ID:-}" # the Claude session that submitted it (empty when unset)
   jset "$id" enq "$(now)"
   # Under the lock: the trust check comes first (this dir has no state yet, so it does not count), then the member
   # entry, then the watermark (raised only while the index is trusted, so it never passes an unindexed old-code dir
@@ -1858,30 +1884,113 @@ cmd_log() {
   cat "$JOBS/$1/out"
 }
 
+pid_parent() { # pid -> its parent pid (empty when unreadable)
+  local s
+  local -a f
+  s="$(cat "/proc/$1/stat" 2>/dev/null)" || return 0
+  s="${s##*) }"
+  read -ra f <<<"$s"
+  printf '%s' "${f[1]:-}"
+}
+
+# The processes that belong to a job: in its hostq-<id>.service cgroup, or with HOSTQ_JOB_ID=<id> in their environ
+# (the command's whole tree inherits it), or its worker when the recorded pid AND start time still match. A pid or
+# process group that merely shares a number with the job's recorded ones is never a member. Never the caller or its
+# ancestors, never a zombie. One pid per line. A process that only inherited HOSTQ_JOB_ID (not in the job's unit cgroup,
+# not the worker) is skipped when it is a Claude binary or a tmux (a long-lived child such as a tmux server or a Claude
+# session launched from the job; wt_stop refuses the same two kinds and never signals them), so `cancel` never signals it. Limit: a job whose own command is
+# claude (or tmux) run as a child of the worker only inherited the id, so `cancel` does not stop it (it fails safe).
+job_members() { # id
+  local id=$1 f pid p=$$ wpid wstart skip=" "
+  local -A seen=() cg=()
+  while is_uint "$p" && [ "$p" -gt 1 ]; do
+    skip+="$p "
+    p="$(pid_parent "$p")"
+  done
+  wpid="$(jget "$id" pid)"
+  wstart="$(jget "$id" pidstart)"
+  if is_uint "$wpid" && [ -n "$wstart" ] && [ "$(pid_start "$wpid")" = "$wstart" ]; then
+    seen[$wpid]=1
+    cg[$wpid]=1
+  fi
+  while IFS= read -r f; do
+    pid=${f#/proc/}
+    pid=${pid%%/*}
+    is_uint "$pid" || continue
+    seen[$pid]=1
+    case "$f" in */cgroup) cg[$pid]=1 ;; esac
+  done < <(
+    grep -lzxF "HOSTQ_JOB_ID=$id" /proc/[0-9]*/environ 2>/dev/null
+    grep -lE "hostq-${id}\.service" /proc/[0-9]*/cgroup 2>/dev/null
+  )
+  for pid in "${!seen[@]}"; do
+    case "$skip" in *" $pid "*) continue ;; esac
+    [ -n "${cg[$pid]:-}" ] || ! env_protected "$pid" || continue
+    pid_alive "$pid" && echo "$pid" # same-user members only: kill -0 fails on another user's process, which cancel could not signal anyway
+  done
+  return 0
+}
+
+env_protected() { # pid: a Claude binary or a tmux
+  local exe argv0
+  exe="$(readlink "/proc/$1/exe" 2>/dev/null)" || return 1
+  case "$exe" in */claude/versions/* | */tmux | */tmux" (deleted)") return 0 ;; esac
+  argv0="$(tr '\0' '\n' <"/proc/$1/cmdline" 2>/dev/null | head -n 1)"
+  case "${argv0##*/}" in claude | "claude "* | tmux | tmux:*) return 0 ;; esac
+  return 1
+}
+
+# Ask the job's processes to stop (TERM, never KILL) and wait up to HOSTQ_CANCEL_WAIT s (default 10) until none is left.
+# 0 = none left; 1 = some survive (named on stderr).
+stop_job_procs() { # id
+  local id=$1 pid left wait i
+  local -a pids
+  if [ "$(jget "$id" mode)" = unit ]; then
+    # cron, sandboxes and `env -i` shells lack XDG_RUNTIME_DIR, and without it `systemctl --user` cannot reach the bus
+    if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$UID" ]; then
+      XDG_RUNTIME_DIR="/run/user/$UID"
+      export XDG_RUNTIME_DIR
+    fi
+    # --no-block: the poll below owns the bounded wait (a blocking stop can take the unit's TimeoutStopSec, 30 s,
+    # and systemd then SIGKILLs what is left: that is the unit's own timeout, not something cancel sends)
+    systemctl --user stop --no-block "$(unit_name "$id").service" >/dev/null 2>&1 || true
+  fi
+  mapfile -t pids < <(job_members "$id")
+  for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  wait="${HOSTQ_CANCEL_WAIT:-10}"
+  is_uint "$wait" || wait=10
+  for ((i = 0; i <= wait * 5; i++)); do
+    left="$(job_members "$id" | tr '\n' ' ')"
+    [ -n "${left// /}" ] || return 0
+    [ "$i" -lt $((wait * 5)) ] && sleep 0.2
+  done
+  echo "hostq: job $id still has processes after ${wait}s: ${left}(they ignore TERM, or the unit stop failed)" >&2
+  return 1
+}
+
 cmd_cancel() {
-  local id="${1:-}" st pid
+  local id="${1:-}" st first=1
   require_job "$id"
   st="$(jget "$id" state)"
   case "$st" in
     waiting | running) ;;
+    cancelled) # a retry: only when processes of the job are still alive
+      first=0
+      if [ -z "$(job_members "$id")" ]; then echo "job $id already cancelled"; return 0; fi
+      ;;
     *) echo "job $id already $st"; return 0 ;;
   esac
-  pid="$(jget "$id" pid)"
-  ( flock -x 9
-    set_state "$id" cancelled
-    jset "$id" end "$(now)"
-    event cancel "$id" "label=$(jget "$id" label)" "was=$st" "caller=$(ancestry "$$")"
-    jset "$id" rc 130 ) 9>>"$LOCK"
-  stop_stacks "$id" cancel
-  if [ "$(jget "$id" mode)" = unit ]; then
-    systemctl --user stop "$(unit_name "$id").service" >/dev/null 2>&1 || true
-  elif [ -n "$pid" ]; then
-    local cmdpid
-    cmdpid="$(jget "$id" cmdpid)"
-    # the command runs in its own session (see cmd_worker), so the worker's group alone would miss it
-    [ "$(jget "$id" mode)" = inline ] || ! is_uint "$cmdpid" || kill -TERM -- "-$cmdpid" 2>/dev/null || true
-    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  if [ "$first" = 1 ]; then
+    # recorded BEFORE anything is signalled: the worker's finish_job reads it too (see stop_stacks)
+    [ "${HOSTQ_NO_STACK_STOP:-0}" != 1 ] || jset "$id" nostack 1
+    ( flock -x 9
+      set_state "$id" cancelled
+      jset "$id" end "$(now)"
+      event cancel "$id" "label=$(jget "$id" label)" "was=$st" "caller=$(ancestry "$$")"
+      jset "$id" rc 130 ) 9>>"$LOCK"
+    stop_stacks "$id" cancel
   fi
+  stop_job_procs "$id" || return 1
   echo "cancelled $id"
 }
 
@@ -1995,15 +2104,19 @@ cmd_index() { # hidden test seams / operator repair tools (see the header)
 }
 
 cmd_status() {
-  local all=0 json=0
+  local all=0 json=0 withcmd=0
+  local -a only=() # --id <job>: list exactly these jobs (any state) instead of the active ones
   while [ $# -gt 0 ]; do
     case "$1" in
       --all) all=1 ;;
       --json) json=1 ;;
+      --cmd) withcmd=1 ;;
+      --id) [ $# -ge 2 ] || die "--id needs a job id"; only+=("$2"); shift ;;
       *) die "unknown status flag '$1'" ;;
     esac
     shift
   done
+  [ "${#only[@]}" -eq 0 ] || withcmd=1 # asking for jobs by id includes their command
   init_state
   # Read-only: no gc, no lost marking. Rows come from the index members (trusted) or a full scan (untrusted, repaired
   # afterwards by a bounded reconcile). --all adds the newest HOSTQ_STATUS_RECENT finished non-members.
@@ -2057,11 +2170,20 @@ cmd_status() {
     fi
     index_reconcile index # bounded by HOSTQ_INDEX_LOCK_WAIT; on a timeout the rows above are still printed
   fi
+  if [ "${#only[@]}" -gt 0 ]; then
+    want=()
+    sts=()
+    for id in "${only[@]}"; do
+      [[ "$id" =~ ^[0-9]+-[0-9]+$ ]] || continue
+      jread st "$id" state
+      [ -z "$st" ] || { want[$id]=1; sts[$id]=$st; }
+    done
+  fi
   t="$(now)"
   local cpu mem
   cpu="$(psi_avg10 cpu)"
   mem="$(psi_avg10 memory)"
-  local label weight excl enq start end rc jcwd
+  local label weight excl enq start end rc jcwd jcmd jsession jmode
   if [ "$json" = 1 ]; then
     local first=1
     printf '{"now_epoch":%s,"now_utc":"%s","slots":%s,"cpu_psi":%s,"mem_psi":%s,"load1":%s,"jobs":[' \
@@ -2076,11 +2198,19 @@ cmd_status() {
       jread label "$id" label
       jread excl "$id" exclusive
       jread jcwd "$id" cwd
-      printf '{"id":%s,"label":%s,"state":%s,"weight":%s,"exclusive":%s,"enq":%s,"start":%s,"end":%s,"rc":%s,"cwd":%s,"worker_gone":%s}' \
+      jcmd=""
+      if [ "$withcmd" = 1 ]; then # opt-in: arguments may carry secrets
+        jreadall jcmd "$id" cmd
+        jcmd=${jcmd//[[:cntrl:]]/ } # the whole command, control characters as spaces (json_str would delete them)
+        jcmd=",\"cmd\":$(json_str "$jcmd")"
+      fi
+      jread jsession "$id" session
+      jread jmode "$id" mode
+      printf '{"id":%s,"label":%s,"state":%s,"weight":%s,"exclusive":%s,"enq":%s,"start":%s,"end":%s,"rc":%s,"cwd":%s%s,"session":%s,"mode":%s,"worker_gone":%s}' \
         "$(json_str "$id")" "$(json_str "$label")" "$(json_str "$st")" \
         "$(jnum "$id" weight)" "$([ "$excl" = 1 ] && echo true || echo false)" \
         "$(jnum "$id" enq)" "$(jnum "$id" start)" "$(jnum "$id" end)" "$(jnum "$id" rc)" \
-        "$(json_str "$jcwd")" "$gone"
+        "$(json_str "$jcwd")" "$jcmd" "$(json_str "$jsession")" "$(json_str "$jmode")" "$gone"
     done
     printf ']'
     [ "$all" = 0 ] || printf ',"recent_limit":%s' "$limit"

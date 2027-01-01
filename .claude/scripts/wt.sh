@@ -5,7 +5,8 @@
 # Usage:
 #   wt.sh new [--init] <repo> <branch>   create the worktree for <branch> (make wt-new REPO=.. BRANCH=.. [INIT=1])
 #   wt.sh ls [<repo>]           list every worktree (primary included), all repos or one
-#   wt.sh rm [--init] <repo> <branch>    remove the worktree checked out on <branch> (never --force)
+#   wt.sh rm [--init] [--unattended] [--live-sessions <ids>] <repo> <branch>
+#                               remove the worktree checked out on <branch> (never --force)
 #   wt.sh -h | --help           this text
 #
 # A thin dispatcher. <slug> = sanitize(<branch>), computed once by `new`. When the repo's own
@@ -31,10 +32,19 @@
 #
 # Env:
 #   STRONGHOLD_DIR   override the stronghold root (test seam; default: this script's checkout)
+#   WT_STOP_WAIT     `rm` only: seconds the stop helper waits for what it signalled (default: its own, 20)
 #   WT_FROM          `new` only: cut a new branch at this commit sha instead of origin/<default>
 #                    (make wt-new ... FROM=<sha>; an owned worktree-new target gets from=<sha>)
 #
-# Exit: 0 ok, 1 refused or failed, 2 usage.
+# `rm` first refuses a dirty worktree (nothing touched), then stops what runs inside it (lib/wt_stop.py:
+# processes and hostq jobs whose cwd is in it) and removes it only when that came back clean. The delete
+# itself runs in its own session under a per-worktree lock, so killing the caller does not leave it half done.
+# A repo-owned `worktree-rm` recipe therefore runs non-interactively: under setsid, stdin from /dev/null, no
+# controlling TTY, and its output goes to a log that is shown only when the recipe ends (so it cannot prompt).
+# `--unattended` (the watcher) also keeps a worktree with a terminal holder or a Claude descendant, and
+# `--live-sessions` names the sessions whose hostq jobs must not be cancelled; neither is used by `make wt-rm`.
+#
+# Exit: 0 ok, 1 refused or failed, 2 usage, 4 rm refused because the worktree is in use (or a delete is running).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,6 +62,11 @@ REPO_DIR=""
 OWNED=0
 # 1 when --init was passed.
 INIT=0
+# `rm` only: --unattended (the watcher: never take what may be in use) and --live-sessions <ids>
+# (LIVE_SET=1 even when the list is empty; passed to the stop helper unchanged).
+UNATTENDED=0
+LIVE_SET=0
+LIVE_SESSIONS=""
 # Set by _wt_repo_dir: 1 when the repo is the stronghold itself (no seam keys, links, ports or env file).
 STRONGHOLD_MODE=0
 # Set by _wt_find_branch.
@@ -520,12 +535,108 @@ cmd_rm() {
     wt_die "worktree $path is locked; run git worktree unlock first"
     return 1
   fi
+  if ! _wt_rm_paths "$path"; then
+    wt_die "cannot create the removal lock for $path; nothing stopped"
+    return 1
+  fi
+  # A delete already running reads as dirty (half-deleted), so this comes before the dirty check.
+  # Opening the lock file is its own step, so an unopenable file is not mistaken for a busy lock below.
+  if ! { : 9> "$WT_RM_LOCK"; } 2> /dev/null; then
+    wt_die "cannot open the removal lock $WT_RM_LOCK for $path; nothing stopped"
+    return 1
+  fi
+  if ! ( flock -n 9 ) 9> "$WT_RM_LOCK"; then
+    wt_die "a removal of $path is already running (lock $WT_RM_LOCK); nothing stopped"
+    return 4
+  fi
+  if [ -d "$path" ]; then
+    local status_out
+    if ! status_out="$(git -C "$path" status --porcelain 2>&1)"; then
+      wt_die "cannot read the git status of $path ($status_out); worktree left in place, nothing stopped"
+      return 1
+    fi
+    if [ -n "$status_out" ]; then
+      wt_die "worktree $path has uncommitted changes; nothing stopped"
+      return 1
+    fi
+  fi
+  _wt_rm_stop "$path" || return $?
+  if [ ! -d "$path" ]; then
+    # `make -C <path>` cannot run in a directory that is gone: git's own cleanup is all that is left.
+    if [ "$OWNED" -eq 1 ]; then
+      wt_warn "$path is missing on disk; the repo's worktree-rm teardown was skipped"
+    fi
+    _wt_rm_generic "$repo" "$path"
+    return $?
+  fi
   if [ "$OWNED" -eq 1 ]; then
-    local owned_rc=0
-    make -C "$path" worktree-rm || owned_rc=$?
-    return "$owned_rc"
+    # The recipe deletes inside itself (compose down, dev servers, git worktree remove), so all of it
+    # runs detached.
+    _wt_detached make -C "$path" worktree-rm
+    return $?
   fi
   _wt_rm_generic "$repo" "$path"
+}
+
+# _wt_rm_paths <path> — sets WT_RM_LOCK and WT_RM_LOG under the repo's shared git dir (outside the
+# worktree, so deleting the worktree never deletes them).
+WT_RM_LOCK=""
+WT_RM_LOG=""
+_wt_rm_paths() {
+  local path="$1" gitdir
+  gitdir="$(git -C "$REPO_DIR" rev-parse --path-format=absolute --git-common-dir)" || return 1
+  mkdir -p "$gitdir/wt-rm" || return 1
+  WT_RM_LOCK="$gitdir/wt-rm/$(basename -- "$path").lock"
+  WT_RM_LOG="$gitdir/wt-rm/$(basename -- "$path").log"
+}
+
+# _wt_rm_stop <path> — run the stop helper; return 0 only when it came back clean or stopped.
+# Exit 4 from the helper (in use) is returned as 4; every other non-zero status, a crash or a missing
+# python3 as 1. Nothing is removed in either case.
+_wt_rm_stop() {
+  local path="$1" out rc=0 log
+  local -a args=(stop "$path" --json)
+  if [ -n "${WT_STOP_WAIT:-}" ]; then args+=(--wait "$WT_STOP_WAIT"); fi
+  if [ "$UNATTENDED" -eq 1 ]; then args+=(--unattended); fi
+  if [ "$LIVE_SET" -eq 1 ]; then args+=(--live-sessions "$LIVE_SESSIONS"); fi
+  out="$(python3 "$SCRIPT_DIR/lib/wt_stop.py" "${args[@]}" 2>&1)" || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  log="${HOME:-}/.local/state/hostq/wt-stop.log"
+  if [ "${STAGE_CHAIN_TEST:-}" = "1" ] && [ -n "${WT_STOP_LOG:-}" ]; then
+    log="$WT_STOP_LOG"
+  fi
+  wt_die "worktree $path kept: wt_stop exited $rc: $out (log: $log)"
+  if [ "$rc" -eq 4 ]; then
+    return 4
+  fi
+  return 1
+}
+
+# _wt_detached <cmd...> — run the deleting command in its own session, holding the per-worktree lock
+# for as long as it runs, with its output in a log file; killing this process group does not stop it.
+# Prints the output afterwards (stdout on success, stderr otherwise). Exit 4 only when the lock is busy.
+_wt_detached() {
+  local rc=0
+  # The log is opened only once the lock is held, so a racing second rm never truncates it. 99 is flock's
+  # "lock busy" code, so a command that itself exits 99 is mapped to 1 inside the inner sh.
+  setsid --wait flock -n -E 99 "$WT_RM_LOCK" \
+    sh -c 'exec > "$0" 2>&1; "$@"; rc=$?; if [ "$rc" -eq 99 ]; then rc=1; fi; exit "$rc"' "$WT_RM_LOG" "$@" \
+    > /dev/null 2>&1 < /dev/null || rc=$?
+  if [ "$rc" -eq 0 ]; then
+    cat "$WT_RM_LOG"
+    return 0
+  fi
+  if [ "$rc" -eq 99 ]; then
+    wt_die "a removal is already running (lock $WT_RM_LOCK); nothing removed"
+    return 4
+  fi
+  cat "$WT_RM_LOG" >&2
+  if [ "$rc" -eq 4 ]; then
+    rc=1  # 4 is reserved for "in use"
+  fi
+  return "$rc"
 }
 
 _wt_rm_generic() {
@@ -588,7 +699,8 @@ _wt_rm_generic() {
   fi
 
   # Non-force on purpose: git's refusal (dirty, untracked, locked) is surfaced verbatim.
-  git -C "$REPO_DIR" worktree remove "$path" || return 1
+  # It runs detached: once started, ending the caller's process group must not leave it half done.
+  _wt_detached git -C "$REPO_DIR" worktree remove "$path" || return $?
   printf 'wt: removed %s\n' "$path"
 }
 
@@ -644,9 +756,22 @@ cmd_ls() {
 
 main() {
   local arg cmd="" a1="" a2="" extra="" count=0
-  for arg in "$@"; do
+  while [ "$#" -gt 0 ]; do
+    arg="$1"
+    shift
     case "$arg" in
       --init) INIT=1 ;;
+      --unattended) UNATTENDED=1 ;;
+      --live-sessions)
+        if [ "$#" -eq 0 ]; then
+          printf 'wt.sh: --live-sessions needs a value (a comma-separated id list, possibly empty)\n' >&2
+          usage
+          return 2
+        fi
+        LIVE_SET=1
+        LIVE_SESSIONS="$1"
+        shift
+        ;;
       -h | --help)
         sed -n '2,/^# Exit:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
         return 0
@@ -673,6 +798,10 @@ main() {
   fi
   case "$cmd" in
     new | rm)
+      if [ "$cmd" = "new" ] && { [ "$UNATTENDED" -eq 1 ] || [ "$LIVE_SET" -eq 1 ]; }; then
+        usage
+        return 2
+      fi
       if [ "$count" -ne 3 ] || [ -z "$a1" ] || [ -z "$a2" ]; then
         usage
         return 2

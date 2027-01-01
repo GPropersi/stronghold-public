@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator
 from pathlib import Path
 
+import secret_digest
 import wf_lint_base as base
 
 MOCK_PNG_RE = re.compile(r"^plans/.*/(mocks|mockup|mockups)/.*\.png$", re.IGNORECASE)
@@ -61,9 +62,12 @@ def _scan_line(line: str, allowed: set[str]) -> list[str]:
     names = []
     for name, pattern in SECRET_PATTERNS:
         for match in pattern.finditer(line):
-            if match.group(0) not in allowed:
-                names.append(name)
-                break
+            if match.group(0) in allowed:
+                continue
+            if name == "hex-64" and secret_digest.is_digest_context(line, match.start(), match.end()):
+                continue
+            names.append(name)
+            break
     return names
 
 

@@ -271,6 +271,78 @@ def append_events(events: list[dict], rotate: bool = True) -> None:
         os.close(fd)
 
 
+# ----------------------------------------------------------------------------- memory records
+
+MEMORY_FILE = "memory.jsonl"
+MEMORY_MAX_BYTES = 1024 * 1024
+MEMORY_KEEP = 2
+MEMORY_TAIL_BYTES = 4096
+
+
+def memory_path() -> Path:
+    return state_dir() / MEMORY_FILE
+
+
+def append_memory(record: dict) -> None:
+    """One JSON line, appended atomically (O_APPEND). At 1 MB the file rotates and two old files are kept. Callers hold
+    the tick lock, so two writers never rotate at once."""
+    ensure_state()
+    path = memory_path()
+    with contextlib.suppress(OSError):
+        if path.stat().st_size >= MEMORY_MAX_BYTES:
+            for index in range(MEMORY_KEEP, 0, -1):
+                source = path if index == 1 else path.with_name(f"{MEMORY_FILE}.{index - 1}")
+                if source.exists():
+                    os.replace(source, path.with_name(f"{MEMORY_FILE}.{index}"))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.write(fd, (json.dumps(record, sort_keys=True) + "\n").encode())
+    finally:
+        os.close(fd)
+
+
+def _memory_lines(path: Path) -> list[dict]:
+    records: list[dict] = []
+    try:
+        text = path.read_text()
+    except OSError:
+        return records
+    for line in text.splitlines():
+        with contextlib.suppress(ValueError):
+            data = json.loads(line)
+            if isinstance(data, dict):
+                records.append(data)
+    return records
+
+
+def read_last_memory() -> dict | None:
+    """The newest record, read from the file tail (no whole-file read); None when there is none."""
+    path = memory_path()
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - MEMORY_TAIL_BYTES))
+            tail = handle.read().decode(errors="replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        with contextlib.suppress(ValueError):
+            data = json.loads(line)
+            if isinstance(data, dict) and stage_chain.is_int(data.get("ts")):
+                return data
+    return None
+
+
+def read_memory_records(since: int) -> list[dict]:
+    """Every record with `ts >= since`, oldest file first (the rotated files included)."""
+    path = memory_path()
+    records: list[dict] = []
+    for candidate in [path.with_name(f"{MEMORY_FILE}.{i}") for i in range(MEMORY_KEEP, 0, -1)] + [path]:
+        records.extend(_memory_lines(candidate))
+    return [r for r in records if stage_chain.is_int(r.get("ts")) and r["ts"] >= since]
+
+
 # ----------------------------------------------------------------------------- OFF, mode, config, proofs
 
 def read_off() -> bool | None:
@@ -282,6 +354,16 @@ def read_off() -> bool | None:
     except OSError:
         return None
     return True
+
+
+def launch_hold() -> str | None:
+    """None when chaining is on and live, else why not (the kill switch is set or cannot be checked, or the mode is not
+    live). Read right before anything the watcher does to the world: a launch, a stop, a removal."""
+    if read_off() is not False:
+        return "the kill switch is set (or cannot be checked)"
+    if read_mode() != "live":
+        return "the mode is not live"
+    return None
 
 
 def create_off(by: str) -> None:
@@ -327,19 +409,19 @@ def load_config() -> dict:
         text = path.read_text()
     except FileNotFoundError:
         return config
-    except OSError:
-        return {"valid": False}
+    except OSError as exc:
+        return {"valid": False, "problem": f"{path} is unreadable ({exc.strerror or type(exc).__name__})"}
     try:
         data = json.loads(text)
-    except ValueError:
-        return {"valid": False}
+    except ValueError as exc:
+        return {"valid": False, "problem": f"{path} is not valid JSON ({exc})"}
     if not isinstance(data, dict):
-        return {"valid": False}
+        return {"valid": False, "problem": f"{path} must hold a JSON object"}
     for key, (low, high) in CONFIG_KEYS.items():
         if key in data:
             value = data[key]
             if not stage_chain.is_int(value) or not low <= value <= high:
-                return {"valid": False}
+                return {"valid": False, "problem": f"{key} must be {low}..{high}, got {repr(value)[:40]}"}
             config[key] = value
     # rehearsal key: shortens the parking wait. Lenient on purpose: anything but a whole number of seconds inside the
     # bounds is ignored, so a bad value is the 48 hour default (never "park at once", never "never park")
@@ -465,6 +547,57 @@ def prune_retention(chains: list[dict], config: dict, stamp: int, force: bool = 
     with contextlib.suppress(OSError):
         write_atomic(marker, f"{stamp}\n")
     return done
+
+
+USAGE_EPISODE_FILE = "usage-episode.json"
+EPISODE_KEYS = ("schema", "started_at", "reset_at", "hold_until", "rate_type", "models", "unknown_reset", "chains")
+
+
+EPISODE_OPTIONAL = {"probes": 0, "last_probe_at": None, "messaged": False, "further_sent": False}  # added by Step 6; a record without them reads these
+
+
+def episode_ok(rec: object) -> bool:
+    """Is a saved usage episode well formed? Anything else is read as a damaged record (the hold then covers everything)."""
+    return isinstance(rec, dict) and rec.get("schema") == 1 and set(EPISODE_KEYS) <= set(rec) <= {*EPISODE_KEYS, *EPISODE_OPTIONAL} \
+        and all(stage_chain.is_int(rec[k]) for k in ("started_at", "hold_until")) \
+        and (stage_chain.is_int(rec.get("probes", 0)) and rec.get("probes", 0) >= 0) \
+        and (rec.get("last_probe_at") is None or stage_chain.is_int(rec["last_probe_at"])) \
+        and all(isinstance(rec.get(k, False), bool) for k in ("messaged", "further_sent")) \
+        and (rec["reset_at"] is None or stage_chain.is_int(rec["reset_at"])) \
+        and (rec["rate_type"] is None or isinstance(rec["rate_type"], str)) \
+        and (rec["models"] is None or (isinstance(rec["models"], list) and all(isinstance(m, str) for m in rec["models"]))) \
+        and isinstance(rec["unknown_reset"], bool) \
+        and isinstance(rec["chains"], list) and all(isinstance(c, str) for c in rec["chains"])
+
+
+def read_episode() -> tuple[dict | None, bool]:
+    """(record, damaged): the persisted usage-limit episode. No file is `(None, False)`: no hold. A file that cannot be
+    read or parsed, or whose shape is wrong, is `(None, True)`: the hold fails closed and covers every stage."""
+    path = state_dir() / USAGE_EPISODE_FILE
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return None, False
+    except (OSError, UnicodeDecodeError):
+        return None, True
+    try:
+        rec = json.loads(text)
+    except ValueError:
+        return None, True
+    if not episode_ok(rec):
+        return None, True
+    for key, default in EPISODE_OPTIONAL.items():
+        rec.setdefault(key, default)
+    return rec, False
+
+
+def write_episode(rec: dict) -> None:
+    ensure_state()
+    write_atomic(state_dir() / USAGE_EPISODE_FILE, json.dumps(rec, sort_keys=True) + "\n")
+
+
+def clear_episode() -> None:
+    (state_dir() / USAGE_EPISODE_FILE).unlink(missing_ok=True)
 
 
 def read_heartbeat(name: str = "heartbeat") -> int | None:

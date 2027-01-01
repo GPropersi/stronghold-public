@@ -4,8 +4,10 @@ stage_chain, stage_result, plan_parse, plan_naming and the standard library (nev
 
 from __future__ import annotations
 
+import datetime
 import sys
 import time
+import zoneinfo
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -21,6 +23,106 @@ def age(seconds: int) -> str:
         if seconds >= size:
             return f"{seconds // size}{unit}"
     return f"{seconds}s"
+
+
+USAGE_FAR = 86400  # a reset more than this far away is named with its day
+
+
+def usage_time(stamp: object, now: int, weekly: bool = False) -> str:
+    """A usage-limit time as the user reads it, Pacific time with UTC alongside. Near: `4:00 AM PST (12:00 UTC)`; a weekly
+    limit or one more than 24 h away names the day: `Thu Dec 31, 4:00 AM PST (Thu 12:00 UTC)`. `unknown` for no time."""
+    if not stage_chain.is_int(stamp):
+        return "unknown"
+    try:
+        utc = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc)
+    except (OverflowError, ValueError, OSError):
+        return "unknown"
+    far = weekly or stamp - now > USAGE_FAR
+    try:
+        local = utc.astimezone(zoneinfo.ZoneInfo("America/Los_Angeles"))
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, OSError, OverflowError):
+        return utc.strftime("%a %b %-d, %H:%M UTC" if far else "%H:%M UTC")
+    if far:
+        return f"{local.strftime('%a %b %-d, %-I:%M %p %Z')} ({utc.strftime('%a %H:%M')} UTC)"
+    return f"{local.strftime('%-I:%M %p %Z')} ({utc.strftime('%H:%M')} UTC)"
+
+
+MODEL_NAMES = {"seven_day_opus": "Opus", "seven_day_sonnet": "Sonnet"}
+
+
+def usage_label(rate_type: object) -> str | None:
+    """`session`, `weekly`, or the model a model-specific weekly limit names; None for a kind nobody knows."""
+    if not isinstance(rate_type, str):
+        return None
+    if rate_type in MODEL_NAMES:
+        return MODEL_NAMES[rate_type]
+    if rate_type == "five_hour":
+        return "session"
+    return "weekly" if rate_type.startswith("seven_day") else None
+
+
+def reset_phrase(rec: dict, now: int) -> str:
+    """When the limit resets, without the closing period: `Resets <time>` or `Reset time unknown`."""
+    if rec["unknown_reset"]:
+        return "Reset time unknown"
+    label = usage_label(rec.get("rate_type"))
+    return f"Resets {usage_time(rec['reset_at'], now, label not in (None, 'session'))}"
+
+
+def usage_message(rec: dict, chains: int, plan: str, now: int) -> str:
+    """The one message of a usage-limit episode (info, sent at once)."""
+    label = usage_label(rec.get("rate_type"))
+    model = rec.get("rate_type") in MODEL_NAMES
+    head = "Claude usage limit reached" + (f" ({label} limit)" if label else "") + ("; only its stages are paused" if model else "") + "."
+    when = reset_phrase(rec, now) + ("; one chain retries every 30 minutes." if rec["unknown_reset"] else ".")
+    paused = "1 chain paused so far; it continues by itself." if chains == 1 else \
+        f"{chains} chains paused so far; they continue by themselves."
+    return f"{head} {when} {paused} To try sooner: make chain-resume PLAN={plan}."
+
+
+def usage_change_message(rec: dict, widened: bool, plan: str, now: int) -> str:
+    """The one further message of an episode: the hold now covers every stage, or its end moved more than an hour later."""
+    what = "all chains are now paused" if widened else "now resets later"
+    when = reset_phrase(rec, now) + "."
+    return f"Claude usage limit changed: {what}. {when} To try sooner: make chain-resume PLAN={plan}."
+
+
+def usage_exhausted_text(plans: list[str]) -> str:
+    """The one notice of an exhausted probe run: each chain's resume command whole while they fit, then `+N more`."""
+    lead = f"{stage_chain.USAGE_EXHAUSTED_REASON}; resume each with"
+    chosen: list[str] = []
+    for index, plan in enumerate(plans):
+        left = len(plans) - index - 1
+        tail = f"; +{left} more: make chain-ls" if left else ""
+        text = f"{lead}: " + "; ".join([*chosen, f"make chain-resume PLAN={plan}"]) + tail
+        if len(text) > stage_chain.MAX_NOTICE and chosen:
+            break
+        if len(text) > stage_chain.MAX_NOTICE:
+            return f"{lead}: +{len(plans)} more: make chain-ls"[:stage_chain.MAX_NOTICE]
+        chosen.append(f"make chain-resume PLAN={plan}")
+    left = len(plans) - len(chosen)
+    return f"{lead}: " + "; ".join(chosen) + (f"; +{left} more: make chain-ls" if left else "")
+
+
+def usage_hold_text(hold: dict | None, chain: dict) -> str | None:
+    """What a chain that a usage hold covers says it is waiting for (`hold` from `stage_chain_usage.hold_view`): until
+    when it waits, or when the next probe runs, and the one command that ends it. None when no hold covers this chain."""
+    if not isinstance(hold, dict):
+        return None
+    now = hold["now"]
+    command = f"make chain-resume PLAN={hold['plan']}" if hold.get("plan") else "make chain-ls"
+    if chain["state"] == "usage-limited":
+        command = f"make chain-resume PLAN={chain['repo']}/{chain['plan']}"
+        slot = chain.get("usage_release_at")
+        if stage_chain.is_int(chain.get("usage_reset_at")):
+            until = max(chain["usage_reset_at"] + stage_chain.USAGE_HOLD, slot if stage_chain.is_int(slot) else 0)
+            return f"held until {usage_time(until, now, hold['weekly'])}; {command} ends it"
+        return f"held (usage limit, reset time unknown); next probe {usage_time(hold['next_probe'], now)}; {command} ends it"
+    if not str(chain.get("last_hold") or "").endswith("a usage limit is in force"):
+        return None  # only a chain whose wanted launch the hold actually refused
+    if hold["unknown"]:
+        return f"held (usage limit, reset time unknown); next probe {usage_time(hold['next_probe'], now)}; {command} ends it"
+    return f"held until {usage_time(hold['until'], now, hold['weekly'])} (usage limit); {command} ends it"
 
 
 def unconfirmed_launch(chain: dict) -> bool:
@@ -39,7 +141,7 @@ def retry_text(chain: dict) -> str:
     return f"rechecks by itself at {when}, try {retry['count'] + 1} of {stage_chain.LIMITS['max_retries_per_stage']}"
 
 
-def next_action(chain: dict, session_gone: bool | None = None, facts: dict | None = None) -> str:
+def next_action(chain: dict, session_gone: bool | None = None, facts: dict | None = None, hold: dict | None = None) -> str:
     """What the user does next. `session_gone` True (the listing shows the waiting session was closed) swaps "settle it in
     its chat" for the resume command; None (unknown) and False keep the usual text. `facts` (the session facts of
     `stage_chain.resume_subject`, as `chain-resume` reads them) makes a stopped chain name `chain-resume` only when it will
@@ -54,6 +156,7 @@ def next_action(chain: dict, session_gone: bool | None = None, facts: dict | Non
         "usage-limited": "wait for the usage limit to reset",
         "waiting-ui-push": "run /git-push yourself",
         "waiting-merge": f"merge PR {chain.get('pr')}",
+        "main-watch": "nothing; the chain watches the runs on main and goes on by itself",
         "waiting-capacity": "starts by itself when there is room",
         "waiting-retry": retry_text(chain),
         "needs-user": f"decide, then {stage_chain.resume_command(chain)}",
@@ -61,6 +164,13 @@ def next_action(chain: dict, session_gone: bool | None = None, facts: dict | Non
         "parked": f"{stage_chain.resume_command(chain)} when ready",
     }
     text = table.get(state, "-")
+    if state == "usage-limited" and str(chain.get("last_hold") or "").startswith("usage-reset-passed:no capacity"):
+        text = "the usage reset has passed; the resume waits for room and starts by itself"
+    elif state in ("usage-limited", "starting", "running", "waiting-capacity", "waiting-retry", "waiting-merge",
+                   "waiting-ui-push", "main-watch"):
+        held = usage_hold_text(hold, chain)  # the usage hold's own end, in Pacific time, and the one command that ends it
+        if held is not None:
+            text = held
     named = stage_chain.named_stop_line(chain) if state in ("needs-user", "blocked") else None
     mode, why = stage_chain.resume_help(chain, facts) if isinstance(facts, dict) and state in ("needs-user", "blocked") \
         else ("fresh", "")

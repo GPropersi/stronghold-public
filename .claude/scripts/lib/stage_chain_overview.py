@@ -26,6 +26,7 @@ import plan_parse  # noqa: E402
 import stage_chain  # noqa: E402
 import stage_chain_sessions  # noqa: E402
 import stage_chain_text as text  # noqa: E402
+import stage_chain_usage as stage_usage  # noqa: E402
 import stage_chain_window as win_mod  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
 import stage_result  # noqa: E402
@@ -92,9 +93,9 @@ def open_fact(path: Path) -> dict:
 
 def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: list[dict], now: int,
              stopped: tuple[str, ...] | list[str] | set[str] = (), unreadable: tuple[str, ...] | list[str] = (),
-             gone: dict[str, bool | None] | None = None) -> dict:
+             gone: dict[str, bool | None] | None = None, hold: dict | None = None) -> dict:
     """The four groups of rows plus `not_started` (how many open plans nobody has started) and `unreadable` (names).
-    `gone` maps a chain id to "its waiting session was closed" (True), live (False) or unknown (None / absent)."""
+    `hold` is the usage hold (`stage_chain_usage.hold_view`): a held chain's row says until when it waits. `gone` maps a chain id to "its waiting session was closed" (True), live (False) or unknown (None / absent)."""
     stopped = set(stopped)
     gone = gone or {}
     open_facts = {(f["bucket"], f["stem"]): f for f in plans if f.get("state") == "open"}
@@ -106,7 +107,7 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
         if chain.get("state") not in stage_chain.TERMINAL and not chain.get("shadow"):
             live_plans.add((chain["repo"], chain["plan"]))
     for key, group in cw.owner_groups(chains, runs).items():
-        row_group, row = chained_row(key, group, open_facts, completed, now, stopped, gone)
+        row_group, row = chained_row(key, group, open_facts, completed, now, stopped, gone, hold)
         if row is None:
             continue
         out[row_group].append(row)
@@ -126,7 +127,7 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
 
 
 def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: int, stopped: set,
-                gone: dict[str, bool | None] | None = None) -> tuple[str, dict | None]:
+                gone: dict[str, bool | None] | None = None, hold: dict | None = None) -> tuple[str, dict | None]:
     repo, plan = group["repo"], group["plan"]
     live_chains = [c for c in group["chains"] if c.get("state") not in stage_chain.TERMINAL]
     live_runs = [r for r in group["runs"] if cw.masters.is_unfinished(r)]
@@ -142,7 +143,7 @@ def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: in
             name = "recently_done"  # past 24 h a still-waiting chain on a done plan goes back to needs_you
         else:
             name = "needs_you" if waiting else "running"
-        return name, build_row(key, repo, plan, driver, run, chain, now, stopped, gone)
+        return name, build_row(key, repo, plan, driver, run, chain, now, stopped, gone, hold)
     finished = [x for x in group["chains"] + group["runs"] if x.get("state") == "finished" and stage_chain.is_int(x.get("state_since"))
                 and now - x["state_since"] < DONE_WITHIN]
     if not finished:
@@ -158,13 +159,13 @@ def since_of(item: dict, now: int) -> int:
 
 
 def build_row(key: str, repo: str, plan: str, driver: dict, run: dict | None, chain: dict | None, now: int, stopped: set,
-              gone: dict[str, bool | None] | None = None) -> dict:
+              gone: dict[str, bool | None] | None = None, hold: dict | None = None) -> dict:
     if run is not None:
         where = text.master_where(run) + (f" - {text.chain_where(chain)}" if chain is not None else "")
     else:
         where = text.chain_where(chain) if chain is not None else "-"
     nxt = text.master_next_action(driver) if "master_id" in driver else \
-        text.next_action(driver, (gone or {}).get(driver.get("chain_id")))
+        text.next_action(driver, (gone or {}).get(driver.get("chain_id")), None, hold)
     pr = (chain or {}).get("pr_url") or ""
     return {"title": text.plan_title(repo, plan), "plan": key, "where": where, "since": since_of(driver, now), "next": nxt,
             "link": pr if isinstance(pr, str) else "", "owner": key, "remark": STOPPED_REMARK if key in stopped else ""}
@@ -401,7 +402,8 @@ class RealSource:
             board = plan_lifecycle.board_data(stage_result.plans_dir(), datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date())
         except Exception as exc:  # noqa: BLE001 - the board only adds "what starts next"
             bad_plans.append(f"plan board ({type(exc).__name__})")
-        return overview(chains, runs, board, plans, now, stopped_owners(cw.load_saved(), now), bad + bad_plans, gone)
+        return overview(chains, runs, board, plans, now, stopped_owners(cw.load_saved(), now), bad + bad_plans, gone,
+                        stage_usage.hold_view(chains, now))
 
 
 # ----------------------------------------------------------------------------- the watch loop

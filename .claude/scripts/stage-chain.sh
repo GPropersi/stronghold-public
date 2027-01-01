@@ -12,6 +12,9 @@
 #                                       them, nothing changed; exit 1 = plan-mark failed, nothing changed)
 #   stage-chain.sh after-merge <repo>/<plan>   start the after-merge checks by hand for a merged plan with no live chain (user
 #                                       only; exit 2 = not enabled yet / not merged / stronghold plan; same refusals as start otherwise)
+#   stage-chain.sh void-split <repo>/<plan> [--in-session]   set aside the unbuilt parts of a plan's split so git-push can push
+#                                       again (split-pr's heal; closes an open original PR first; exit 20 = refused, nothing
+#                                       changed; exit 25 = held: a part's PR is open or GitHub could not be asked, nothing changed)
 #   stage-chain.sh off [--stop] | on | mode | live [--confirm] | observe
 #   stage-chain.sh policy <repo>/<plan> [--session ID]
 #   stage-chain.sh tick                 the watcher; cron runs it every minute (see below)

@@ -37,7 +37,7 @@ From `~/code`, as separate Bash calls:
 1. `git -C ~/code/<repo-dir> fetch origin <Default branch>`; the sha of `origin/<Default branch>` is `<checked-sha>` (the record's `checked_at`). `<checkout-branch>` is `after-merge/<plan-name>-<first 8 characters of checked-sha>`: `wt-rm` keeps the local branch and `wt-new` reuses an existing one without looking at `FROM`, so a name without the sha would check an earlier run's old code.
 2. `make wt-ls REPO=<repo-dir>`. A killed, context-exhausted or lost run never reaches the cleanup below, so if a worktree whose branch is `after-merge/<plan-name>-` plus 8 hex characters is left over, run `make wt-rm REPO=<repo-dir> BRANCH=<that branch>` on it first. The branch is local only and never pushed, so discarding the worktree loses nothing.
 3. `make wt-new REPO=<repo-dir> BRANCH=<checkout-branch> FROM=<checked-sha>`, then `git -C <worktree> rev-parse HEAD`: it must print `<checked-sha>`. If it does not, check nothing and write the `blocked` record. This works when the plan's own branch and worktree are gone and for a plan in `completed/`. Low memory: `~/code/.claude/scripts/wait-capacity.sh <repo-dir>`, then retry.
-4. At the end, on EVERY path that made a checkout (done, asked, blocked; a refusal makes none), `make wt-rm REPO=<repo-dir> BRANCH=<checkout-branch>`.
+4. At the end, on EVERY path that made a checkout (done, asked, blocked; a refusal makes none), `make wt-rm REPO=<repo-dir> BRANCH=<checkout-branch>`. It stops what runs inside the checkout first; a refusal (exit 1 or 4) is reported in one line and never forced or retried by hand.
 
 A repo with no worktree support: run read-only checks in the primary clone only (no stack, no edits) and ask for the rest.
 
@@ -137,6 +137,8 @@ The refusal for a missing or non-numeric `--pr` (nothing checked, no checkout ma
 ```
 ~/code/.claude/scripts/stage-result.sh write --stage after-merge --result blocked --plan <repo>/<plan-name> --reason "no PR number given"
 ```
+
+Who can clear a stop: `~/code/.claude/stage-stopping.md` (never end by telling the user a command Claude may run). This stage has no `--repair` id; add `--clears user` to a `needs-user` or `blocked` record only the user can clear (a decision, sign-in, secret, hardware, protected file or permission denial).
 
 Exit 0 = written. Exit 7 = written but downgraded to `blocked` because a claim failed: relay the reason printed on stderr in one line. Any other non-zero exit (2, 4, 6) = no record exists: report `result record not written (exit N): <stderr line>` in one line. A failed or missing write never fails, retries or changes this skill's own work, and no record means a chain stops, never that it continues.
 

@@ -69,6 +69,7 @@ ALLOWED_CHARS = re.compile(r"[^A-Za-z0-9 .,:;_/=()\[\]+~-]")
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 URL_RE = re.compile(r"\S*://\S*")
 PR_LINK_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+$")
+RUN_LINK_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+$")
 CHAT_URL = "https://claude.ai/code/"
 CHAT_LINK_RE = re.compile(r"^https://claude\.ai/code/session_[A-Za-z0-9]{10,64}$")
 TIME_RE = re.compile(r"\d{4}-\d\d-\d\dT[\d:]+Z?|\bdur=\S+")
@@ -102,9 +103,10 @@ def clean(text: object, limit: int) -> str:
 
 
 def safe_link(link: object) -> str | None:
-    """A pull request link that survives `post_webhook`'s character filter whole, else None (a link is never taken from
-    free text: `clean` turns every URL into the word `link`)."""
-    if isinstance(link, str) and len(link) <= 200 and PR_LINK_RE.match(link) and ALLOWED_CHARS.sub("", link) == link:
+    """A pull request or GitHub Actions run link that survives `post_webhook`'s character filter whole, else None (a link
+    is never taken from free text: `clean` turns every URL into the word `link`)."""
+    if isinstance(link, str) and len(link) <= 200 and (PR_LINK_RE.match(link) or RUN_LINK_RE.match(link)) \
+            and ALLOWED_CHARS.sub("", link) == link:
         return link
     return None
 
@@ -286,6 +288,18 @@ def episode_of(chain: dict) -> str:
     return f"{chain['state']}@{chain['state_since']}"
 
 
+USAGE_EXHAUSTED_PREFIX = "usage-exhausted@"
+USAGE_EXHAUSTED_SLOT = "usageexhausted"
+USAGE_EXHAUSTED_KEY = f"global.{USAGE_EXHAUSTED_SLOT}.needs-you"
+
+
+def exhausted_episode(chain: dict) -> str | None:
+    """The episode id of the exhausted usage-limit probe run that sent this chain to the user, while it is still there."""
+    cause = chain.get("usage_cause")
+    value = cause.get("exhausted") if isinstance(cause, dict) else None
+    return value if chain.get("state") == "needs-user" and isinstance(value, str) else None
+
+
 def item_problems(item: object, name: str) -> list[str]:
     if not isinstance(item, dict):
         return ["not an object"]
@@ -308,9 +322,11 @@ def item_problems(item: object, name: str) -> list[str]:
     if item.get("chain_id") is not None and not isinstance(item.get("chain_id"), str):
         problems.append("chain_id is not text")
     if item.get("link") is not None and safe_link(item.get("link")) is None:
-        problems.append("link is not a pull request link")
+        problems.append("link is not a pull request or run link")
     if item.get("shots") is not None and item.get("shots") is not True:
         problems.append("shots is not true")
+    if item.get("immediate") is not None and item.get("immediate") is not True:
+        problems.append("immediate is not true")
     if item.get("practice") is not None and item.get("practice") is not True:
         problems.append("practice is not true")
     if item.get("chat") is not None and not (isinstance(item["chat"], str) and CHAT_LINK_RE.match(item["chat"])):
@@ -467,9 +483,15 @@ def enqueue_locked(alert: dict, chain: dict | None, stamp: int) -> None:
             "text": clean(alert.get("text") or "needs you", stage_chain.MAX_NOTICE) or "needs you", "command": command,
             "episode": episode, "since": since, "queued_at": stamp, "urgent": bool(alert.get("urgent")),
             "delivered_at": None, "reminders_sent": 0, "schedule": schedule}
-    link = safe_link(alert.get("link")) if kind == "ready" else None
+    link = safe_link(alert.get("link")) if kind in ("ready", "info") else None
+    if kind == "info" and link is not None and not RUN_LINK_RE.match(link) and not (
+            alert.get("main") is True and PR_LINK_RE.match(link)):
+        link = None  # an information notice keeps only a GitHub Actions run link (a PR link stays out of its line), except
+        # the end message of a main-branch watch, which names the fixer's PR
     if link is not None:
         item["link"] = link
+    if alert.get("immediate") is True and kind == "info":
+        item["immediate"] = True  # sent at the next flush, never held back by the information wait or the minimum gap
     if alert.get("shots") is True:
         item["shots"] = True  # the folder itself is looked up when the line is written: the plan may move to completed/
     if chain is not None and chain.get("shadow") is True:
@@ -542,6 +564,8 @@ def enqueue_master_locked(action: dict, run: dict, stamp: int) -> None:
     master_id = run["master_id"]
     if action.get("kind") == "info":
         kind, suffix, episode, since, schedule = "info", "info", f"info@{stamp}", stamp, "none"
+        if str(action.get("key") or "").startswith("deploy-failed"):  # a deploy notice names its own step, so it never replaces the finished notice
+            suffix = "deploy-" + (re.sub(r"[^A-Za-z0-9]", "", str(action.get("step") or "")) or "step")
     elif action.get("key") == "sync-failed":
         kind, suffix, episode, since, schedule = "needs-you", "sync", "sync-failed", stamp, "none"
     else:
@@ -555,6 +579,11 @@ def enqueue_master_locked(action: dict, run: dict, stamp: int) -> None:
             "urgent": False, "delivered_at": None, "reminders_sent": 0, "schedule": schedule}
     if run.get("practice") is True:
         item["practice"] = True
+    link = safe_link(action.get("link")) if kind == "info" else None
+    if kind == "info" and str(action.get("key") or "").startswith("deploy-failed"):
+        item["immediate"] = True  # a failed deploy is sent at the next flush, not after the information wait
+    if link is not None and RUN_LINK_RE.match(link):
+        item["link"] = link
     old = read_item(key)
     if old is not None:
         if kind == "info" and old["delivered_at"] is None:
@@ -615,6 +644,9 @@ def reconcile(chains: list[dict], items: list[dict], stamp: int, runs: list[dict
         existing = have.get(f"{chain['chain_id']}.needs-you")
         if existing is not None and existing["episode"] == episode_of(chain):
             continue
+        cover = exhausted_episode(chain)
+        if cover is not None and (have.get(USAGE_EXHAUSTED_KEY) or {}).get("episode") == cover:
+            continue  # the one notice of an exhausted usage-limit probe run names this chain
         enqueue_locked({"kind": "needs-you", "plan": f"{chain['repo']}/{chain['plan']}", "stage": chain.get("link") or "?",
                         "text": NOTIFY_STATES[state]}, chain, stamp)
         changed = True
@@ -638,6 +670,8 @@ def resolve(items: list[dict], chains: list[dict], unreadable: bool, events: lis
             ok = True
         elif item["chain_id"] is None and item["episode"].startswith("masters-stale@"):
             ok = runs is None or runs_unreadable or masters.heartbeat_stale(runs, store.read_heartbeat(masters.HEARTBEAT_FILE), stamp)
+        elif item["chain_id"] is None and item["episode"].startswith(USAGE_EXHAUSTED_PREFIX):
+            ok = unreadable or any(exhausted_episode(chain) == item["episode"] for chain in chains)  # until every chain is resumed
         elif item["chain_id"] is None:  # a global notice: the unreadable-file one lasts while it is true, others until sent
             ok = unreadable if item["episode"] == "unreadable-state" else (runs_unreadable if item["episode"] == "unreadable-masters" else True)
         elif chain is None:
@@ -687,15 +721,20 @@ def plan_message(items: list[dict], meta: dict, stamp: int) -> list[tuple[dict, 
     triggers = [item["queued_at"] if item["urgent"] else item["queued_at"] + FIRST_WAIT for item in fresh]
     if reminders:
         triggers.append(stamp)
+    immediate = [item for item in infos if item.get("immediate") is True]
+    triggers += [item["queued_at"] for item in immediate]
+    only_immediate = bool(immediate) and not triggers[:-len(immediate)]  # nothing else is due: an ordinary notice keeps waiting
     triggers += [item["queued_at"] + INFO_WAIT for item in infos] if not triggers else []
     if not triggers or min(triggers) > stamp:
         return None
     urgent = any(item["urgent"] and item["queued_at"] <= stamp for item in fresh)
     if meta["failures"]["next_try"] > stamp:
-        return None
+        return None  # a failing send still backs off: an immediate notice cannot flood
     last = meta["last_sent_at"]
-    if store_int(last) and stamp - last < (URGENT_GAP if urgent else MIN_GAP):
+    if not only_immediate and store_int(last) and stamp - last < (URGENT_GAP if urgent else MIN_GAP):
         return None
+    if only_immediate:
+        return [(item, False) for item in immediate]
     entries = [(item, False) for item in fresh] + [(item, True) for item in reminders + joins] \
         + [(item, False) for item in infos]
     order = {kind: index for index, (kind, _title) in enumerate(SECTIONS)}
@@ -722,7 +761,8 @@ def entry_line(item: dict, reminder: bool, stamp: int) -> str:
     head = f"- {'[practice] ' if item.get('practice') is True else ''}{item['plan']} {item['stage']}: " + ("reminder, " if reminder and item["kind"] != "info" else "")
     waited = f" (waiting {format_age(stamp - item['since'])})"
     if item["kind"] == "info":
-        tail = ""
+        what = "run" if RUN_LINK_RE.match(str(item.get("link"))) else "PR"
+        tail = f". See the {what}: {item['link']}" if item.get("link") else ""
     elif item["kind"] == "ready" and item.get("link"):
         tail = f"{waited}. Merge it here: {item['link']}"
     else:

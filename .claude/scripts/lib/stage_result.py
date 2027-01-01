@@ -71,6 +71,8 @@ GATE_PASS = ("pass", "na")
 NOTHING_TO_FIX = "nothing-to-fix"
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+# A literal copy lives in stage_chain.py (the machine imports no local module); test_stage_result pins the equality.
+SAFE_ARG = re.compile(r"^(?!.*(?:^|/)\.{1,2}(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]*\Z")  # a repo folder or branch for a command line; no `.`/`..` segment
 FILE_RE = re.compile(r"^(\d+)-([a-z-]+)-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.json$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 FILE_BULLET_RE = re.compile(r"^- `([^`]+)`\s*$")
@@ -85,10 +87,40 @@ EVIDENCE_TYPES = {
     "ui_change": str, "ui_reason": str, "screenshots": str, "pr": int, "part": str, "handoff": str,
     "wait": str, "round": int, "rerun_of": str, "signature": str, "final_review": str, "ui_approved": bool,
     "question": str, "done_items": int, "left_items": int, "checked_at": str, "boxes_sha": str, "retry": str,
-    "landed_sha": str,
+    "landed_sha": str, "clears": str, "repair": str, "asked": str, "cause": str, "main_sha": str,
+    "main_run": int,
 }
 # Causes a blocked record may name when the block can clear by itself; the chain re-checks only those.
 RETRY_CAUSES = ("outside-check", "low-memory", "lock-busy")
+# Who can clear a blocked/needs-user stop, and which repair the chain may run when Claude can. A literal copy lives in
+# stage_chain.py (a test pins the equality). A missing or unknown `clears` reads as the user.
+CLEARS_VALUES = ("user", "claude")
+REPAIRS = ("finish-own-work", "rerun-stage", "push-again")
+ASKED_VALUES = ("declined", "dismissed", "unanswered")
+STOP_CAUSES = ("merge-conflict", "chain-check")  # a git-push needs-user stop the chain may answer with a fresh push
+# The one cause a refusal note carries, and the session ids that may name its file.
+REFUSAL_CAUSE = "own-work-left"
+SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+# The stages each repair may be named by.
+REPAIR_STAGES = {
+    "finish-own-work": ("plan-creator", "plan-reviewer", "run-plan", "git-push", "split-pr"),  # = RETRY_STAGES in stage_chain.py
+    "rerun-stage": ("run-plan", "git-push", "split-pr"),
+    "push-again": ("split-pr",),
+}
+# Prefixes of the downgrade problems that the same session can fix by finishing its own work. Anything else (a review
+# pass cap the user did not accept, a PR in the wrong state, a moved branch) adds neither `clears` nor `repair`.
+CLAUDE_FIXABLE = (
+    "plan-status.sh --verify exited",
+    "ticked gap or bad marker",
+    "plan is not `finished: true`",
+    "the final review ",
+    "checkout is not clean",
+    "ui_change is ",
+    "ui_reason must be",
+    "ui_change must be",
+    "screenshots ",
+    "open items remain",
+)
 MAX_QUESTION = 1500
 BOXES_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -171,6 +203,14 @@ def state_dir() -> Path:
 
 def stronghold_root() -> Path:
     return Path(os.environ.get("STRONGHOLD_DIR") or LIB_DIR.parents[2])
+
+
+def resolve_repo_dir(repo_dir: str) -> Path | None:
+    """The folder a `<repo-dir>` argument names: the stronghold root for `stronghold`, else the sub-repo under it. None
+    when the argument is not a plain `SAFE_ARG` name (every script reads `<repo-dir>` through this one rule)."""
+    if not SAFE_ARG.match(repo_dir):
+        return None
+    return stronghold_root() if repo_dir == "stronghold" else stronghold_root() / repo_dir
 
 
 def plans_dir() -> Path:
@@ -555,6 +595,19 @@ def load_record(path: Path, bucket: str, name: str, now_epoch: int) -> dict:
             raise Malformed(f"{path.name}: evidence.retry is only allowed on a blocked record")
         if data["evidence"]["retry"] not in RETRY_CAUSES:
             raise Malformed(f"{path.name}: evidence.retry is not one of {', '.join(RETRY_CAUSES)}")
+    # `clears` and `repair` are read leniently: record_owner() in stage_chain.py treats an unknown value as the user's.
+    if "main_sha" in data["evidence"] and not SHA_RE.match(data["evidence"]["main_sha"]):
+        raise Malformed(f"{path.name}: evidence.main_sha is not a 40-hex commit id")
+    if "asked" in data["evidence"]:
+        if (data["stage"], data["result"]) != ("run-plan", "needs-user"):
+            raise Malformed(f"{path.name}: evidence.asked is only allowed on a run-plan needs-user record")
+        if data["evidence"]["asked"] not in ASKED_VALUES:
+            raise Malformed(f"{path.name}: evidence.asked is not one of {', '.join(ASKED_VALUES)}")
+    if "cause" in data["evidence"]:
+        if (data["stage"], data["result"]) != ("git-push", "needs-user"):
+            raise Malformed(f"{path.name}: evidence.cause is only allowed on a git-push needs-user record")
+        if data["evidence"]["cause"] not in STOP_CAUSES:
+            raise Malformed(f"{path.name}: evidence.cause is not one of {', '.join(STOP_CAUSES)}")
     match = FILE_RE.match(path.name)
     if not match or (int(match.group(1)), match.group(2), match.group(3)) != (
         data["written_at"], data["stage"], data["record_id"]
@@ -578,6 +631,8 @@ def evidence_gaps(stage: str, result: str, bucket: str, branch: str | None, head
             gaps.append("evidence.final_review is not clean")
     if key == ("pr-review-fixer", "pr-opened") and "rerun_of" in evidence:
         required = ("pr", "round", "rerun_of")  # exempt from the UI rule; basis is checked against earlier records
+    if key == ("pr-review-fixer", "pr-opened") and "main_run" in evidence:
+        required = ("pr", "round", "main_run")  # the red-main fix: a new branch's PR, with no UI basis to inherit
     gaps += [f"evidence.{field} is missing" for field in required if field not in evidence]
     if key in HEAD_BOUND:
         if not (isinstance(head, str) and SHA_RE.match(head)):
@@ -887,6 +942,89 @@ def ui_problems(args: argparse.Namespace, evidence: dict, bind: Binding, head: s
     return problems
 
 
+def one_pr_split_problems(doc: plan_parse.PlanDoc) -> list[str]:
+    """A plan that says one PR (or says it badly) is never handed to /split-pr; fail closed on anything but `absent`."""
+    one_pr = plan_parse.one_pr(doc)
+    if one_pr.state == "valid":
+        return [f"plan says one PR: {one_pr.reason}"]
+    if one_pr.state != "absent":
+        return [f"plan one_pr is invalid: {one_pr.error}"]
+    return []
+
+
+def box_gap_problems(doc: plan_parse.PlanDoc) -> list[str]:
+    """`ticked gap or bad marker: step N` per failing step (stray boxes as `step -`); empty when `box-check` passes."""
+    return [f"ticked gap or bad marker: step {label}" for label in plan_parse.failing_step_labels(doc)]
+
+
+def refusal_note_path(bucket: str, name: str, session_id: str) -> Path | None:
+    """`<state>/refusals/<repo>/<plan>/<session_id>.json`, or None when the session id is not a safe file name."""
+    if not SAFE_SESSION_RE.match(session_id):
+        return None
+    return state_dir() / "refusals" / bucket / name / f"{session_id}.json"
+
+
+def write_refusal_note(bucket: str, name: str, session_id: str) -> None:
+    """Leave the fixed-value note the chain acts on after a refused run-plan `needs-user` (one file per session,
+    overwritten). Never raises: a note that cannot be written must not change the refusal itself."""
+    path = refusal_note_path(bucket, name, session_id)
+    if path is None:
+        return
+    note = {"schema": 1, "at": now(), "stage": "run-plan", "session_id": session_id, "cause": REFUSAL_CAUSE}
+    try:
+        root = state_dir()
+        root.parent.mkdir(parents=True, exist_ok=True)
+        for level in (root, root / "refusals", path.parent.parent, path.parent):
+            private_dir(level)
+        temp = path.parent / f".tmp-{uuid.uuid4().hex}"
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as handle:
+            json.dump(note, handle, sort_keys=True)
+            handle.write("\n")
+        os.replace(temp, path)
+    except OSError as exc:
+        log(f"cannot write the refusal note: {mask(str(exc))}")
+
+
+def remove_refusal_note(bucket: str, name: str, session_id: str) -> None:
+    """A later record from the session ends its refusal note."""
+    path = refusal_note_path(bucket, name, session_id)
+    if path is not None:
+        path.unlink(missing_ok=True)
+
+
+def refuse_finished_needs_user(args: argparse.Namespace, bind: Binding) -> None:
+    """A run-plan `needs-user` while every step is done must name a question the user was asked (`--asked`), and for
+    a UI change (or an unclear one) fresh screenshots or `--screenshots missing:<reason>`. Otherwise nothing is
+    recorded (a refusal note is left) and the session is told what to do. Steps still open: today's behaviour."""
+    rc, _ = run([str(SCRIPTS_DIR / "plan-status.sh"), str(bind.plan_path), "--verify"])
+    if rc != 0 or box_gap_problems(bind.doc):
+        return
+    change = args.ui_change if args.ui_change in UI_VALUES else "unsure"
+    shots_ok = True
+    if change in ("yes", "unsure"):
+        since = head_commit_time(bind.repo_path, bind.head) if bind.head else None
+        fresh = since is not None and fresh_screenshots(bind.plan_path.parent, since)
+        missing = (args.screenshots is not None and screenshots_valid(args.screenshots)
+                   and args.screenshots.startswith("missing:"))
+        shots_ok = fresh or missing
+    if args.asked is not None and shots_ok:
+        return
+    write_refusal_note(bind.bucket, bind.plan_path.stem, os.environ.get("CLAUDE_CODE_SESSION_ID", ""))
+    if not shots_ok:
+        action = ("this build changes the UI (or it is unclear whether it does): run the real app locally (seed data "
+                  "and use the dev identity when there is no test login), capture it 1280px and 420px wide, send the "
+                  "images to the user, ask them to approve, then write the record again with --asked "
+                  "<declined|dismissed|unanswered> if they did not answer, or --result ready --screenshots captured "
+                  "--ui-approved if they approved. If the app cannot be run, write --result blocked with the error "
+                  "(or needs-user --asked ... --screenshots missing:<reason>)")
+    else:
+        action = ("do the remaining work now (rerun, sync, capture) and write ready, or ask the user and write "
+                  "needs-user --asked <declined|dismissed|unanswered>. If it cannot be done, write --result blocked "
+                  "with the error")
+    raise Usage(f"nothing was recorded: every step is done and no question was put to the user. {action}")
+
+
 def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], dict]:
     """(evidence, problems, overrides for branch/head) for the claimed stage and result."""
     stage, result = args.stage, args.result
@@ -934,10 +1072,14 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             if not fresh:
                 problems.append("review file was not modified during this session")
 
+    elif (stage, result) == ("run-plan", "needs-user"):
+        refuse_finished_needs_user(args, bind)
+
     elif (stage, result) == ("run-plan", "ready"):
         rc, _ = run([str(SCRIPTS_DIR / "plan-status.sh"), str(plan_path), "--verify"])
         if rc != 0:
             problems.append(f"plan-status.sh --verify exited {rc}: unticked steps remain")
+        problems += box_gap_problems(doc)
         # after-merge boxes cannot be done before the push, so a plan left open only for them is ready
         after_merge = any(box.state in ("post-merge", "manual-post-merge")
                           for box in [*doc.stray_boxes, *(b for step in doc.steps for b in step.boxes)])
@@ -987,6 +1129,7 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
                 problems.append("handoff file does not exist")
             elif head is None or head not in text:
                 problems.append("handoff file does not name the head commit")
+        problems += one_pr_split_problems(bind.doc)
 
     elif (stage, result) == ("git-push", "ready"):
         problems += stronghold_push_problems(args, evidence, bind)
@@ -1029,6 +1172,9 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
         elif any(row.get("status") != "merged" for row in rows):
             problems.append("a manifest row is not merged")
 
+    elif (stage, result) == ("pr-review-fixer", "pr-opened") and args.main_run is not None:
+        main_fixer_claim(args, repo_path, evidence, over, problems)
+
     elif (stage, result) == ("pr-review-fixer", "pr-opened"):
         rows = read_manifest(plan_path)
         row = row_for_pr(rows, args.pr)
@@ -1051,6 +1197,8 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
         problems += pr_opened_problems(args, bind, evidence, head, repo_path, exempt=exempt, part_row=row)
 
     elif stage == "pr-review-fixer":  # needs-user or blocked: name the PR so the watcher can match the record to it
+        if args.main_run is not None:
+            evidence["main_run"] = args.main_run  # the chain ends its main watch on any record naming its run
         if args.pr is not None:
             evidence["pr"] = args.pr
             row = row_for_pr(read_manifest(plan_path), args.pr)
@@ -1065,6 +1213,31 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             problems += nothing_to_fix_problems(args, bind, head, repo_path, over)
 
     return evidence, problems, over
+
+
+MAIN_FIX_BRANCH = "fix/main-ci-{run}"
+
+
+def main_fixer_claim(args: argparse.Namespace, repo_path: Path, evidence: dict, over: dict, problems: list[str]) -> None:
+    """Evidence of a red-main fixer's pr-opened: the new PR of `fix/main-ci-<run>`, its head and that head's push gate.
+    It never reads the plan's own branch: that PR merged, and the fix lives on a new branch."""
+    branch = MAIN_FIX_BRANCH.format(run=args.main_run)
+    evidence["main_run"] = args.main_run
+    evidence["round"] = args.round if args.round is not None else 0
+    evidence["pr"] = args.pr
+    over["branch"] = branch
+    if args.pr is None:
+        problems.append("--pr is required")
+        return
+    info, note = pr_view(repo_path, args.pr)
+    if info is None:
+        problems.append(f"cannot read the PR head ({note})")
+        return
+    over["head"] = info["head"]
+    problems += pr_state_problems(info, branch)
+    status = gate_status(repo_path, info["head"])
+    if status not in GATE_PASS:
+        problems.append(f"push-gate result for the head is {status!r}, not pass or na")
 
 
 def after_merge_claim(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str]]:
@@ -1223,6 +1396,7 @@ def validate_write_args(args: argparse.Namespace) -> None:
             raise Usage("--retry is only for a blocked record")
         if args.retry not in RETRY_CAUSES:
             raise Usage(f"--retry must be one of {', '.join(RETRY_CAUSES)}")
+    validate_owner_args(args)
     for name in ("open_items", "passes", "pr", "round", "since", "done_items", "left_items"):
         value = getattr(args, name)
         if value is not None and value < 0:
@@ -1244,6 +1418,34 @@ def validate_write_args(args: argparse.Namespace) -> None:
             raise Usage("--wait ui-push needs a one-line --ui-reason")
 
 
+def validate_owner_args(args: argparse.Namespace) -> None:
+    """`--clears`, `--repair` and `--asked`: who can clear a stop, and which repair the chain may run."""
+    if args.clears is not None:
+        if args.result not in ("blocked", "needs-user"):
+            raise Usage("--clears is only for a blocked or needs-user record")
+        if args.clears not in CLEARS_VALUES:
+            raise Usage(f"--clears must be one of {', '.join(CLEARS_VALUES)}")
+    if args.repair is not None and args.clears != "claude":
+        raise Usage("--repair is only allowed with --clears claude")
+    if args.clears == "claude":
+        if args.repair is None:
+            raise Usage("--clears claude needs --repair")
+        if args.repair not in REPAIRS:
+            raise Usage(f"--repair must be one of {', '.join(REPAIRS)}")
+        if args.stage not in REPAIR_STAGES[args.repair]:
+            raise Usage(f"--repair {args.repair} is not allowed for stage {args.stage}")
+    if args.asked is not None:
+        if (args.stage, args.result) != ("run-plan", "needs-user"):
+            raise Usage("--asked is only for a run-plan needs-user record")
+        if args.asked not in ASKED_VALUES:
+            raise Usage(f"--asked must be one of {', '.join(ASKED_VALUES)}")
+    if args.cause is not None:
+        if (args.stage, args.result) != ("git-push", "needs-user"):
+            raise Usage("--cause is only for a git-push needs-user record")
+        if args.cause not in STOP_CAUSES:
+            raise Usage(f"--cause must be one of {', '.join(STOP_CAUSES)}")
+
+
 def validate_after_merge_args(args: argparse.Namespace) -> None:
     """The after-merge-only flags: refused for any other stage; `--question` is bounded here (newlines are allowed)."""
     flags = {"--question": args.question, "--done-items": args.done_items, "--left-items": args.left_items,
@@ -1254,6 +1456,23 @@ def validate_after_merge_args(args: argparse.Namespace) -> None:
                 raise Usage(f"{flag} is only for after-merge records")
     if args.question is not None and not 1 <= len(args.question) <= MAX_QUESTION:
         raise Usage(f"--question must be 1-{MAX_QUESTION} characters")
+
+
+def origin_default_sha(repo_path: Path) -> str | None:
+    """The 40-hex commit of `origin/<default>` in the repo, or None when it does not resolve (never an error)."""
+    rc, ref = git(repo_path, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
+    candidates = [ref] if rc == 0 and ref.startswith("origin/") else ["origin/main", "origin/master"]
+    for candidate in candidates:
+        rc, sha = git(repo_path, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}")
+        if rc == 0 and SHA_RE.match(sha):
+            return sha
+    return None
+
+
+def downgrade_is_claude_fixable(stage: str, claimed: str, problems: list[str]) -> bool:
+    """A `claim failed:` downgrade names the same session as its repairer only under all three conditions."""
+    return (stage in REPAIR_STAGES["finish-own-work"] and claimed != "needs-user" and bool(problems)
+            and all(item.startswith(CLAUDE_FIXABLE) for item in problems))
 
 
 def cmd_write(args: argparse.Namespace) -> int:
@@ -1278,6 +1497,12 @@ def cmd_write(args: argparse.Namespace) -> int:
     evidence, problems, over = evaluate(args, bind)
     if args.retry is not None:
         evidence["retry"] = args.retry
+    for key in ("clears", "repair", "asked", "cause"):
+        if getattr(args, key) is not None:
+            evidence[key] = getattr(args, key)
+    main_sha = origin_default_sha(repo_path)
+    if main_sha is not None:
+        evidence["main_sha"] = main_sha
     if (args.open_items or 0) > 0 and args.result in CONTINUING and not any("open items" in item for item in problems):
         problems.append(f"open items remain ({args.open_items}); a continuing result needs --open-items 0")
     if not problems and args.result in CONTINUING:
@@ -1288,6 +1513,10 @@ def cmd_write(args: argparse.Namespace) -> int:
         result, code = "blocked", 7
         if evidence.get("outcome") == NOTHING_TO_FIX:
             evidence.pop("outcome")  # a failed claim never carries the outcome that the watcher acts on
+        for key in ("clears", "repair", "asked", "cause"):
+            evidence.pop(key, None)  # a failed claim carries only what the downgrade rule below decides
+        if downgrade_is_claude_fixable(args.stage, args.result, problems):
+            evidence["clears"], evidence["repair"] = "claude", "finish-own-work"
         reason =("claim failed: " + "; ".join(problems))[:MAX_REASON]
         print(f"stage-result: downgraded to blocked: {reason}", file=sys.stderr)
     stamp = now()
@@ -1313,6 +1542,10 @@ def cmd_write(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"stage-result: cannot write the record: {exc}", file=sys.stderr)
         return 6
+    try:
+        remove_refusal_note(bucket, name, record["session_id"])
+    except OSError as exc:
+        log(f"cannot remove the refusal note: {mask(str(exc))}")
     print(path)
     return code
 
@@ -1361,6 +1594,8 @@ def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
     """Why a valid record no longer describes the world; empty when current."""
     if record["stage"] == "after-merge":
         return after_merge_stale(record, bind, plan_path)
+    if record["stage"] == "pr-review-fixer" and "main_run" in record["evidence"]:
+        return []  # the plan's PR merged long ago: this record names a run on main and its own branch, not the plan's
     reasons: list[str] = []
     if record["plan_sha256"] is None or record["plan_sha256"] != plan_body_sha(plan_path):
         reasons.append("plan text changed since the record")
@@ -1495,7 +1730,8 @@ def cmd_rerun_basis(args: argparse.Namespace) -> int:
 def judge(record: dict, bind: Binding, plan_path: Path, all_records: list[tuple[Path, dict]]) -> tuple[int, str, list[str]]:
     """(exit code, status, reasons) of one loaded record against the world."""
     evidence = record["evidence"]
-    if (record["stage"], record["result"]) == ("pr-review-fixer", "pr-opened") and "ui_change" not in evidence:
+    if ((record["stage"], record["result"]) == ("pr-review-fixer", "pr-opened") and "ui_change" not in evidence
+            and "main_run" not in evidence):
         earlier = [rec for _, rec in all_records
                    if rec["evidence"].get("pr") == evidence.get("pr") and written_before(rec, record)]
         if not rerun_basis(earlier, record["head"]):
@@ -1540,6 +1776,7 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--handoff")
     write.add_argument("--round", type=int)
     write.add_argument("--rerun-of", dest="rerun_of")
+    write.add_argument("--main-run", dest="main_run", type=int, help="pr-review-fixer only: the red push run on main this fix answers")
     write.add_argument("--signature")
     write.add_argument("--since", type=int)
     write.add_argument("--wait")
@@ -1551,6 +1788,10 @@ def build_parser() -> argparse.ArgumentParser:
     write.add_argument("--left-items", dest="left_items", type=int, help="after-merge only")
     write.add_argument("--checked-at", dest="checked_at", help="after-merge only: 40-hex sha of the default branch checked")
     write.add_argument("--retry", help="blocked only: a cause that can clear by itself (outside-check, low-memory, lock-busy)")
+    write.add_argument("--clears", help="blocked/needs-user only: who can clear the stop (user, claude)")
+    write.add_argument("--repair", help="with --clears claude: the repair the chain may run (finish-own-work, rerun-stage, push-again)")
+    write.add_argument("--cause", help="git-push needs-user only: why it stopped (merge-conflict, chain-check); a chain may answer it with a fresh push")
+    write.add_argument("--asked", help="run-plan needs-user only: how the user's question ended (declined, dismissed, unanswered)")
     write.add_argument("--landed-sha", dest="landed_sha", help="git-push ready (stronghold) only: the 40-hex commit that landed on main")
     write.add_argument("--ui-approved", dest="ui_approved", action="store_true",
                        help="the user approved the screenshots of the built app in this session")

@@ -23,6 +23,10 @@ If a key is absent (seam not fully rolled out), degrade gracefully: fall back to
 
 Several reviewer heuristics are stack-bound. Read the working repo's `## Claude Config` → **Stack**. For each `references/stack/<tag>.md` whose declared tags intersect the repo's Stack, that file's stack-specific checks apply for the areas it covers; the per-area SA reference files point reviewers to it. If the repo declares no Stack or none match, reviewers apply only the stack-neutral checklists inline in the SA reference files. The illustrative code examples that remain inline in the SA files (Python class bodies, jQuery handlers, etc.) are labeled as one stack's example, not universal rules.
 
+## Chained choices: policy
+
+Before the first design question (and again just before the closing block), run `~/code/.claude/scripts/stage-chain.sh policy <repo>/<plan-name>` as its own Bash call; an early denial is retried up to 5 times about 15 s apart, then every question is asked as today. When it exits 0 and prints `technical_choices` exactly `"claude"`, the design-decision questions follow `~/code/.claude/chained-choices.md`: a how-to-build question is not asked, the "(Recommended)" lead option is taken and recorded in the review file as `**<choice>** (chosen by Claude under the chain, <date>): <reason>. Alternatives: <A>; <B>.`; a question in an ask category (looks or behaviour, cost, security or access, losing data, a protected file, a self-contradicting request, one PR versus split when parts deploy separately; unsure counts as ask) is still asked. Any other answer: ask every question as today.
+
 ## Branch Guard
 
 **Check the WORKING SUB-REPO's branch, never the stronghold cwd.** The cwd (`$CLAUDE_PROJECT_DIR`) is always `~/code` (the stronghold), which sits on `main` *by design* — a bare `git branch --show-current` reads the stronghold and would false-fire this guard on every plan review. The plan targets a sub-repo (its `repo:` frontmatter, which is the `Plans bucket` value → `<repo>`, resolved the same way as Step 1), and under Worktree Discipline its branch usually lives in a worktree, not the primary clone. Resolve `<repo>` and `<worktree>` first with `~/code/.claude/scripts/wt-resolve.sh <repo-dir> --plan <plan-file> [--assert]` (Step 1 defines the resolve; you may briefly peek at the plan's `repo:`, `branch:` and `worktree:` frontmatter before Step 1's full read to do so). Consequences: `kind=none` means the branch is checked out nowhere, and this skill does NOT run `make wt-new` (the worktree is created at execution time), so use the primary clone; an `--assert` mismatch means STOP and report; `has no worktree support` also means the primary clone. Then read the branch from the resolved checkout:
@@ -246,6 +250,8 @@ The orchestrator has the DD titles, options and tiers from `coordinator-summary.
 
 If `Mode: shadow` is set in the rules file, every DD arrives as `ask`; when you record the answer also keep `shadow_rule` / `shadow_select` so Step 7 can log whether the rule would have matched.
 
+**One PR versus split (the `one_pr` key).** When a reviewer finds that the plan's parts would deploy separately and a part could do irreversible harm alone, raise it as a normal design decision via `AskUserQuestion` (always `ask` tier, even under `technical_choices: "claude"`), leading with **One PR, never split (Recommended)** and the split option, each stating its downside. Write `one_pr: "<reason>"` into the plan frontmatter only from the user's answer: never for size, convenience or one theme, and never remove the key without asking the user. The reason is one line, at most 300 chars, with no closing keyword (`closes #N`) before an issue reference and no `@` (it is copied into the PR body). After writing the key, run `~/code/.claude/scripts/plan-mark.sh <repo>/<plan-name> one-pr` and fix any error it reports.
+
 **Do NOT apply design decisions to the plan without explicit user confirmation, except `auto`-tier picks, which are applied unasked and surfaced in Step 8a.**
 
 ### Step 6: Apply User's Design Decisions via Subagent
@@ -455,6 +461,12 @@ The run stops without finishing (a STOP such as a `--assert` mismatch, or a sync
 
 ```
 ~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result blocked --plan <repo>/<plan-name> --reason "<one line: what stopped the run>"
+```
+
+Who can clear a stop (`~/code/.claude/stage-stopping.md`; never end by telling the user a command Claude may run): add `--clears user` to a `needs-user` or `blocked` record for a decision, sign-in, secret, hardware, protected file or permission denial, or `--clears claude --repair finish-own-work` when this review's own work is left and the same session can finish it, e.g.:
+
+```
+~/code/.claude/scripts/stage-result.sh write --stage plan-reviewer --result blocked --plan <repo>/<plan-name> --reason "<one line: the work left>" --clears claude --repair finish-own-work
 ```
 
 Self-clearing blocks: add `--retry outside-check` only when every failing check is in files the plan's own changes did not touch, `--retry low-memory` only after `wait-capacity.sh` itself gave up, `--retry lock-busy` only for a lock another process holds; never for a question, a decision, a failing check in the plan's own changes, or an unclear cause.
