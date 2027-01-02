@@ -145,14 +145,17 @@ LIVE_SLACK = 300  # a record this much older than the launch still counts as fro
 FUTURE_SLACK = 300  # a record written this far ahead of `now` means a clock jump: not trusted
 USAGE_HOLD = 120  # a held launch waits this long after the reset
 USAGE_SPREAD = 90  # the limited chains of one episode are resumed this far apart
-USAGE_HOLDS_PER_DAY = 3  # the third hold within 24 h goes to the user
-USAGE_DAY = 86400
-USAGE_PROBE = 1800  # with no reset time known, one chain tries again this often
-USAGE_PROBES_MAX = 12  # ... at most this many times (6 hours), then every held chain goes to the user
-USAGE_EXHAUSTED_REASON = "usage limit reset time unknown after 6 hours"
+USAGE_WEEK = 7 * 86400  # a chain's usage limits alone keep it trying this long from its own first stop
+USAGE_PROBE_EARLY = 1800  # with no reset time known, a try every 30 min for the first USAGE_PROBE_EARLY_FOR
+USAGE_PROBE_LATE = 3600  # ... then every hour until the week ends
+USAGE_PROBE_EARLY_FOR = 6 * 3600
+USAGE_QUICK_FIRST = 1800  # a resume that hits the limit again with no reply waits 30 min the first time
+USAGE_QUICK_LATER = 3600  # ... and an hour every later time
+USAGE_EXHAUSTED_REASON = "usage limit: nothing resumed after 7 days"  # the week end (the tick hands the chain over)
 USAGE_OBSERVATIONS = ("usage-reset-passed", "usage-probe")  # the two resumes of a held session (the hold never refuses them)
 USAGE_RELEASE_KEYS = ("usage_reset_at", "usage_rate_type", "usage_release_at", "held_state", "usage_refused",
-                      "usage_released")  # gone once the release resumes (`from_usage` of the intent puts them back)
+                      "usage_released", "usage_deferred_at")  # gone once the release resumes (`from_usage` of the intent puts them back)
+USAGE_WEEK_KEYS = ("usage_since", "usage_quick_hits", "usage_not_before")  # kept across a release; gone after a real reply
 PARK_AFTER = 48 * 3600  # a question unanswered this long (no activity at all) parks the chain
 PARK_AFTER_MIN = 3600  # config key `park_after_seconds` (rehearsals) may shorten the wait, never below this
 STALL_AFTER = 90 * 60  # a busy session silent this long is reported (never stopped or resumed)
@@ -214,6 +217,7 @@ _NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 SAFE_ARG = re.compile(r"^(?!.*(?:^|/)\.{1,2}(?:/|$))[A-Za-z0-9][A-Za-z0-9._/-]*\Z")
 PARENT_KEYS = ("master_id", "master_repo", "master", "step")
 MASTER_ID = re.compile(r"^m-\d{1,12}-[0-9a-f]{8}$")
+QUEUE_ID = re.compile(r"^q-\d+-[0-9a-f]{8}$")  # a start-queue entry; stamped as `queue_entry` on the chain or run it started
 STEP_LABEL = re.compile(r"^(?:0|[1-9][0-9]*)[a-z]?$")  # a step of a master: `3`, `6b`
 PR_URL = re.compile(r"^https://github\.com/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)/pull/([0-9]+)$")
 PR_POLL_EVERY = 300  # a PR is read this often (the tick runs every minute; the poll is rate-limited here)
@@ -494,6 +498,8 @@ def chain_problems(chain: object) -> list[str]:
         problems.append("sessions holds a non-object")
     if chain.get("split_pending") is not None and split_pending_of(chain) is None:
         problems.append("split_pending is malformed")
+    if "split_hold" in chain:
+        problems += split_hold_problems(chain["split_hold"])
     if "after_merge" in chain:
         problems += after_merge_problems(chain["after_merge"])
     elif chain.get("link") == AFTER_MERGE:
@@ -516,6 +522,8 @@ def chain_problems(chain: object) -> list[str]:
         problems += cleanup_problems(chain["cleanup"])
     if "issue_close" in chain:
         problems += issue_close_problems(chain["issue_close"])
+    if "queue_entry" in chain and not (isinstance(chain["queue_entry"], str) and QUEUE_ID.match(chain["queue_entry"])):
+        problems.append("queue_entry is not a queue entry id")
     return problems + _retry_chain_problems(chain) + _repair_chain_problems(chain) + _parent_problems(chain)
 
 
@@ -793,6 +801,29 @@ def split_pending_of(c: dict) -> dict | None:
     return None
 
 
+SPLIT_HOLD_WHY = 200  # this key's own cut (every `split_gate` text fits, so the action to take is never cut)
+CAPACITY_RELEASE_WHY = "room is free; checking the PR again before starting"
+
+
+def split_hold_problems(hold: object) -> list[str]:
+    """Why a chain's `split_hold` (why the next part of a merged split PR waits) cannot be trusted; empty when well formed."""
+    if not isinstance(hold, dict) or set(hold) != {"why", "pr", "since", "needs_user"}:
+        return ["split_hold is malformed"]
+    if not isinstance(hold["why"], str) or not hold["why"] or len(hold["why"]) > SPLIT_HOLD_WHY \
+            or not is_int(hold["pr"]) or hold["pr"] <= 0 or not is_int(hold["since"]) \
+            or not isinstance(hold["needs_user"], bool):
+        return ["split_hold is malformed"]
+    return []
+
+
+def split_hold_of(c: dict) -> dict | None:
+    """The chain's `split_hold` when it is well formed and the chain is in a state that shows it, else None."""
+    hold = c.get("split_hold")
+    if c.get("state") in ("waiting-merge", "running") and not split_hold_problems(hold):
+        return hold
+    return None
+
+
 def parent_problems(parent: object, review_only: bool) -> list[str]:
     """Why a chain's `parent` (the master run and step it belongs to) cannot be trusted; empty when well formed. A
     review-only chain's parent has a null `step`; every other chain's names its step."""
@@ -928,6 +959,8 @@ class _Ctx:
             self.alert("info", public if public is not None else "chain finished")
         self.c["state"], self.c["state_since"], self.c["reason"] = state, self.now, reason[:MAX_TEXT]
         self.c["last_hold"] = None
+        if state not in ("waiting-merge", "running"):
+            self.c.pop("split_hold", None)  # the next part no longer waits behind a merged part
         if state in TERMINAL:
             for key in RETRY_KEYS:
                 self.c.pop(key, None)
@@ -976,6 +1009,8 @@ class _Ctx:
             return
         key = f"{record_id}:{kind}:{stage}"
         probing = bool((on_launch or {}).get("probe"))  # a probe of an unknown reset: the one resume the hold lets through
+        usage_resume = bool((resume or {}).get("usage"))  # a resume after a usage limit
+        uncapped = probing or usage_resume  # neither counts toward the launch caps
         if self.obs.get("mode") != "live":
             if key not in c["would_launch"]:
                 c["would_launch"].append(key)
@@ -992,14 +1027,14 @@ class _Ctx:
             self.hold("an earlier launch is still unconfirmed", observation, would=stage, record=record_id)
         elif record_id is not None and record_id in c["used"] and not reuse and not queued:
             self.needs_user("record was already used by this chain")
-        elif not probing and launches_in_allowance(c) >= self.limit("max_launches_per_chain"):
+        elif not uncapped and launches_in_allowance(c) >= self.limit("max_launches_per_chain"):
             self._limit_stop("per-chain", kind, stage, record_id, trigger, on_launch)
             self.needs_user(
                 f"the chain stopped itself after starting {self.limit('max_launches_per_chain')} sessions since it "
                 f"began or was last resumed; run {resume_command(c)} to let it go on")
-        elif not probing and (not is_int(self.obs.get("launches_24h")) or self.obs["launches_24h"] < 0):
+        elif not uncapped and (not is_int(self.obs.get("launches_24h")) or self.obs["launches_24h"] < 0):
             self.hold("daily launch count unknown", observation, would=stage)
-        elif not probing and launches_today(c, self.obs["launches_24h"], self.now) >= self.limit("max_launches_per_day"):
+        elif not uncapped and launches_today(c, self.obs["launches_24h"], self.now) >= self.limit("max_launches_per_day"):
             self._limit_stop("daily", kind, stage, record_id, trigger, on_launch)
             self.needs_user(
                 f"the chain stopped itself because {self.limit('max_launches_per_day')} sessions were started in "
@@ -1014,8 +1049,11 @@ class _Ctx:
             self.hold("a released chain is owed the free place first", observation, would=stage, record=record_id)
         elif self.obs.get("capacity") is not True or not is_int(self.obs.get("other_active")) \
                 or self.obs["other_active"] < 0 or self.obs["other_active"] >= self.limit("max_active"):
-            if queued or observation in USAGE_OBSERVATIONS or observation == "main-run-failed":
+            if queued or observation in USAGE_OBSERVATIONS or observation == "main-run-failed" or usage_resume:
                 # a release the gate defers stays owed, asked for again each tick: never queued, so never `waiting-capacity`
+                if observation == "usage-probe" or (observation == "exit-wait" and c["state"] == "usage-limited"
+                                                    and not is_int(c.get("usage_reset_at"))):
+                    c["usage_deferred_at"] = self.now  # a probe with no room passes the turn on; the probe clock stays
                 self.hold("no capacity yet", observation)
             else:
                 c["intent"] = {"phase": "queued", "kind": kind, "stage": stage, "record_id": record_id,
@@ -1085,6 +1123,9 @@ class _Ctx:
                 c["intent"]["drop_held_repair"] = True
         if isinstance(self.from_waiting_link, str):
             c["intent"]["from_waiting_link"] = self.from_waiting_link
+        held_split = c.pop("split_hold", None)  # a launch goes ahead: nothing holds the next part
+        if not split_hold_problems(held_split):
+            c["intent"]["from_split_hold"] = held_split  # `abort_intent` gives it back (same `since`) when the launch is called off
         stopped = c.pop("limit_stop", None)  # a launch happens: the stop is over, a marker never outlives it
         if isinstance(stopped, dict) and stopped.get("stage") == stage:
             c["intent"]["from_limit_stop"] = stopped  # what `abort_intent` and `fail_launch` put back
@@ -1277,8 +1318,6 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         old = written_at(verdict)  # a record from before this link began is history, whatever its verdict
         if old is not None and old < (since if since is not None else (c["link_since"] if c["shadow"] else c["link_since"] - LIVE_SLACK)):
             return "missing", None, ""
-        if _merged_part(x, stage, verdict):
-            return "missing", None, ""
         return "bad", None, f"{stage} record is {status}"
     if status not in ("current", "not-continuing") or not isinstance(record, dict):
         return "bad", None, f"{stage} record verdict unreadable"
@@ -1295,6 +1334,10 @@ def _verdict(x: _Ctx, stage: str, *, any_session: bool = False, since: int | Non
         return "missing", None, ""
     if not c["shadow"] and _under_repair_floor(c, stage, record):
         return "missing", None, ""  # a repaired stage's older records are history: a fresh launch reads only newer ones
+    if stage == "split-pr":
+        waiting = split_pending_of(c)
+        if known_merge_record(record, waiting["pr"] if waiting is not None else None, c["used"]):
+            return "missing", None, ""  # about a merge the chain already knows: history, never a second merge
     if written > x.now + FUTURE_SLACK:
         return "bad", None, f"{stage} record is dated in the future (clock jump)"
     if stage in ("pr-review-fixer", "split-pr", AFTER_MERGE) and record["record_id"] in c["used"] and not c["shadow"]:
@@ -1325,18 +1368,18 @@ def recheck_pending(c: dict, stage: str) -> bool:
     return (isinstance(retry, dict) and retry.get("stage") == stage) or c.get("recheck_stage") == stage
 
 
-def _merged_part(x: _Ctx, stage: str, verdict: dict) -> bool:
-    """Is this the chain's own `waiting-merge` record, stale ONLY because its part was merged since? The user merged
-    before the watcher looked, and the split session goes on with the next part by itself: the record is history, and
-    its next one counts. Any other or further reason stays a fault."""
-    rec = verdict.get("record")
-    if stage != "split-pr" or verdict.get("status") != "stale" or not isinstance(rec, dict) \
-            or verdict.get("reasons") != ["manifest row status is 'merged', not pushed"] \
-            or rec.get("stage") != stage or rec.get("result") != "waiting-merge" or not is_int(rec.get("written_at")) \
-            or rec["written_at"] > x.now + FUTURE_SLACK:
+def known_merge_record(rec: object, pending_pr: object, used: object) -> bool:
+    """Is this a `split-pr` `waiting-merge` record about a merge the chain already knows: its PR is the pending merged PR
+    (`pending_pr`, kept in `split_pending` by the machine and in `from_split_pending` by the launch guard), or
+    `merge:pr<PR>` is already in `used`? Such a record is history: with a merged row now accepted by the record check,
+    reading it again would replay the merge. The machine and the CLI's launch guard share this one rule."""
+    if not isinstance(rec, dict) or rec.get("stage") != "split-pr" or rec.get("result") != "waiting-merge":
         return False
-    mine = {s.get("session_id") for s in x.c["sessions"] if s.get("stage") == stage and s.get("session_id")}
-    return rec.get("session_id") in mine
+    evidence = rec.get("evidence")
+    pr = evidence.get("pr") if isinstance(evidence, dict) else None
+    if not is_int(pr) or pr <= 0:
+        return False
+    return pr == pending_pr or (isinstance(used, dict) and f"merge:pr{pr}" in used)
 
 
 def split_gap_record(c: dict, verdict: object, merged_pr: int | None, floor: object) -> bool:
@@ -1536,6 +1579,7 @@ def _note_launched(c: dict, stage: str, rec: dict) -> None:
 def _advance(x: _Ctx, stage: str, rec: dict, observation: str | None = None, since: int | None = None) -> None:
     """A current, attributable, continuing record of `stage`: move the chain on."""
     c = x.c
+    c.pop("split_hold", None)  # a newer record of the split is taken
     result, rid, evidence = rec["result"], rec["record_id"], rec["evidence"]
     x.trigger_since = since if since is not None else rec["written_at"]
     if rid in c["used"]:
@@ -2530,6 +2574,7 @@ def _refusal_nudge(x: _Ctx, session: dict, kind: object) -> bool:
 def _not_continuing(x: _Ctx, stage: str, rec: dict, caller: str = "plain") -> None:
     """A valid record that is not a continuing result. `caller` names where it was read: only the running/watching call
     site (`running`) may turn a retryable block into a wait; the default fails closed to a plain stop and alert."""
+    x.c.pop("split_hold", None)  # a newer record of the split is taken
     if stage == AFTER_MERGE:
         _after_merge_stop(x, rec)
     elif stage == "pr-review-fixer":
@@ -3078,7 +3123,7 @@ def _odd_stop_over(x: _Ctx) -> bool:
         return _named_stop_over(x, session, reason)
     verdict = records.get("split-pr") if isinstance(records, dict) else None
     merged = reason == STALE_SPLIT and x.c["link"] == "split-pr" and isinstance(verdict, dict) \
-        and (_merged_part(x, "split-pr", verdict) or verdict.get("status") in ("current", "not-continuing"))
+        and verdict.get("status") in ("current", "not-continuing")  # a merged part's record is current now
     if not (merged or reason.startswith(ODD_SESSION)) or x.c.get("intent") is not None or x.clock_back \
             or not isinstance(session, dict) or session.get("kind") not in ("busy", "waiting", "finished"):
         return False
@@ -3109,6 +3154,10 @@ def _watch_session(x: _Ctx) -> None:
             x.event("park-called-off", why="the session is still running")
     if kind in ("busy", "waiting"):
         c.pop("usage_released", None)  # the session is alive: no resume is owed
+    if c["state"] != "usage-limited" and c["sessions"] and any(k in c for k in USAGE_WEEK_KEYS):
+        resumed = c["sessions"][-1]  # real work after a usage resume ends the run of limits (and its week)
+        if resumed.get("kind") == "resume" and resumed.get("usage") is True and _reply_after(_last_reply(session), resumed.get("at")):
+            _clear_week(c)
     if kind not in ("stopped-user", "stopped-unclear") and c.get("park_intent") is None and _limit_seen(x, session):
         return  # a usage limit is read before every kind branch: the session is listed busy, idle, finished or lost alike
     if _refusal_nudge(x, session, kind):  # ranked before the no-record alert below: the session said it stopped early
@@ -3289,9 +3338,9 @@ def _transcript_ok(x: _Ctx, session: dict, stage: str, released: bool = False) -
 
 def _limit_seen(x: _Ctx, session: dict) -> bool:
     """The session's transcript ends in a usage limit this chain has not handled yet: the chain waits for its reset
-    (`usage-limited`), or goes to the user when the limit came a third time in 24 hours or has no readable reset (Step 6
-    owns that path). A limit not newer than `usage_handled_at` is the one already waited out and is ignored; an entry with
-    no time is handled once. True when the chain was moved."""
+    (`usage-limited`); however often it comes, a limit alone never stops the chain (the week keys `usage_since`,
+    `usage_quick_hits` and `usage_not_before` pace it). A limit not newer than `usage_handled_at` is the one already
+    waited out and is ignored; an entry with no time is handled once. True when the chain was moved."""
     c = x.c
     tr = session.get("transcript")
     last = tr.get("last") if isinstance(tr, dict) else None
@@ -3310,15 +3359,22 @@ def _limit_seen(x: _Ctx, session: dict) -> bool:
         c["usage_none_handled"] = True
     stage = c["link"]
     reset = limit.get("reset_at")
-    reset = reset if is_int(reset) else None  # an unreadable reset holds all the same: one chain probes every USAGE_PROBE s
-    probe = c.pop("usage_probe", None)  # the limit that answers a probe is the probe's failure, not a new hold of the day
-    holds = [t for t in c.get("usage_holds", []) if is_int(t) and 0 <= x.now - t < USAGE_DAY]
-    if probe is None:
-        holds.append(stamp)
-    c["usage_holds"] = holds
-    if len(holds) >= USAGE_HOLDS_PER_DAY:
-        _usage_stop(x, "usage limit hit 3 times in a day", "the usage limit was hit 3 times in a day; the chain stopped")
-        return True
+    reset = reset if is_int(reset) else None  # an unreadable reset holds all the same: the prober tries at the early or late pace
+    probe = c.pop("usage_probe", None)
+    open_probe = isinstance(probe, dict) and "result" not in probe  # an answered marker is not a probe's limit
+    reply = tr.get("last_reply_at") if isinstance(tr, dict) else None
+    since = usage_since_of(c, x.now)  # read before `usage_hit_at` is overwritten below
+    c.pop("usage_holds", None)  # the old 3-a-day count is gone: a limit alone never stops a chain
+    if open_probe and not _reply_after(reply, probe.get("at")):
+        c["usage_since"] = since  # a failed probe's limit is neither quick nor a new run
+    elif _quick_hit(c, reply):
+        c["usage_quick_hits"] = hits = (c["usage_quick_hits"] if is_int(c.get("usage_quick_hits")) else 0) + 1
+        c["usage_since"] = since
+        c["usage_not_before"] = stamp + (USAGE_QUICK_FIRST if hits == 1 else USAGE_QUICK_LATER)
+    else:  # real work came first: a new run of limits, a new week
+        c["usage_quick_hits"] = 0
+        c.pop("usage_not_before", None)
+        c["usage_since"] = stamp
     c["held_state"] = c["state"] if c["state"] in ("starting", "running") else "running"
     c["usage_reset_at"], c["usage_hit_at"] = reset, stamp
     c["usage_rate_type"] = limit.get("rate_type") if isinstance(limit.get("rate_type"), str) else None
@@ -3327,9 +3383,42 @@ def _limit_seen(x: _Ctx, session: dict) -> bool:
         if reset is not None else None
     c.pop("last_hold", None)  # an old "no capacity" marker must not read as this hold's release waiting for room
     x.event("usage-limit-read", stage=stage, reset_at=reset, rate_type=c["usage_rate_type"], source=limit.get("source"),
-            probe=probe is not None)
+            probe=open_probe)
     x.set_state("usage-limited", "the usage limit was hit; the chain waits for its reset")
     return True  # the one message about it is the episode's (`register_usage`), never one per chain
+
+
+def _reply_after(reply: object, at: object) -> bool:
+    """A real reply later than `at`."""
+    return is_int(reply) and is_int(at) and reply > at
+
+
+def _quick_hit(c: dict, reply: object) -> bool:
+    """A limit read with no real reply since the chain's last usage resume (only a marked usage resume counts: crash,
+    repair and re-check resumes never make a hit quick)."""
+    last = c["sessions"][-1] if c["sessions"] else None
+    if not isinstance(last, dict) or last.get("kind") != "resume" or last.get("usage") is not True \
+            or last.get("stage") != c["link"] or not is_int(last.get("at")):
+        return False
+    return not is_int(reply) or reply <= last["at"]
+
+
+def usage_since_of(chain: dict, now: int) -> int:
+    """First stop of the chain's current run of limits: `usage_since`, else `usage_hit_at`, else `now` (a chain held
+    before `usage_since` existed stays readable)."""
+    for key in ("usage_since", "usage_hit_at"):
+        if is_int(chain.get(key)):
+            return chain[key]
+    return now
+
+
+def usage_week_end(chain: dict, now: int) -> int:
+    """When trying ends for this chain: a week from its first stop, and never before a known reset plus the hold and the
+    longest probe gap. Derived on every read, never stored. It reads the reset, not `usage_release_at` (renewed slots
+    would push the end forward for ever)."""
+    end = usage_since_of(chain, now) + USAGE_WEEK
+    reset = chain.get("usage_reset_at")
+    return max(end, reset + USAGE_HOLD + USAGE_PROBE_LATE) if is_int(reset) else end
 
 
 def _usage_stop(x: _Ctx, reason: str, public: str) -> None:
@@ -3419,6 +3508,34 @@ def _watching(x: _Ctx) -> None:
         _watch_session(x)
 
 
+def put_split_hold(c: dict, why: str, now: int, needs_user: bool = False) -> None:
+    """Write `split_hold` on the chain `c` (the one writer; the machine and the CLI's call-offs share it). Stores why the
+    next part of the split does not start now (the merged PR is `c["pr"]`). `since` stays while the hold lasts for the
+    same PR; `why` follows the latest reason."""
+    if not is_int(c.get("pr")) or c["pr"] <= 0:
+        return
+    before = c.get("split_hold")
+    since = before["since"] if not split_hold_problems(before) and before["pr"] == c["pr"] else now
+    c["split_hold"] = {"why": _public(why, SPLIT_HOLD_WHY) or "the next part waits", "pr": c["pr"], "since": since,
+                       "needs_user": needs_user is True}
+
+
+def _gate_hold(x: _Ctx, gate: object, why: str) -> None:
+    """A holding gate verdict (`hold`, `other`, `continued`, or no answer): stored with its own, longer text."""
+    full = _public(gate.get("why"), SPLIT_HOLD_WHY) if isinstance(gate, dict) and gate.get("why") else why
+    put_split_hold(x.c, full, x.now, isinstance(gate, dict) and gate.get("needs_user") is True)
+
+
+def _held_after_request(x: _Ctx) -> None:
+    """After a launch request for the next part: a launch that went ahead or is queued for room clears the hold; a launch
+    the chain itself holds (kill switch, corrupt config, owed usage release, observe mode...) stores why."""
+    c = x.c
+    if x.d.launches or c["state"] == "waiting-capacity":
+        c.pop("split_hold", None)
+    elif x.d.held and c["state"] in ("waiting-merge", "running"):
+        put_split_hold(x.c, x.d.held, x.now)
+
+
 def _split_pending(x: _Ctx, pending: dict) -> None:
     """A part merged while the earlier /split-pr session was working, and that session left no newer record. The CLI
     reads the sessions (`split_gate`) and the machine decides:
@@ -3436,6 +3553,7 @@ def _split_pending(x: _Ctx, pending: dict) -> None:
     why = _public(gate.get("why"), 120) if isinstance(gate, dict) and gate.get("why") else "the sessions could not be checked"
     if kind in ("free", "stop"):
         x.request("split-pending-idle", "launch", "split-pr", pending["key"])
+        _held_after_request(x)
         if x.d.launches or (c["state"] == "waiting-capacity" and not c["shadow"]):
             judged, reason, shots = ui_facts(c.get("pr_ui"))
             x.alert("info", f"The earlier /split-pr session went idle after PR {pending['pr']} merged; starting the next "
@@ -3443,6 +3561,7 @@ def _split_pending(x: _Ctx, pending: dict) -> None:
                     link=c.get("pr_url"))
         return
     x.hold(why, "split-pending-idle", pr=pending["pr"])  # logged once per cause; the chain stays as it is
+    _gate_hold(x, gate, why)
     if isinstance(gate, dict) and gate.get("busy") is True:
         # the earlier session is working right now (it may build the next part for hours): never a reason to ask; the
         # clock for the other waits starts when it stops being busy
@@ -3702,6 +3821,7 @@ def _split_continue(x: _Ctx, key: str, head: object = None) -> None:
     if kind in ("free", "stop"):
         c["not_ready_key"] = c["not_ready_since"] = None
         x.request("pr-merged-split", "launch", "split-pr", key)
+        _held_after_request(x)
         if x.d.launches or (c["state"] == "waiting-capacity" and not c["shadow"]):
             judged, reason, shots = ui_facts(c.get("pr_ui"))
             x.alert("info", f"PR {c['pr']} merged; starting the next part of the split. This part's UI judgment {judged}: "
@@ -3715,6 +3835,7 @@ def _split_continue(x: _Ctx, key: str, head: object = None) -> None:
         c["not_ready_key"] = c["not_ready_since"] = None
         x.event("split-continued-by-hand", pr=c["pr"], why=why)
         x.set_state("running", f"PR {c['pr']} merged; the earlier split session carries on by itself")
+        _gate_hold(x, gate, why)
         x.alert("info", f"PR {c['pr']} merged. The earlier /split-pr session is working again, so the chain starts nothing "
                         "and waits for its next result; if that session goes idle without one, the chain starts the next "
                         "part itself. Nothing to do.")
@@ -3725,6 +3846,7 @@ def _split_continue(x: _Ctx, key: str, head: object = None) -> None:
             x.event("split-wait", why=why)
         waited = x.elapsed(c["not_ready_since"])
         x.d.observation = "pr-merged-split"
+        _gate_hold(x, gate, why)
         if waited >= NOT_READY_LIMIT:
             x.needs_user(f"PR {c['pr']} merged but the next part was not started for {waited // 60} min: {why}",
                          f"PR {c['pr']} merged but the next part of the split cannot start: {why}. Finish or stop that "
@@ -3983,6 +4105,8 @@ def _waiting_capacity(x: _Ctx) -> None:
             return
         c["intent"], c["pr_polled_at"], c["ready_head"] = None, None, None
         x.set_state("waiting-merge", f"room for a {'fixer' if stage == 'pr-review-fixer' else 'split part'}: checking the PR again first")
+        if stage == "split-pr":
+            put_split_hold(x.c, CAPACITY_RELEASE_WHY, x.now)
         return
     if intent["kind"] == "resume":  # the session must still be lost, or the user or a tick already revived it
         session = x.obs.get("session")
@@ -4125,6 +4249,24 @@ def _waiting_retry(x: _Ctx) -> None:
                   on_launch={"retry": 1}, reuse=True)
 
 
+def _last_reply(session: object) -> object:
+    """The time of the session transcript's last real reply, or None when there is none."""
+    tr = session.get("transcript") if isinstance(session, dict) else None
+    return tr.get("last_reply_at") if isinstance(tr, dict) else None
+
+
+def _clear_week(c: dict) -> None:
+    """Forget the week keys of a run of limits that is over."""
+    for key in USAGE_WEEK_KEYS:
+        c.pop(key, None)
+
+
+def _usage_due(c: dict) -> int:
+    """When a known-reset hold may be released: the reset plus the hold, the chain's release slot and its quick-hit floor."""
+    release, floor = c.get("usage_release_at"), c.get("usage_not_before")
+    return max(c["usage_reset_at"] + USAGE_HOLD, release if is_int(release) else 0, floor if is_int(floor) else 0)
+
+
 def _running_again(session: object, hit: object) -> bool:
     """Did the limited session go on by itself (Claude Code continued it after the reset)? A real reply, or a busy session
     that is not merely idle-labelled `working`, with progress after the limit entry. Anything else is not proof."""
@@ -4145,21 +4287,24 @@ def _usage_limited(x: _Ctx) -> None:
     reset = c.get("usage_reset_at")
     stage = c["link"]
     session = x.obs.get("session")
-    probing = not is_int(reset)  # no reset time known: the episode's prober tries again every USAGE_PROBE s
+    if not is_int(c.get("usage_since")):
+        c["usage_since"] = usage_since_of(c, x.now)  # a chain held before the week keys existed
+    probing = not is_int(reset)  # no reset time known: the episode's prober tries again at the early (30 min) or late (60 min) pace
     if probing:
         if x.clock_back:
             return
         if not _running_again(session, c.get("usage_hit_at")) and x.obs.get("usage_probe_turn") is not True:
             return  # held: only the chosen prober, and only when its time has come, goes on
     else:
-        release = c.get("usage_release_at")
-        due = max(reset + USAGE_HOLD, release if is_int(release) else 0)
+        due = _usage_due(c)
         if x.now < due or x.clock_back:
             return
     if _running_again(session, c.get("usage_hit_at")):
         previous = c.get("held_state")
         for key in USAGE_RELEASE_KEYS:
             c.pop(key, None)
+        if _reply_after(_last_reply(session), c.get("usage_hit_at")):
+            _clear_week(c)  # a real reply (busy progress alone is not one): this run of limits is over
         if probing:
             c["usage_probe"] = {"at": x.now, "stage": stage, "result": "ok"}  # a real reply: the limit is over (the episode reads it)
         x.event("usage-session-running-again", stage=stage)
@@ -4168,12 +4313,6 @@ def _usage_limited(x: _Ctx) -> None:
     sid = stage_session(c, stage)
     if sid is None:
         _usage_stop(x, "a usage-limited chain has no saved session to resume", "a usage-limited session cannot be resumed")
-        return
-    refused = c.get("usage_refused")
-    if isinstance(refused, dict) and is_int(refused.get("since")) and x.elapsed(refused["since"]) >= BACKGROUND_HUNG:
-        _usage_stop(x, f"the limited session could not be resumed for {BACKGROUND_HUNG // 60} minutes: "
-                       f"{_public(refused.get('why'), 100)}",
-                    "a usage-limited session stayed busy or open for 90 minutes and was left alone")
         return
     ask_again = isinstance(session, dict) and session.get("waiting_seen") is not False
     if probing:
@@ -4207,7 +4346,7 @@ def _probe_check(x: _Ctx) -> None:
         probe["result"] = "ok"
         x.event("usage-probe-answered", stage=probe["stage"])
         return
-    if x.clock_back or x.elapsed(probe["at"]) < USAGE_PROBE:
+    if x.clock_back or x.elapsed(probe["at"]) < USAGE_PROBE_EARLY:  # the silence bound follows the early pace
         return
     sid = stage_session(c, probe["stage"])
     if sid is not None and not c["shadow"]:
@@ -4215,19 +4354,21 @@ def _probe_check(x: _Ctx) -> None:
     c.pop("usage_probe")
     c.update(usage_reset_at=None, usage_release_at=None, usage_rate_type=probe.get("rate_type"),
              usage_hit_at=probe.get("hit_at"), held_state=probe.get("held_state") or "running")
+    c["usage_deferred_at"] = x.now  # a silent prober passes the turn on to another held chain
     x.event("usage-probe-silent", stage=probe["stage"], waited=x.now - probe["at"])
     x.set_state("usage-limited", "the probe was not answered; the chain waits for the next try")
 
 
 def usage_exhausted(chain: dict, now: int, episode: str) -> Decision:
-    """Probing is over (every try failed): the chain goes to the user with the stage and session remembered, so
-    `chain-resume` continues that conversation. The one notice is the episode's (`episode` names it), so the decision
-    carries no per-chain alert."""
+    """The chain's week ended (`usage_week_end`, known and unknown resets alike; the tick decides, the pure machine never
+    does): it goes to the user with the stage and session remembered, so `chain-resume` continues that conversation. The
+    one notice is the exhaustion's (`episode` names it), so the decision carries no per-chain alert. A pending `exit_wait`
+    goes too, or `_dispatch` would resume the handed-over chain: only `chain-resume` restarts it."""
     x = _Ctx(chain, {}, now, {})
     c = x.c
     sid = stage_session(c, c["link"])
     stage = c["link"]
-    for key in (*USAGE_RELEASE_KEYS, "usage_probe", "usage_probe_stuck"):
+    for key in (*USAGE_RELEASE_KEYS, "usage_probe", "usage_probe_stuck", "exit_wait"):
         c.pop(key, None)
     if sid is not None:
         c["usage_cause"] = {"stage": stage, "session_id": sid, "at": now, "exhausted": episode}
@@ -4480,8 +4621,8 @@ def confirm_launch(chain: dict, short_id: str | None, now: int, session_id: str 
     intent = c.get("intent")
     if not isinstance(intent, dict) or intent.get("phase") not in ("launching", "launched"):
         return c
-    if not (intent.get("on_launch") or {}).get("probe"):
-        c["launches"].append(now)  # a probe of an unknown reset is no launch: it never uses up the launch limits
+    if not (intent.get("on_launch") or {}).get("probe") and not (intent.get("resume") or {}).get("usage"):
+        c["launches"].append(now)  # a probe or a usage resume is no launch: it never uses up the launch limits
     c.pop("exit_wait", None)  # a committed launch or resume ends the wait for a stopped session's exit
     c.pop("pending_repair", None)  # the repair launch is confirmed: it is carried by the session now
     if intent["kind"] == "launch":
@@ -4490,6 +4631,8 @@ def confirm_launch(chain: dict, short_id: str | None, now: int, session_id: str 
     else:
         entry = {"stage": intent["stage"], "short_id": None, "session_id": (intent.get("resume") or {}).get("session_id"),
                  "name": intent.get("name"), "kind": "resume", "at": now}
+        if (intent.get("resume") or {}).get("usage") is True:
+            entry["usage"] = True  # a usage resume: only this kind can make the next limit a quick hit
     c["sessions"].append(entry)
     for key in intent.get("pop_keys") or []:  # a user's `chain-resume` of a stopped stage: its retry keys end with the launch
         if key in ("retry", "recheck_stage"):
@@ -4582,6 +4725,8 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
     waiting = intent.get("from_split_pending")
     if isinstance(waiting, dict) and split_pending_of({"split_pending": waiting}) is not None:
         c["split_pending"] = copy.deepcopy(waiting)  # the wait for the earlier split session goes on with its own clock
+    if not split_hold_problems(intent.get("from_split_hold")):
+        c["split_hold"] = copy.deepcopy(intent["from_split_hold"])
     previous = intent.get("from_state")
     if previous in STATES:
         c["state"] = previous
@@ -4609,9 +4754,36 @@ def abort_intent(chain: dict, why: str, now: int) -> dict:
 def release_is_owed(chain: dict, now: int) -> bool:
     """A usage-limited chain whose release slot has come and that is not refused by the idle guard: it is owed the next
     free place, so no other chain's launch takes it first (a fresh `starting` chain never jumps a released one)."""
-    reset, release = chain.get("usage_reset_at"), chain.get("usage_release_at")
+    reset = chain.get("usage_reset_at")
     return chain.get("state") == "usage-limited" and is_int(reset) and chain.get("usage_refused") is None \
-        and now >= max(reset + USAGE_HOLD, release if is_int(release) else 0)
+        and now >= _usage_due(chain)
+
+
+def usage_next_try(chain: dict, next_probe: object, now: int) -> int | None:
+    """The one definition of a held chain's next try. A known reset: the later of the reset plus the hold, the release
+    slot and the quick-hit floor. None known: the later of the episode's next probe and the quick-hit floor (None when
+    there is no probe time, i.e. no hold view). Never earlier than `now`: the texts write "the next tick" for a time
+    that has passed."""
+    floor = chain.get("usage_not_before")
+    floor = floor if is_int(floor) else 0
+    if is_int(chain.get("usage_reset_at")):
+        found = _usage_due(chain)
+    elif is_int(next_probe):
+        found = max(next_probe, floor)
+    else:
+        return None
+    return max(found, now)
+
+
+def resume_pending(chain: dict, now: int) -> bool:
+    """Is this held chain's usage resume still owed or being retried inside its week: it is refused, it waits out a
+    quick-hit floor, or its known reset plus the hold has passed (every owed release, also one still waiting for its slot)?
+    `release_is_owed` is narrower and stays the launch gate's test."""
+    if chain.get("state") != "usage-limited" or now >= usage_week_end(chain, now):
+        return False
+    floor, reset = chain.get("usage_not_before"), chain.get("usage_reset_at")
+    return chain.get("usage_refused") is not None or (is_int(floor) and floor > now) \
+        or (is_int(reset) and now >= reset + USAGE_HOLD)
 
 
 def usage_resumable(chain: object) -> bool:
@@ -4628,16 +4800,15 @@ def usage_resumable(chain: object) -> bool:
 def user_usage_release(chain: dict, now: int, release_at: int) -> Decision:
     """`chain-resume` on a held chain or a usage stop: the hold is over for this chain, and its release (stop a still
     listed session, resume the same conversation) is due at `release_at` (the caller spreads the episode's chains 90 s
-    apart). A hold the user ended does not count toward the 3 per day; a usage stop starts the count again. The tick does
+    apart). The release starts a fresh week (`usage_since`). The tick does
     the stop and the resume; nothing is launched here, so never a fresh session."""
     x = _Ctx(chain, {}, now, {})
     c = x.c
     cause = c.pop("usage_cause", None)
-    if c["state"] == "usage-limited":
-        if c.get("usage_holds"):
-            c["usage_holds"] = c["usage_holds"][:-1]
-    else:
-        c["usage_holds"] = []
+    c.pop("usage_holds", None)
+    c.update(usage_since=now, usage_quick_hits=0)  # the user's release starts a fresh week
+    c.pop("usage_not_before", None)
+    if c["state"] != "usage-limited":
         c["link"] = cause["stage"]
         c["usage_hit_at"] = cause.get("at") if is_int(cause.get("at")) else now
         c["held_state"] = "running"
@@ -4653,13 +4824,14 @@ def user_usage_release(chain: dict, now: int, release_at: int) -> Decision:
 
 def usage_release_refused(chain: dict, why: str, now: int) -> dict:
     """The idle guard refused a usage release (the session is open in a terminal, waiting, working or has background
-    work): the release stays owed and is asked for again each tick. The first refusal starts the window `_usage_limited`
-    gives up after (`usage_refused`); a later one keeps its clock and only refreshes the text."""
+    work): the release stays owed and is asked for again, with no cutoff: only the chain's week end (the tick) hands it
+    to the user. `since` is the first refusal; a later one keeps it and only refreshes the text. `at` is the time of the last
+    refused try (refreshed on every refusal): the probe order reads it."""
     c = abort_intent(chain, why, now)
     if c["state"] == "usage-limited":
         refused = c.get("usage_refused")
         since = refused["since"] if isinstance(refused, dict) and is_int(refused.get("since")) else now
-        c["usage_refused"] = {"since": since, "why": _public(why, 120)}
+        c["usage_refused"] = {"since": since, "why": _public(why, 120), "at": now}
     return c
 
 

@@ -16,6 +16,12 @@
 #                                       again (split-pr's heal; closes an open original PR first; exit 20 = refused, nothing
 #                                       changed; exit 25 = held: a part's PR is open or GitHub could not be asked, nothing changed)
 #   stage-chain.sh off [--stop] | on | mode | live [--confirm] | observe
+#   stage-chain.sh queue list [--json]   the start queue, in order: id, what each waits for and why it has not started
+#   stage-chain.sh queue add <repo>/<plan> [--from STAGE] [--request FILE] [--after PLAN,...] [--hold REASON] [--at N]
+#   stage-chain.sh queue remove ID | move ID N | hold ID REASON | release ID | repair
+#                                       (user only: 15 = a chained session; 18 = queue.json damaged, repair starts an empty
+#                                       queue and keeps the old file; 2 = refused, nothing changed; 3 = plan not found;
+#                                       10 = the plan already has an active chain or unfinished master run)
 #   stage-chain.sh policy <repo>/<plan> [--session ID]
 #   stage-chain.sh tick                 the watcher; cron runs it every minute (see below)
 #   stage-chain.sh masters              the masters pass; its own cron line runs it every minute (see Masters below)

@@ -7,6 +7,8 @@
                                            (REF: chain id, <repo>/<plan>, or for a master run its m-... id or <repo>/<master>)
     stage_chain_cli.py leave REF [--reason TEXT] | after-merge <repo>/<plan>   (the after-merge stage's two user commands)
     stage_chain_cli.py off [--stop] | on | mode | live [--confirm] | observe
+    stage_chain_cli.py queue list [--json] | add <repo>/<plan> [--from S] [--request F] [--after P,...] [--hold R] [--at N]
+                       | remove ID | move ID N | hold ID REASON | release ID | repair     (the start queue)
     stage_chain_cli.py policy <repo>/<plan> [--session ID]
     stage_chain_cli.py tick
     stage_chain_cli.py test-alert
@@ -22,6 +24,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -49,6 +52,9 @@ import stage_chain_master as masters  # noqa: E402
 import stage_chain_memory  # noqa: E402
 import stage_chain_orphans as orphans  # noqa: E402
 import stage_chain_pr  # noqa: E402
+import stage_chain_queue as squeue  # noqa: E402
+import stage_chain_queue_doc as qdoc  # noqa: E402
+import stage_chain_queue_edit as qedit  # noqa: E402
 import stage_chain_sessions  # noqa: E402
 import stage_chain_steps  # noqa: E402
 import stage_chain_store as store  # noqa: E402
@@ -65,6 +71,14 @@ from stage_chain_text import (  # noqa: E402,F401  (moved; same names)
     next_action,
     step_total,
     unconfirmed_launch,
+)
+from stage_chain_usage_hold import (  # noqa: E402,F401  (moved; same names)
+    HOLD_FOREVER,
+    MODEL_RATE_TYPES,
+    PLAN_REVIEWER,
+    usage_hold_stages,
+    usage_hold_until,
+    usage_models,
 )
 from stage_chain_void import cmd_void_split, read_launch_lines  # noqa: E402
 
@@ -98,7 +112,7 @@ RESOLVE_TRIES, RESOLVE_PAUSE = 3, 1.0  # looks for a launched session in the lis
 CRASH_EXIT = 99
 # The named steps of a launch, in order. STAGE_CHAIN_CRASH_AFTER=<step> (test seam) exits the process right after one.
 # `master-cancelled`: the cancel of a master run wrote the run and not yet its chain (`cancel_master`).
-CRASH_STEPS = ("intent-saved", "off-read", "launched", "id-saved", "listed", "confirmed", "master-cancelled")
+CRASH_STEPS = ("intent-saved", "off-read", "launched", "id-saved", "listed", "confirmed", "master-cancelled", "queue-started")
 PARK_CRASH_STEPS = ("park-checked", "park-stopped")  # the same seam, inside a park: before the stop and right after it
 REFUSAL_NOTE_MAX = 2048  # a note is a few fields: anything larger is not one
 SPLIT_KEYS = ("split", "split_handoff", "split_branch", "split_pending")  # what a voided split no longer is
@@ -114,6 +128,11 @@ class Refusal(Exception):
     def __init__(self, code: int, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+class Unanswered(Refusal):
+    """The step check could not be answered (it failed or gave no answer): not a no about the entry, so the start queue
+    holds for a tick instead of marking it."""
 
 
 def say(text: str = "") -> None:
@@ -339,40 +358,6 @@ def last_row_pr(rows: list[dict]) -> int | None:
     return number if stage_chain.is_int(number) and number > 0 else None
 
 
-HOLD_FOREVER = 2 ** 62
-
-
-MODEL_RATE_TYPES = {"seven_day_opus": stage_chain_sessions.OPUS, "seven_day_sonnet": stage_chain_sessions.SONNET}
-
-
-def usage_models(rate_type: object) -> list[str] | None:
-    """The models a limit holds: the one a model-specific `rate_type` names; every other (and any unknown) type holds all
-    stages (None). Fail closed."""
-    model = MODEL_RATE_TYPES.get(rate_type) if isinstance(rate_type, str) else None
-    return [model] if model else None
-
-
-def usage_hold_until() -> int | None:
-    """No launch or resume of any stage happens before this time (None: no such hold). It comes only from the persisted
-    episode record, whatever state the chains are in: a damaged record holds everything until `chain-resume` replaces it.
-    A model limit holds only that model's stages (`usage_hold_stages`)."""
-    rec, damaged = store.read_episode()
-    if damaged:
-        return HOLD_FOREVER
-    if rec is None or rec["models"] is not None:
-        return None
-    return HOLD_FOREVER if rec["unknown_reset"] else rec["hold_until"]
-
-
-def usage_hold_stages() -> dict[str, int]:
-    """{stage: until} for a model-specific limit: the stages on the limited model."""
-    rec = store.read_episode()[0]
-    if rec is None or rec["models"] is None:
-        return {}
-    until = HOLD_FOREVER if rec["unknown_reset"] else rec["hold_until"]
-    return {stage: until for stage, model in stage_chain_sessions.STAGE_MODELS.items() if model in rec["models"]}
-
-
 def usage_slots_taken(chains: list[dict], chain_id: str | None = None, stamp: int | None = None) -> int:
     """The place the next chain to join takes: every other chain of the open episode, released or not (a released chain's
     slot is never reused). When the old hold is over (the joiner starts a new episode, `register_usage`) only the chains
@@ -389,7 +374,9 @@ def usage_slots_taken(chains: list[dict], chain_id: str | None = None, stamp: in
 def register_usage(chain: dict, chains: list[dict], stamp: int, announce: bool = True) -> None:
     """A chain just moved to `usage-limited`: it joins the open episode (the hold only grows, a wider scope widens it) or
     starts a new one that takes over the chains still waiting. A damaged record is left for `chain-resume` to replace.
-    A chain with no reset time makes (or joins) an episode with no reset time: one chain probes every 30 minutes. The one
+    A chain with no reset time makes (or joins) an episode with no reset time: one chain probes every 30 minutes for the
+    first 6 hours of the week, then every hour. `first_stop_at` is the earliest `usage_since` of the chains the record
+    holds (a rebuilt record never takes the time of the rebuild; a joiner can only lower it). The one
     message of an episode is sent on the first registration; a further one when the hold widens to every stage or its end
     moves more than an hour later (at most once). A later end saves every held chain's release slot again."""
     rec, damaged = store.read_episode()
@@ -413,10 +400,14 @@ def register_usage(chain: dict, chains: list[dict], stamp: int, announce: bool =
                "rate_type": chain.get("usage_rate_type"), "models": models, "unknown_reset": not known,
                "chains": [*carry], **store.EPISODE_OPTIONAL}
         rec["messaged"] = rec["further_sent"] = not announce
+        # the week is the chains' own, never the time of this rebuild: the earliest first stop of the chains it holds
+        rec["first_stop_at"] = min([stage_chain.usage_since_of(c, stamp) for c in chains if c["chain_id"] in carry]
+                                   + [stage_chain.usage_since_of(chain, stamp)])
     elif known:
         switched = rec["unknown_reset"]  # a probe (or a joiner) read the reset: the episode follows the known path
         rec.update(unknown_reset=False, hold_until=hold if switched else max(rec["hold_until"], hold),
                    reset_at=reset if switched else max(rec["reset_at"] or 0, reset))
+    rec["first_stop_at"] = min(stage_usage.first_stop(rec), stage_chain.usage_since_of(chain, stamp))  # a joiner can only lower it
     if before is not None:
         rec["models"] = None if rec["models"] is None or models is None else sorted(set(rec["models"]) | set(models))
     if chain["chain_id"] not in rec["chains"]:
@@ -434,8 +425,10 @@ def register_usage(chain: dict, chains: list[dict], stamp: int, announce: bool =
         log_usage_episode_error(f"usage message failed: {type(exc).__name__}", stamp)
     finally:
         store.write_episode(rec)
-    if moved or widened:
-        stage_usage.resave_slots(rec, chains)
+    raises = not rec["unknown_reset"] and ((known and reset < rec["hold_until"] - stage_chain.USAGE_HOLD)  # an earlier joiner
+                                           or (before is None and bool(carry)))  # a new record with waiting chains
+    if moved or widened or raises:
+        stage_usage.resave_slots(rec, chains, stamp)
     store.append_events_quietly([{"ts": stamp, "chain": chain["chain_id"], "event": "usage-episode", "chains": len(rec["chains"]),
                                   "hold_until": rec["hold_until"], "models": rec["models"], "unknown_reset": rec["unknown_reset"]}])
 
@@ -471,16 +464,26 @@ def settle_usage_episode(chains: list[dict], stamp: int) -> None:
                                     "make chain-resume on a held chain replaces it",
                             "episode": "usage-episode-damaged", "slot": "usage-episode"}, None, stamp)
             return
-        if rec is None:  # limited chains with no record (a write that failed, a record that was cleared): rebuilt
-            lost = sorted((c for c in chains if c.get("state") == "usage-limited"
-                           and (stage_chain.is_int(c.get("usage_reset_at")) or c.get("usage_reset_at") is None)),
-                          key=lambda c: (c.get("usage_hit_at") or 0, c["chain_id"]))
-            for chain in lost:
-                register_usage(chain, chains, stamp, announce=False)  # the user was told when the limit was first read
+        held = set() if rec is None else set(rec["chains"])
+        lost = sorted((c for c in chains if c.get("state") == "usage-limited" and c["chain_id"] not in held
+                       and (stage_chain.is_int(c.get("usage_reset_at")) or c.get("usage_reset_at") is None)),
+                      key=lambda c: (c.get("usage_hit_at") or 0, c["chain_id"]))
+        # limited chains the record does not hold (no record: a write that failed or a cleared one; a record whose
+        # register_usage failed for this chain): registered now, so each is probed and handed over at its week end
+        for chain in lost:
+            register_usage(chain, chains, stamp, announce=False)  # the user was told when the limit was first read
+        if rec is None:
             return
+        if lost:
+            rec, damaged = store.read_episode()
+            if rec is None or damaged:
+                return
         resend_unsent_message(rec, chains, stamp)
-        if rec["unknown_reset"]:
+        unknown = rec["unknown_reset"]
+        if unknown:
             stage_usage.settle_probes(rec, chains, stamp)
+        rec = stage_usage.settle_week_end(chains, stamp)  # a chain whose own week ended goes to the user, known reset or not
+        if rec is None or unknown:
             return
         if stamp < rec["hold_until"]:
             return
@@ -608,8 +611,11 @@ def needed_record(plan_arg: str, from_stage: str) -> str | None:
 
 def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_pass: bool = False,
                  parent: dict | None = None, step_gate: stage_chain_steps.StepGate | None = None,
-                 request: str | None = None) -> None:
+                 request: str | None = None, queue_pass: bool = False) -> None:
     """Raise Refusal with the plan's exit code for the first failing precondition (not the observe-mode one).
+
+    `queue_pass` (the tick starting a start-queue entry) skips only `require_user`: the user's go-ahead was the `add`.
+    Every other precondition is evaluated as for a typed start.
 
     `masters_pass` is the one caller that is not the user: the masters pass creating a step's chain. It skips only
     `require_user` and, for a plan-creator chain (whose plan does not exist yet), `open_plan`, which the step check
@@ -629,14 +635,15 @@ def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_
             asked["request"] = request
         answer = stage_chain_steps.check_chain(step_gate, asked)
         if not stage_chain.step_startable(answer):
-            raise Refusal(NO_PLAN, stage_chain.step_notice(asked, answer)[0])
+            kind = Unanswered if stage_chain.step_cause(answer) == "unchecked" else Refusal
+            raise kind(NO_PLAN, stage_chain.step_notice(asked, answer)[0])
     else:
         # a finished build moves its plan to completed/, so the stages after it start from there (with a current record)
         found = open_plan(plan_arg, completed_ok=from_stage in ("git-push", "split-pr", stage_chain.AFTER_MERGE))
         if isinstance(found, str):
             raise Refusal(NO_PLAN, found)
         _path, doc = found
-    if not masters_pass:
+    if not (masters_pass or queue_pass):
         require_user()
     if store.read_off() is not False:
         raise Refusal(OFF_PRESENT, "the kill switch OFF exists or cannot be checked (make chain-on clears it)")
@@ -653,7 +660,41 @@ def start_checks(plan_arg: str, from_stage: str, chains: list[dict], *, masters_
         raise Refusal(NO_RECORD, problem)
 
 
-DEFAULT_FROM = "plan-reviewer"
+def create_chain(plan_arg: str, from_stage: str, chains: list[dict], *, request: str | None = None,
+                 practice: bool = False, allow_shadow: bool = True, queue_entry: str | None = None,
+                 queue_pass: bool = False, step_gate: stage_chain_steps.StepGate | None = None) -> dict:
+    """Run `start_checks`, then write and return a new chain. The one body of `start`, `plan` and the start queue's tick,
+    under the state lock the caller holds. `request` (a plan-creator chain made from a request file) also refuses a
+    request another active chain still plans from. `allow_shadow` False refuses observe mode (no chain is made that
+    would never launch); `practice` asks for a shadow chain and is refused in live mode. `queue_entry` stamps the
+    queue entry that asked for it, so a crash before the queue is updated never starts the entry twice."""
+    start_checks(plan_arg, from_stage, chains, request=request, queue_pass=queue_pass, step_gate=step_gate)
+    if request is not None:
+        sharing = [c for c in chains if c.get("request") == request and c.get("state") in stage_chain.ACTIVE]
+        if sharing:
+            raise Refusal(ACTIVE_CHAIN, f"chain {sharing[0].get('chain_id')} still plans from {request}: write this "
+                                        "request to a different topic or wait for that chain to finish")
+    shadow = store.read_mode() != "live"  # read once, under the lock: going live can never make this a practice chain
+    if shadow and not allow_shadow:
+        raise Refusal(OBSERVE_MODE, "mode is observe: a planning session would not be launched; nothing started")
+    if practice and not shadow:
+        raise Refusal(USAGE, "mode is live: --practice starts shadow chains only; nothing started")
+    bucket, name = stage_result.split_plan_arg(plan_arg)
+    stamp = store.now()
+    chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, from_stage, shadow, stamp, request=request)
+    if queue_entry is not None:
+        chain["queue_entry"] = queue_entry
+    store.save_chain(chain)
+    event = {"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": plan_arg, "from": from_stage, "shadow": shadow}
+    if request is not None:
+        event["request"] = True
+    if queue_entry is not None:
+        event["queue_entry"] = queue_entry
+    store.append_events([event])
+    return chain
+
+
+DEFAULT_FROM = PLAN_REVIEWER
 MASTER_REFUSED = {
     "orchestrator": "an orchestrator master is run by its own orchestrator, not by master chaining",
     "legacy": "a legacy master has no steps a master run can follow",
@@ -683,16 +724,8 @@ def cmd_start(args: argparse.Namespace) -> int:
             say(f"would start {args.plan} from {from_stage}")
             return OK
         with store.locked():
-            start_checks(args.plan, from_stage, load_all())
-            bucket, name = stage_result.split_plan_arg(args.plan)
-            stamp = store.now()
-            shadow = store.read_mode() != "live"
-            if args.practice and not shadow:  # read once, under the lock: going live can never make this a real chain
-                raise Refusal(USAGE, "mode is live: --practice starts shadow chains only; nothing started")
-            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, from_stage, shadow, stamp)
-            store.save_chain(chain)
-            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": args.plan,
-                                  "from": from_stage, "shadow": shadow}])
+            chain = create_chain(args.plan, from_stage, load_all(), practice=bool(args.practice))
+            shadow = chain["shadow"]
     except Refusal as exc:
         return fail(exc.code, str(exc))
     except store.LockBusy as exc:
@@ -757,20 +790,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
             say(f"would start planning {plan_arg} from {request}")
             return OK
         with store.locked():
-            chains = load_all()
-            start_checks(plan_arg, stage_chain.FIRST_STAGE, chains, request=request)
-            sharing = [c for c in chains if c.get("request") == request and c.get("state") in stage_chain.ACTIVE]
-            if sharing:
-                raise Refusal(ACTIVE_CHAIN, f"chain {sharing[0].get('chain_id')} still plans from {request}: write this "
-                                            "request to a different topic or wait for that chain to finish")
-            if store.read_mode() != "live":
-                raise Refusal(OBSERVE_MODE, "mode is observe: a planning session would not be launched; nothing started")
-            stamp = store.now()
-            chain = stage_chain.new_chain(store.new_chain_id(stamp), bucket, name, stage_chain.FIRST_STAGE, False, stamp,
-                                          request=request)
-            store.save_chain(chain)
-            store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "start", "plan": plan_arg,
-                                  "from": stage_chain.FIRST_STAGE, "shadow": False, "request": True}])
+            chain = create_chain(plan_arg, stage_chain.FIRST_STAGE, load_all(), request=request, allow_shadow=False)
     except Refusal as exc:
         return fail(exc.code, str(exc))
     except store.LockBusy as exc:
@@ -807,10 +827,12 @@ def load_runs_strict() -> list[dict]:
     return runs
 
 
-def master_start_checks(plan_arg: str, chains: list[dict], runs: list[dict]) -> None:
+def master_start_checks(plan_arg: str, chains: list[dict], runs: list[dict], queue_pass: bool = False) -> None:
     """Raise Refusal with the exit code of the first failing precondition of a master run: the user only, the kill
-    switch, no unfinished run and no active chain for the master, alerts proven (the order of `start_checks`)."""
-    require_user()
+    switch, no unfinished run and no active chain for the master, alerts proven (the order of `start_checks`).
+    `queue_pass` (the tick starting a start-queue entry) skips only the user check."""
+    if not queue_pass:
+        require_user()
     if store.read_off() is not False:
         raise Refusal(OFF_PRESENT, "the kill switch OFF exists or cannot be checked (make chain-on clears it)")
     bucket, name = stage_result.split_plan_arg(plan_arg)
@@ -830,6 +852,38 @@ def master_step_started(doc: object) -> bool:
                                     for step in doc.steps)  # type: ignore[attr-defined]
 
 
+def create_master_run(plan_arg: str, chains: list[dict], runs: list[dict], *, practice: bool = False,
+                      queue_entry: str | None = None, queue_pass: bool = False) -> dict:
+    """Read the master, run `master_start_checks`, then write and return a new master run. The one body of `start` on a
+    master and of the start queue's tick, under the state lock the caller holds. An orchestrator or legacy master, or a
+    plan that is not a master, is a USAGE refusal; a plan that is not open is NO_PLAN. `queue_entry` stamps the queue
+    entry that asked for it."""
+    found = open_plan(plan_arg)
+    if isinstance(found, str):
+        raise Refusal(NO_PLAN, found)
+    path, doc = found
+    reason = plan_parse.reconcile_skip_reason(doc, path)
+    if reason in MASTER_REFUSED:
+        raise Refusal(USAGE, f"{plan_arg} is not started as a master run: {MASTER_REFUSED[reason]}")
+    if reason is not None:
+        raise Refusal(USAGE, f"{plan_arg} is not a master plan, so it is not started as a master run")
+    master_start_checks(plan_arg, chains, runs, queue_pass=queue_pass)
+    bucket, name = stage_result.split_plan_arg(plan_arg)
+    stamp = store.now()
+    reviewed = needed_record(plan_arg, "run-plan") is None or master_step_started(doc)
+    run = masters.new_run(masters.new_master_id(stamp), bucket, name, path.parent.name, stamp, practice=practice,
+                          reviewed=reviewed)
+    if queue_entry is not None:
+        run["queue_entry"] = queue_entry
+    masters.save_run(run)
+    event = {"ts": stamp, "event": "master-start", "master_id": run["master_id"], "plan": plan_arg,
+             "state": run["state"], "practice": run["practice"], "mode": store.read_mode()}
+    if queue_entry is not None:
+        event["queue_entry"] = queue_entry
+    store.append_events([event])
+    return run
+
+
 def start_master(args: argparse.Namespace, found: tuple[Path, object], explicit_from: str | None) -> int:
     """`start` on a master plan: write a master run (the masters pass creates every chain). Nothing launches here."""
     path, doc = found
@@ -839,7 +893,6 @@ def start_master(args: argparse.Namespace, found: tuple[Path, object], explicit_
     if explicit_from is not None:
         return fail(USAGE, "--from is not accepted for a master plan: its steps start where they belong; "
                            f"run make chain-start PLAN={args.plan} without FROM")
-    bucket, name = stage_result.split_plan_arg(args.plan)
     try:
         if args.check:
             master_start_checks(args.plan, load_all(), load_runs_strict())
@@ -848,14 +901,7 @@ def start_master(args: argparse.Namespace, found: tuple[Path, object], explicit_
             say(f"would start a master run for {args.plan}")
             return OK
         with store.locked():
-            master_start_checks(args.plan, load_all(), load_runs_strict())
-            stamp = store.now()
-            reviewed = needed_record(args.plan, "run-plan") is None or master_step_started(doc)
-            run = masters.new_run(masters.new_master_id(stamp), bucket, name, path.parent.name, stamp,
-                                  practice=bool(args.practice), reviewed=reviewed)
-            masters.save_run(run)
-            store.append_events([{"ts": stamp, "event": "master-start", "master_id": run["master_id"], "plan": args.plan,
-                                  "state": run["state"], "practice": run["practice"], "mode": store.read_mode()}])
+            run = create_master_run(args.plan, load_all(), load_runs_strict(), practice=bool(args.practice))
     except Refusal as exc:
         return fail(exc.code, str(exc))
     except store.LockBusy as exc:
@@ -920,11 +966,18 @@ def refuse_review_only(chain: dict) -> None:
                          f"use {named} (make chain-show/chain-cancel/chain-resume PLAN={owner or '<repo>/<master>'})")
 
 
-def master_row(run: dict, stamp: int) -> tuple[str, ...]:
+def run_live_chain(run: dict, chains: list[dict]) -> dict | None:
+    """The newest chain that belongs to this master run and is not over (the one whose split hold the run's row shows)."""
+    own = [c for c in chains if isinstance(c.get("parent"), dict) and c["parent"].get("master_id") == run["master_id"]
+           and c.get("state") not in stage_chain.TERMINAL]
+    return max(own, key=lambda c: (c["created_at"], c["chain_id"])) if own else None
+
+
+def master_row(run: dict, stamp: int, chains: list[dict] | None = None) -> tuple[str, ...]:
     where = master_where(run)
     waiting = where + (f": {run['reason']}" if run["reason"] else "")
     return (run["master_id"], f"{run['repo']}/{run['plan']}", run["state"], age(stamp - run["state_since"]), waiting[:60], "-",
-            master_next_action(run))
+            master_next_action(run, run_live_chain(run, chains or [])))
 
 
 def stop_listing(chains: list[dict], adapter: stage_chain_sessions.Sessions | None) -> list[dict] | None:
@@ -1008,7 +1061,7 @@ def cmd_ls(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions | No
         say("no master runs" if only_runs else "no chains")
         return OK
     rows = [("ID", "PLAN", "STATE", "AGE", "WAITING", "SESSION", "NEXT")]
-    listed = [(run["created_at"], run["master_id"], master_row(run, stamp)) for run in runs]
+    listed = [(run["created_at"], run["master_id"], master_row(run, stamp, chains)) for run in runs]
     listing = stop_listing(chains, adapter)
     gone = gone_facts(chains, adapter, listing)
     session_of = resume_facts_of(chains, adapter, listing)
@@ -1518,14 +1571,26 @@ def launch_prompt(chain: dict, stage: str, records: dict | None, record_id: str 
 
 def after_merge_prompt(chain: dict, plan: str) -> str:
     """`/after-merge <repo>/<plan> --pr <N>`, plus ` --answered` only when the chain saved `after_merge.answered_at`
-    (set by an accepted `chain-resume`, so only the session that follows the user's answer may take the user's word).
+    (set by an accepted `chain-resume`, so only the session that follows the user's answer may take the user's word),
+    plus ` --master <master_repo>/<master> --step <step>` when the chain has a valid `parent` whose parts are all plain
+    arguments (`SAFE_ARG`; otherwise the suffix is omitted, never half written).
     LaunchRefused when the chain has no merged PR number to name."""
     state = chain.get("after_merge")
     state = state if isinstance(state, dict) else {}
     if not stage_chain.is_int(state.get("pr")) or state["pr"] < 1:
         raise stage_chain_sessions.LaunchRefused("the chain has no merged PR number for the after-merge stage")
     suffix = " --answered" if stage_chain.is_int(state.get("answered_at")) else ""
-    return f"/after-merge {plan} --pr {state['pr']}{suffix}"
+    return f"/after-merge {plan} --pr {state['pr']}{suffix}{after_merge_master_suffix(chain.get('parent'))}"
+
+
+def after_merge_master_suffix(parent: object) -> str:
+    """` --master <master_repo>/<master> --step <step>` for a well formed parent of plain arguments, else empty."""
+    if stage_chain.parent_problems(parent, False):
+        return ""
+    parts = (parent["master_repo"], parent["master"], parent["step"])
+    if not all(isinstance(part, str) and SAFE_ARG.match(part) for part in parts):
+        return ""
+    return f" --master {parts[0]}/{parts[1]} --step {parts[2]}"
 
 
 def plan_creator_prompt(chain: dict) -> str:
@@ -1745,7 +1810,9 @@ def _activity(entry: dict, sid: str, chain: dict, adapter: stage_chain_sessions.
     state, status = entry.get("state"), entry.get("status")
     if state in ("done", "failed", "stopped") or dead_own_session(chain, entry, stamp):
         return "gone"
-    if state == "working" or (state is None and status in ("busy", "waiting")):
+    if state == "working" and _quiet_idle_working(entry, sid, chain, adapter, stamp):
+        state = None  # a leftover `working` label on an idle, silent session with no live background work: idle
+    elif state == "working" or (state is None and status in ("busy", "waiting")):
         return "busy"
     if state not in (None, "blocked"):
         return "unknown"
@@ -1756,6 +1823,17 @@ def _activity(entry: dict, sid: str, chain: dict, adapter: stage_chain_sessions.
     if not isinstance(seen, (int, float)) or isinstance(seen, bool):
         return "unknown"
     return "recent" if stamp - seen < SPLIT_QUIET else "quiet"
+
+
+def _quiet_idle_working(entry: dict, sid: str, chain: dict, adapter: stage_chain_sessions.Sessions, stamp: int) -> bool:
+    """Is a session labelled `working` really idle? The close path's rule (`idle_entry` with `quiet_working`: status
+    `idle`, silent for the close path's quiet time against this tick's time, hostq output of the repo counting as progress) and
+    its background work read with none live. Anything unread is not idle."""
+    quiet = stage_chain_sessions.quiet_working(adapter, entry, now=stamp, extra=hostq_outputs(chain))
+    if not stage_chain_sessions.idle_entry(entry, quiet):
+        return False
+    background = read_background_and_login(adapter, sid)["background"]
+    return background.get("found") is True and background.get("live") == 0
 
 
 def _idle_work_hold(chain: dict, adapter: stage_chain_sessions.Sessions, sid: str, stamp: int) -> dict | None:
@@ -1787,7 +1865,7 @@ def _idle_work_hold(chain: dict, adapter: stage_chain_sessions.Sessions, sid: st
     store.append_events_quietly([{"ts": stamp, "chain": chain.get("chain_id"), "event": "split-gate-work-hold",
                                   "session": short, "cause": cause, "live": live,
                                   "kinds": list(background.get("kinds") or [])}])
-    return {"kind": "hold", "why": why, "busy": False}
+    return {"kind": "hold", "why": why, "busy": False, "needs_user": cause == "login"}
 
 
 def manifest_rows(chain: dict) -> list[dict] | None:
@@ -1891,7 +1969,7 @@ def split_gate(chain: dict, adapter: stage_chain_sessions.Sessions, listing: lis
                 verdict = {"kind": "stop", "session_id": old, "busy": False,
                            "why": f"the idle split session {short} is stopped first"}
             else:
-                return {"kind": "hold", "busy": False,
+                return {"kind": "hold", "busy": False, "needs_user": True,
                         "why": f"the split session {short} is an open terminal session that cannot be "
                                "stopped by the chain; continue the split there, or close it"}
     pattern = _token_pattern(split_tokens(chain))
@@ -1957,8 +2035,14 @@ def resolve_session(adapter: stage_chain_sessions.Sessions, short: str, deadline
 
 
 def _called_off(chain: dict, why: str, stamp: int) -> dict:
+    intent = chain.get("intent")
+    merge = isinstance(intent, dict) and intent.get("phase") == "launching" and intent.get("kind") == "launch" \
+        and intent.get("stage") == "split-pr" and intent.get("observation") in ("pr-merged-split", "split-pending-idle")
     store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "launch-aborted", "why": why}])
-    return stage_chain.abort_intent(chain, why, stamp)
+    back = stage_chain.abort_intent(chain, why, stamp)
+    if merge and back.get("state") in ("waiting-merge", "running"):
+        stage_chain.put_split_hold(back, why, stamp)  # the merge launch was called off: the list says why the next part waits
+    return back
 
 
 def pushed_other_part(chain: dict) -> str | None:
@@ -2017,6 +2101,8 @@ def newer_split_record(chain: dict) -> str | None:
         return "the split-pr records could not be checked right before the launch"
     if isinstance(record, dict) and record.get("record_id") in chain.get("used", {}):
         return None  # a record this chain already acted on is history
+    if stage_chain.known_merge_record(record, pending.get("pr"), chain.get("used")):
+        return None  # a record about a merge the chain already knows is history too
     if written >= since or stage_chain.split_gap_record(chain, verdict, pending.get("pr"), intent.get("from_link_since")):
         return "the earlier split session left a new result just before the launch; the chain reads it first"
     return None
@@ -2091,6 +2177,16 @@ def _step_called_off(chain: dict, step_gate: stage_chain_steps.StepGate | None, 
     enqueue_alerts([a for a in stopped.actions if a["type"] == "alert"], stopped.chain, stamp)
     store.append_events_quietly(stopped.events)
     return stopped.chain
+
+
+def pace_refused_probe(stamp: int) -> None:
+    """A probe the idle guard refused still uses its turn: the episode's probe clock moves (`probes` does not), so the
+    next try is a full 30 or 60 minutes away and goes to another chain first. Runs under the state lock the tick holds."""
+    rec, damaged = store.read_episode()
+    if damaged or rec is None:
+        return
+    rec["last_probe_at"] = stamp
+    store.write_episode(rec)
 
 
 def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Sessions, stamp: int,
@@ -2204,10 +2300,12 @@ def _execute_action(chain: dict, action: dict, adapter: stage_chain_sessions.Ses
                               "exit_wait": True}])
         return stage_chain.exit_wait_called_off(chain, f"the stopped session was not resumed: {exc}", stamp)
     except stage_chain_sessions.LaunchCalledOff as exc:  # a benign race: nothing was stopped, nothing failed
-        if action.get("usage"):  # the idle guard said no: the release stays owed and is asked again (90 minutes)
+        if action.get("usage"):  # the idle guard said no: the release stays owed and is asked again, up to the chain's week
             why = f"the session is not ready to be resumed: {exc}"
             store.append_events([{"ts": stamp, "chain": chain["chain_id"], "event": "launch-aborted", "why": why[:200],
                                   "usage_release": True}])
+            if ((chain.get("intent") or {}).get("on_launch") or {}).get("probe"):
+                pace_refused_probe(stamp)
             return stage_chain.usage_release_refused(chain, why, stamp)
         return _called_off(chain, f"the session is no longer ready for a re-check: {exc}", stamp)
     except stage_chain_sessions.LaunchRefused as exc:  # a definite refusal: nothing was started
@@ -3433,7 +3531,8 @@ def _run_one(run: TickRun, chain: dict, poll: dict | None = None) -> dict:
         except Exception as exc:  # noqa: BLE001 - the chain is saved; a failed record write is retried by nothing, so say so
             store.append_events_quietly([{"ts": run.stamp, "chain": new["chain_id"], "event": "usage-episode-error",
                                           "error": f"{type(exc).__name__}: {exc}"[:200]}])
-    if len(new["launches"]) > len(chain["launches"]) or (new.get("intent") != before and new["intent"]):
+    if len(new["launches"]) > len(chain["launches"]) or len(new["sessions"]) > len(chain["sessions"]) \
+            or (new.get("intent") != before and new["intent"]):  # usage resumes and probes add a session, not a launch
         run.launched = True
     return new
 
@@ -3567,6 +3666,224 @@ def _apply_polls(run: TickRun, answers: dict[str, dict | None]) -> None:
     except store.LockBusy:
         store.append_events([{"ts": stamp, "event": "tick-pr-apply-skipped", "why": "state lock busy",
                               "chains": [c["chain_id"] for c, _ in run.deferred]}])
+
+
+# ----------------------------------------------------------------------------- the start queue (the tick's pass)
+
+QUEUE_MARK_CODES = (NO_PLAN, STARTED, NO_RECORD, ACTIVE_CHAIN, USAGE)  # a refusal about the entry itself: it is marked once
+QUEUE_GLOBAL_CODES = (OFF_PRESENT, NO_ALERTS, OBSERVE_MODE, LOCK_BUSY)  # a refusal about the whole queue: held, never marked
+QUEUE_STARTED, QUEUE_MARKED, QUEUE_HELD = "started", "marked", "held"
+QUEUE_TEXT_MAX = 200
+
+
+def queue_text(text: object) -> str:
+    """One masked line of at most `QUEUE_TEXT_MAX` characters: what a mark or a hold stores."""
+    return stage_result.mask(" ".join(str(text).split()))[:QUEUE_TEXT_MAX]
+
+
+def queue_reserve_reached(run: TickRun) -> bool:
+    """Has the tick reached the time it keeps for the alert round? The same guard the chain passes use."""
+    return time.monotonic() >= run.deadline - run.budget * ALERT_RESERVE_SHARE
+
+
+def alert_damaged_queue(stamp: int) -> None:
+    """The one notice of a damaged queue: the same episode every tick (named by the file's digest), so it is sent once and
+    then only as a slow reminder, and a file changed by hand is told again."""
+    try:
+        digest = hashlib.sha256(store.queue_path().read_bytes()).hexdigest()
+    except OSError:
+        digest = "unreadable"
+    alerts.enqueue({"kind": "needs-you", "slot": "queue", "plan": alerts.GLOBAL_PLAN, "stage": "queue",
+                    "episode": f"{alerts.QUEUE_DAMAGED_PREFIX}{digest}", "text": qdoc.DAMAGED_TEXT,
+                    "command": "make chain-queue-repair"}, None, stamp)
+
+
+def adopt_entries(doc: dict, chains: list[dict], runs: list[dict], stamp: int) -> list[dict]:
+    """Remove from `doc` every entry that was already started, with an event and no start: one whose id is stamped on a
+    chain or run (a crash between creating it and writing the queue), and one whose plan has a chain or master run made
+    at or after the entry was added that is not cancelled (started by hand; `review_only`, `shadow` and practice runs do
+    not count, as in `dependency_state`). Returns the events."""
+    stamped = {item["queue_entry"] for item in (*chains, *runs) if item.get("queue_entry")}
+    kept: list[dict] = []
+    events: list[dict] = []
+    for entry in doc["entries"]:
+        bucket, name = qdoc.split_ref(entry["plan"])
+        if entry["kind"] == "master":
+            made = [r for r in runs if (r.get("repo"), r.get("plan")) == (bucket, name) and r.get("state") != "cancelled"
+                    and r.get("practice") is not True]
+        else:
+            made = [c for c in chains if (c.get("repo"), c.get("plan")) == (bucket, name) and c.get("state") != "cancelled"
+                    and c.get("review_only") is not True and c.get("shadow") is not True]
+        by_hand = [item for item in made if item["created_at"] >= entry["added_at"]]
+        if entry["id"] in stamped:
+            why = "its chain or run was already created"
+        elif by_hand:
+            why = "it was started by hand"
+        else:
+            kept.append(entry)
+            continue
+        events.append({"ts": stamp, "event": "queue-adopt", "id": entry["id"], "plan": entry["plan"], "why": why})
+    doc["entries"] = kept
+    return events
+
+
+def clear_last_holds(doc: dict, keep: str | None) -> bool:
+    """Forget the stored hold of every entry except `keep`; True when any was set. Only the entry being checked may carry
+    one, so a screen never shows a hold that no tick is looking at any more."""
+    changed = False
+    for entry in doc["entries"]:
+        if entry["id"] != keep and entry["last_hold"] is not None:
+            entry["last_hold"] = None
+            changed = True
+    return changed
+
+
+def hold_entry(doc: dict, entry: dict, code: int, reason: str, stamp: int) -> str:
+    """Hold the queue at this entry and save why as its `last_hold` (written only when the code or reason changed)."""
+    reason = queue_text(reason)
+    old = entry["last_hold"]
+    if old is None or (old["code"], old["reason"]) != (code, reason):
+        entry["last_hold"] = {"code": code, "reason": reason, "at": stamp}
+        store.write_queue(doc)
+    return QUEUE_HELD
+
+
+def mark_entry(doc: dict, entry: dict, code: int, reason: str, stamp: int) -> str:
+    """Mark the entry refused, once. The notice is queued first: a crash between the two steps can only repeat it."""
+    reason = queue_text(reason)
+    alerts.enqueue({"kind": "needs-you", "slot": f"queue-{entry['id']}", "plan": entry["plan"], "stage": "queue",
+                    "episode": f"{entry['id']}-{stamp}", "command": f"make chain-queue-release ID={entry['id']}",
+                    "text": f"queue entry {entry['id']} was refused and stays in the queue: {reason}"}, None, stamp)
+    entry["refused"] = {"code": code, "reason": reason, "at": stamp}
+    entry["last_hold"] = None
+    store.write_queue(doc)
+    store.append_events([{"ts": stamp, "event": "queue-refused", "id": entry["id"], "plan": entry["plan"], "code": code,
+                          "reason": reason}])
+    return QUEUE_MARKED
+
+
+def queue_capacity(run: TickRun, repo: str) -> bool | None:
+    """Room for one more chained session for `repo`: the tick's own answer when the chain pass made one, else measured
+    here (reading the session list too when the chain pass had nothing to watch)."""
+    if repo not in run.capacity_by_repo:
+        if run.listing is None:
+            run.listing = safe_list(run.adapter)
+        run.capacity_by_repo[repo] = safe_capacity({"repo": repo}, run.listing)
+    return run.capacity_by_repo[repo]
+
+
+def create_queue_start(run: TickRun, entry: dict, chains: list[dict], runs: list[dict]) -> dict:
+    """The chain or master run an entry asks for, made by the same bodies as `start`, `plan` and a master `start`."""
+    if entry["kind"] == "master":
+        return create_master_run(entry["plan"], chains, runs, queue_entry=entry["id"], queue_pass=True)
+    request = entry["request"]
+    if request is not None:
+        plan_request_checks(entry["plan"], request)
+    return create_chain(entry["plan"], entry["from_stage"] or DEFAULT_FROM, chains, request=request, allow_shadow=False,
+                        queue_entry=entry["id"], queue_pass=True, step_gate=run.step_gate)
+
+
+def queue_refused(doc: dict, entry: dict, exc: Refusal, stamp: int) -> str:
+    """What a refused start does: an entry's own refusal marks it, a global one holds the queue and nothing else, and any
+    other code (or a step check that gave no answer) holds the queue with its reason saved on the entry."""
+    if isinstance(exc, Unanswered) or exc.code not in (*QUEUE_MARK_CODES, *QUEUE_GLOBAL_CODES):
+        return hold_entry(doc, entry, exc.code, str(exc), stamp)
+    if exc.code in QUEUE_GLOBAL_CODES:
+        return QUEUE_HELD
+    return mark_entry(doc, entry, exc.code, str(exc), stamp)
+
+
+def queue_failed(run: TickRun, doc: dict, entry: dict, exc: Exception) -> str:
+    """An error that is not a refusal, raised while checking or creating one entry. When its chain or run was already
+    saved the entry is left alone (the next tick adopts it); otherwise it is marked with the masked error text."""
+    chains, runs, _unreadable = queue_inputs()
+    if any(item.get("queue_entry") == entry["id"] for item in (*chains, *runs)):
+        run.launched = True
+        return QUEUE_STARTED
+    text = f"{type(exc).__name__}: {exc}"
+    print(f"stage-chain: queue entry {entry['id']} failed: {queue_text(text)}", file=sys.stderr)
+    return mark_entry(doc, entry, BAD_STATE, f"the start failed with {queue_text(text)}", run.stamp)
+
+
+def start_entry(run: TickRun, doc: dict, entry: dict, chains: list[dict], runs: list[dict]) -> str:
+    """Try to start one ready entry: `started`, `marked` (refused; go on to the next row) or `held` (stop for this tick)."""
+    stamp = run.stamp
+    usage = squeue.entry_usage_hold(entry, chains, stamp)  # asked again on purpose (fail-safe): the view a moment ago may be stale
+    if usage is not None:
+        return hold_entry(doc, entry, 0, usage, stamp)
+    repo = qdoc.split_ref(entry["plan"])[0]
+    if queue_capacity(run, repo) is not True:
+        return hold_entry(doc, entry, 0, f"no room to start a chained session for {repo} now (or its capacity could not be measured)", stamp)
+    try:
+        made = create_queue_start(run, entry, chains, runs)
+    except store.LockBusy:
+        store.append_events_quietly([{"ts": stamp, "event": "queue-start-lock-busy", "id": entry["id"]}])
+        return QUEUE_HELD
+    except Refusal as exc:
+        return queue_refused(doc, entry, exc, stamp)
+    except Exception as exc:  # noqa: BLE001 - one entry that raises must not block the entries behind it
+        return queue_failed(run, doc, entry, exc)
+    run.launched = True  # nothing else starts this tick; the new chain launches through the normal `starting` path
+    crash_point("queue-started")
+    doc["entries"].remove(entry)
+    store.write_queue(doc)
+    event = {"ts": stamp, "event": "queue-start", "id": entry["id"], "plan": entry["plan"], "kind": entry["kind"]}
+    if entry["kind"] == "master":
+        event["master_id"] = made["master_id"]
+    else:
+        event["chain"] = made["chain_id"]
+        run.chains = [*run.chains, made]
+    store.append_events([event])
+    return QUEUE_STARTED
+
+
+def queue_pass(run: TickRun) -> None:
+    """Under the state lock: a damaged queue starts nothing and is reported; otherwise adopt the entries already started,
+    stop while anything holds the queue, and start the first ready entry (refused ones are marked and passed over)."""
+    stamp = run.stamp
+    doc, damaged = store.read_queue()
+    if damaged or doc is None:
+        alert_damaged_queue(stamp)
+        return
+    chains, runs, unreadable = queue_inputs()
+    events = adopt_entries(doc, chains, runs, stamp)
+    if events:
+        store.write_queue(doc)
+        store.append_events(events)
+    hold = None if run.launched else squeue.queue_hold(chains, runs, unreadable, stamp)
+    if run.launched or hold is not None or not doc["entries"]:
+        return
+    rows = squeue.queue_view(doc, False, chains, runs, squeue.RealPlanReader(), None, stamp)["rows"]
+    ready = [row for row in rows if squeue.is_tick_candidate(row)]
+    if not ready and clear_last_holds(doc, None):
+        store.write_queue(doc)
+    by_id = {entry["id"]: entry for entry in doc["entries"]}
+    for row in ready:
+        if queue_reserve_reached(run):
+            store.append_events([{"ts": stamp, "event": "tick-out-of-time"}])
+            return
+        entry = by_id[row["id"]]
+        if clear_last_holds(doc, entry["id"]):
+            store.write_queue(doc)
+        if start_entry(run, doc, entry, chains, runs) != QUEUE_MARKED:
+            return
+
+
+def run_queue(run: TickRun) -> None:
+    """The queue pass of a tick, after the chain passes (a chain whose PR read launches this tick keeps the launch). It
+    takes the state lock again and reloads; a busy lock skips only this pass, and an error in it is logged and never stops
+    the rest of the tick or a running chain."""
+    try:
+        if queue_reserve_reached(run):
+            return
+        with store.locked(wait=APPLY_LOCK_WAIT):
+            queue_pass(run)
+    except store.LockBusy:
+        store.append_events_quietly([{"ts": run.stamp, "event": "queue-pass-skipped", "why": "state lock busy"}])
+    except Exception as exc:  # noqa: BLE001 - see the docstring
+        text = queue_text(f"{type(exc).__name__}: {exc}")
+        print(f"stage-chain: queue pass failed: {text}", file=sys.stderr)
+        store.append_events_quietly([{"ts": run.stamp, "event": "queue-pass-error", "error": text}])
 
 
 CLOSE_QUIET = {"done": stage_chain.CLOSE_AFTER, "blocked": stage_chain.CLOSE_AFTER,
@@ -3745,6 +4062,7 @@ def _tick(adapter: stage_chain_sessions.Sessions, sender: alerts.Sender, deadlin
             if run.deferred:
                 _apply_polls(run, _read_polls(run))
             _send_reruns(run)
+            run_queue(run)
             _close_finished(run)
             _cleanup_merged(run, cleanup_world)
             _memory_record(run)
@@ -4318,6 +4636,242 @@ def cmd_policy(args: argparse.Namespace, adapter: stage_chain_sessions.Sessions 
 
 # ----------------------------------------------------------------------------- main
 
+# ----------------------------------------------------------------------------- the start queue (user commands)
+
+def queue_loaded() -> dict:
+    """The saved queue for a change, or the damaged refusal (a damaged file is never written over, only repaired)."""
+    found, damaged = store.read_queue()
+    if damaged or found is None:
+        raise Refusal(BAD_STATE, qdoc.DAMAGED_TEXT)
+    return found
+
+
+def queue_inputs() -> tuple[list[dict], list[dict], list[str]]:
+    """(chains, runs, the names that could not be read) for `queue_view` and `queue_hold`: lenient loads, so an
+    unreadable chain or run file or folder holds the queue and is named instead of raising."""
+    unreadable: list[str] = []
+    chains: list[dict] = []
+    runs: list[dict] = []
+    try:
+        chains, bad = store.load_chains()
+        unreadable += [name for name, _why in bad]
+    except store.StoreError as exc:
+        unreadable.append(str(exc))
+    try:
+        runs, bad = masters.load_runs()
+        unreadable += [name for name, _why in bad]
+    except store.StoreError as exc:
+        unreadable.append(str(exc))
+    return chains, runs, unreadable
+
+
+def queue_screen_view() -> dict:
+    """`queue_view` for `list`: lenient loads (an unreadable chain or run file holds the queue and is named), no lock."""
+    chains, runs, unreadable = queue_inputs()
+    return squeue.saved_queue_view(chains, runs, unreadable, store.now())
+
+
+def queue_list(args: argparse.Namespace) -> int:
+    view = queue_screen_view()
+    if args.json:
+        say(json.dumps(view, indent=2, sort_keys=True))
+    else:
+        for line in qedit.list_lines(view):
+            say(line)
+    return OK
+
+
+def running_work(plan: str, chains: list[dict], runs: list[dict]) -> str | None:
+    """Names the active chain or unfinished master run of a plan, or None."""
+    bucket, name = stage_result.split_plan_arg(plan)
+    for run in runs:
+        if (run["repo"], run["plan"]) == (bucket, name) and masters.is_unfinished(run):
+            return f"master run {run['master_id']} ({run['state']})"
+    for chain in chains:
+        if (chain["repo"], chain["plan"]) == (bucket, name) and store.is_active(chain):
+            return f"chain {chain['chain_id']} ({chain['state']})"
+    return None
+
+
+def queue_plan_kind(ref: str, found: tuple[Path, object], from_stage: str | None) -> str:
+    """`plan` or `master` for a plan file, the way `start` tells them apart; an orchestrator or legacy master is refused."""
+    path, parsed = found
+    reason = plan_parse.reconcile_skip_reason(parsed, path)
+    if reason == "not-master":
+        return "plan"
+    if reason in MASTER_REFUSED:
+        raise Refusal(USAGE, f"{ref} is not queued as a master run: {MASTER_REFUSED[reason]}")
+    if from_stage is not None:
+        raise Refusal(USAGE, f"--from is not accepted for a master plan ({ref}): its steps start where they belong")
+    return "master"
+
+
+def queue_after_entries(plan: str, names: list[str], doc: dict, chains: list[dict], runs: list[dict]) -> list[tuple[str, str]]:
+    """(kind, plan) for each `--after` name, or the refusal naming the first that could never read finished."""
+    reader = squeue.RealPlanReader()
+    found_after: list[tuple[str, str]] = []
+    for ref in names:
+        try:
+            stage_result.split_plan_arg(ref)
+        except stage_result.Usage as exc:
+            raise Refusal(USAGE, f"--after {ref}: {exc}") from exc
+        if ref == plan:
+            raise Refusal(USAGE, f"--after {ref}: an entry cannot wait for itself")
+        queued = next((e for e in doc["entries"] if e["plan"] == ref), None)
+        if queued is not None:
+            found_after.append((queued["kind"], ref))
+            continue
+        opened = open_plan(ref, completed_ok=True)
+        if isinstance(opened, str):
+            raise Refusal(NO_PLAN, f"--after {ref}: {opened}")
+        kind = queue_plan_kind(ref, opened, None)
+        if opened[0].parent.parent.name == "completed" and running_work(ref, chains, runs) is None \
+                and squeue.dependency_state({"kind": kind, "plan": ref}, chains, runs, reader)[0] != squeue.FINISHED:
+            raise Refusal(USAGE, f"--after {ref}: it is under completed/ and nothing proves it merged, so it could never read "
+                                 "finished; queue it (or its follow-up stage) or wait for the merge")
+        found_after.append((kind, ref))
+    return found_after
+
+
+def queue_add_refusals(args: argparse.Namespace, doc: dict) -> tuple[str, str | None, str | None]:
+    """(kind, start stage, request) of an entry to add, after the checks that need no saved chain state."""
+    try:
+        stage_result.split_plan_arg(args.plan)
+    except stage_result.Usage as exc:
+        raise Refusal(USAGE, str(exc)) from exc
+    if not qdoc.PLAN_REF.match(args.plan):
+        raise Refusal(USAGE, f"{args.plan} is not a plain <bucket>/<name>")
+    from_stage, request = args.from_stage, args.request
+    if request is not None:
+        if from_stage not in (None, stage_chain.FIRST_STAGE):
+            raise Refusal(USAGE, f"--request goes only with a start at plan-creator, not --from {from_stage}")
+        from_stage = stage_chain.FIRST_STAGE
+        plan_request_checks(args.plan, request)
+        if not Path(request).is_file():
+            raise Refusal(USAGE, f"--request: {request} does not exist")
+    elif from_stage == stage_chain.FIRST_STAGE:
+        raise Refusal(USAGE, "--from plan-creator needs --request <file>: without one the entry could never start")
+    elif from_stage is not None and from_stage not in stage_chain.START_STAGES:
+        raise Refusal(USAGE, f"--from must be one of {', '.join(stage_chain.START_STAGES)}")
+    queued = next((e for e in doc["entries"] if e["plan"] == args.plan), None)
+    if queued is not None:
+        raise Refusal(USAGE, f"{args.plan} is already queued as {queued['id']}")
+    if request is not None:
+        return "plan", from_stage, request
+    opened = open_plan(args.plan, completed_ok=from_stage in ("git-push", "split-pr"))
+    if isinstance(opened, str):
+        raise Refusal(NO_PLAN, opened)
+    return queue_plan_kind(args.plan, opened, from_stage), from_stage, None
+
+
+def queue_add(args: argparse.Namespace, doc: dict, stamp: int) -> tuple[list[str], dict | None]:
+    """`queue add`: every refusal is one line and leaves the queue unchanged. No capacity or start check runs here; the
+    tick runs those at start time."""
+    kind, from_stage, request = queue_add_refusals(args, doc)
+    chains, runs = load_all(), load_runs_strict()
+    busy = running_work(args.plan, chains, runs)
+    if busy is not None:
+        raise Refusal(ACTIVE_CHAIN, f"{args.plan} already has {busy}: queue a follow-up stage only after it ends")
+    names = list(dict.fromkeys(n.strip() for n in (args.after or "").split(",") if n.strip()))
+    after = queue_after_entries(args.plan, names, doc, chains, runs)
+    hold = qedit.check_reason(args.hold, "--hold") if args.hold is not None else None
+    loop = qedit.cycle_through(doc, args.plan, [p for _kind, p in after])
+    if loop is not None:
+        raise Refusal(USAGE, f"--after would make a loop among queued entries: {loop}")
+    entry = qedit.new_entry(qdoc.new_entry_id(stamp), kind, args.plan, from_stage, request, after, hold, stamp)
+    position = qedit.insert(doc, entry, args.at)
+    held = f"; held by you: {hold}" if hold else ""
+    return ([f"queued {entry['id']} for {args.plan} at position {position} of {len(doc['entries'])}{held}"],
+            {"event": "queue-add", "id": entry["id"], "plan": args.plan, "at": position})
+
+
+def queue_remove(args: argparse.Namespace, doc: dict, stamp: int) -> tuple[list[str], dict | None]:
+    entry = doc["entries"].pop(qedit.find(doc, args.id))
+    lines = [f"removed {entry['id']} ({entry['plan']}); {len(doc['entries'])} left in the queue"]
+    for waiting in qedit.dependents(doc, entry["plan"]):
+        lines.append(f"{waiting['id']} ({waiting['plan']}) still waits for {entry['plan']}: it waits on that plan's own "
+                     f"state until you act (make chain-queue-rm ID={waiting['id']} drops it)")
+    return lines, {"event": "queue-remove", "id": entry["id"], "plan": entry["plan"]}
+
+
+def queue_move(args: argparse.Namespace, doc: dict, stamp: int) -> tuple[list[str], dict | None]:
+    entry, position = qedit.move(doc, args.id, args.position)
+    return ([f"moved {entry['id']} ({entry['plan']}) to position {position} of {len(doc['entries'])}"],
+            {"event": "queue-move", "id": entry["id"], "plan": entry["plan"], "at": position})
+
+
+def queue_hold_entry(args: argparse.Namespace, doc: dict, stamp: int) -> tuple[list[str], dict | None]:
+    reason = qedit.check_reason(args.reason, "the hold reason")
+    entry = doc["entries"][qedit.find(doc, args.id)]
+    entry["hold"] = reason
+    return ([f"held {entry['id']} ({entry['plan']}): {reason}"],
+            {"event": "queue-hold", "id": entry["id"], "plan": entry["plan"], "reason": reason})
+
+
+def queue_release(args: argparse.Namespace, doc: dict, stamp: int) -> tuple[list[str], dict | None]:
+    entry = doc["entries"][qedit.find(doc, args.id)]
+    changes = qedit.released(entry)
+    line = qedit.release(entry)
+    return [line], ({"event": "queue-release", "id": entry["id"], "plan": entry["plan"]} if changes else None)
+
+
+def queue_repair(stamp: int) -> tuple[list[str], dict | None]:
+    """Move a damaged `queue.json` aside (kept, never deleted) and start an empty queue. A healthy file is refused."""
+    _found, damaged = store.read_queue()
+    if not damaged:
+        raise Refusal(USAGE, "queue.json is not damaged: repair would lose its entries, so nothing changed")
+    path = store.queue_path()
+    kept = path.with_name(f"{path.name}.corrupt-{stamp}")
+    extra = 1
+    while kept.exists():
+        extra += 1
+        kept = path.with_name(f"{path.name}.corrupt-{stamp}-{extra}")
+    try:
+        os.replace(path, kept)
+    except OSError as exc:
+        raise Refusal(BAD_STATE, f"could not move {path} aside: {type(exc).__name__}") from exc
+    store.write_queue(qdoc.empty_doc())
+    return ([f"the damaged queue is kept at {kept}; the queue is now empty and its entries must be added again"],
+            {"event": "queue-repair", "kept": kept.name})
+
+
+QUEUE_CHANGES = {"add": queue_add, "remove": queue_remove, "move": queue_move, "hold": queue_hold_entry,
+                 "release": queue_release}
+
+
+def cmd_queue(args: argparse.Namespace) -> int:
+    """`queue list|add|remove|move|hold|release|repair`. `list` reads only. Every change is the user's (exit 15 for a chained
+    session), runs under the state lock on a copy of the queue that is saved only when the command succeeds, and appends
+    one `queue-*` event."""
+    sub = args.queue_cmd
+    try:
+        if sub == "list":
+            return queue_list(args)
+        require_user()
+        with store.locked():
+            stamp = store.now()
+            if sub == "repair":
+                lines, event = queue_repair(stamp)
+            else:
+                work = copy.deepcopy(queue_loaded())
+                lines, event = QUEUE_CHANGES[sub](args, work, stamp)
+                if event is not None:
+                    store.write_queue(work)
+            if event is not None:
+                store.append_events([{"ts": stamp, **event}])
+    except Refusal as exc:
+        return fail(exc.code, str(exc))
+    except qedit.EditRefused as exc:
+        return fail(USAGE, str(exc))
+    except store.LockBusy as exc:
+        return fail(LOCK_BUSY, str(exc))
+    except store.StoreError as exc:
+        return fail(BAD_STATE, str(exc))
+    for line in lines:
+        say(line)
+    return OK
+
+
 def positive_hours(text: str) -> int:
     if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= 8760:
         raise argparse.ArgumentTypeError("hours must be a whole number from 1 to 8760")
@@ -4369,14 +4923,38 @@ def build_parser() -> argparse.ArgumentParser:
     policy = sub.add_parser("policy")
     policy.add_argument("plan")
     policy.add_argument("--session")
+    add_queue_parser(sub)
     return parser
+
+
+def add_queue_parser(sub: argparse._SubParsersAction) -> None:
+    queue = sub.add_parser("queue")
+    steps = queue.add_subparsers(dest="queue_cmd", required=True)
+    steps.add_parser("list").add_argument("--json", action="store_true")
+    add = steps.add_parser("add")
+    add.add_argument("plan")
+    add.add_argument("--from", dest="from_stage", default=None)
+    add.add_argument("--request", default=None)
+    add.add_argument("--after", default=None, help="comma-separated plans this entry waits for")
+    add.add_argument("--hold", default=None)
+    add.add_argument("--at", type=int, default=None)
+    steps.add_parser("remove").add_argument("id")
+    move = steps.add_parser("move")
+    move.add_argument("id")
+    move.add_argument("position", type=int)
+    hold = steps.add_parser("hold")
+    hold.add_argument("id")
+    hold.add_argument("reason")
+    steps.add_parser("release").add_argument("id")
+    steps.add_parser("repair")
 
 
 COMMANDS = {"start": cmd_start, "plan": cmd_plan, "ls": cmd_ls, "show": cmd_show, "cancel": cmd_cancel, "resume": cmd_resume,
             "leave": cmd_leave, "after-merge": cmd_after_merge, "void-split": cmd_void_split,
             "off": cmd_off, "on": cmd_on, "mode": cmd_mode, "live": cmd_live, "observe": cmd_observe,
             "policy": cmd_policy, "tick": cmd_tick, "test-alert": cmd_test_alert, "deadman": cmd_deadman,
-            "status": cmd_status, "memory": cmd_memory, "env-names": cmd_env_names, "window-open": cmd_window_open}
+            "status": cmd_status, "memory": cmd_memory, "env-names": cmd_env_names, "window-open": cmd_window_open,
+            "queue": cmd_queue}
 
 
 def main(argv: list[str]) -> int:

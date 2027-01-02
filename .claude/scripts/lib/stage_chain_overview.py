@@ -16,7 +16,7 @@ import sys
 import textwrap
 import zoneinfo
 from pathlib import Path
-from typing import Protocol
+from typing import NamedTuple, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan_deps  # noqa: E402
@@ -24,6 +24,8 @@ import plan_lifecycle  # noqa: E402
 import plan_naming  # noqa: E402
 import plan_parse  # noqa: E402
 import stage_chain  # noqa: E402
+import stage_chain_queue as squeue  # noqa: E402
+import stage_chain_queue_doc as qdoc  # noqa: E402
 import stage_chain_sessions  # noqa: E402
 import stage_chain_text as text  # noqa: E402
 import stage_chain_usage as stage_usage  # noqa: E402
@@ -31,8 +33,8 @@ import stage_chain_window as win_mod  # noqa: E402
 import stage_chain_windows as cw  # noqa: E402
 import stage_result  # noqa: E402
 
-GROUPS = ("needs_you", "running", "not_moving", "recently_done")
-HEADINGS = {"needs_you": "NEEDS YOU", "running": "RUNNING", "not_moving": "NOT MOVING", "recently_done": "RECENTLY DONE"}
+GROUPS = ("needs_you", "running", "next", "not_moving", "recently_done")
+HEADINGS = {"needs_you": "NEEDS YOU", "running": "RUNNING", "next": "NEXT", "not_moving": "NOT MOVING", "recently_done": "RECENTLY DONE"}
 DONE_WITHIN = 86400
 REFRESH_EVERY = 30.0
 TICK_EVERY = 1.0
@@ -41,6 +43,9 @@ HINT_ITEMS = ("Up/Down: move", "Enter: open", "q: close window", "make plan-wind
 HINT = "  ".join(HINT_ITEMS)
 NOTICE = "list changed"
 EMPTY_LINE = "nothing in progress"
+QUEUE_PREFIX = "queue:"
+WHY_CAP = 200
+DAMAGED_LINE = qdoc.DAMAGED_TEXT  # the one text of a damaged queue, shared with the commands and the alert
 PROMPT_LINE = win_mod.PROMPT_LINE
 PROMPT_TIMEOUT = win_mod.PROMPT_TIMEOUT
 EXIT_ERROR, EXIT_NO_TERMINAL, EXIT_SIGNAL = 1, 5, 143
@@ -93,9 +98,9 @@ def open_fact(path: Path) -> dict:
 
 def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: list[dict], now: int,
              stopped: tuple[str, ...] | list[str] | set[str] = (), unreadable: tuple[str, ...] | list[str] = (),
-             gone: dict[str, bool | None] | None = None, hold: dict | None = None) -> dict:
-    """The four groups of rows plus `not_started` (how many open plans nobody has started) and `unreadable` (names).
-    `hold` is the usage hold (`stage_chain_usage.hold_view`): a held chain's row says until when it waits. `gone` maps a chain id to "its waiting session was closed" (True), live (False) or unknown (None / absent)."""
+             gone: dict[str, bool | None] | None = None, hold: dict | None = None, queue: dict | None = None) -> dict:
+    """The five groups of rows plus `not_started` (how many open plans nobody has started) and `unreadable` (names).
+    `queue` is `stage_chain_queue.queue_view`'s dict: its rows are the `next` group. `hold` is the usage hold (`stage_chain_usage.hold_view`): a held chain's row says until when it waits. `gone` maps a chain id to "its waiting session was closed" (True), live (False) or unknown (None / absent)."""
     stopped = set(stopped)
     gone = gone or {}
     open_facts = {(f["bucket"], f["stem"]): f for f in plans if f.get("state") == "open"}
@@ -118,6 +123,8 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
         taken.add(pkey)  # one plan appears once: a plan with a chained row is never also listed as not moving
         if live:
             taken.update((pkey[0], sub) for sub in (fact or {}).get("subs", []))
+    out["next"] = next_rows(queue, open_facts, taken)
+    out["queue"] = queue
     out["needs_you"].sort(key=lambda r: (r["since"], r["plan"]))
     out["running"].sort(key=lambda r: (r["since"], r["plan"]))
     out["recently_done"].sort(key=lambda r: (-r["since"], r["plan"]))
@@ -126,19 +133,53 @@ def overview(chains: list[dict], runs: list[dict], board: dict | None, plans: li
     return out
 
 
+def next_rows(queue: dict | None, open_facts: dict, taken: set[tuple[str, str]]) -> list[dict]:
+    """The NEXT rows, in queue order, from the same view `chain-queue` prints. A queued plan, and the sub-plans of a queued
+    master, are added to `taken` so `not moving` and `not started` never list or count them."""
+    rows: list[dict] = []
+    for item in (queue or {}).get("rows") or []:
+        repo, _, stem = str(item["plan"]).partition("/")
+        pkey = (repo, stem)
+        taken.add(pkey)
+        taken.update((repo, sub) for sub in (open_facts.get(pkey) or {}).get("subs", []))
+        rows.append({"title": text.plan_title(repo, stem), "plan": f"{QUEUE_PREFIX}{item['id']}",
+                     "where": f"#{item['position']} {item['status']}", "since": item["added_at"], "next": item["why"],
+                     "link": "", "owner": None, "remark": ""})
+    return rows
+
+
+class LiveSelection(NamedTuple):
+    """What one owner group shows while something in it is live: the waiting items, the `driver` (the row's own state,
+    reason and time), the newest live `chain` and the newest live master `run`. `driver` is None when nothing is live."""
+    waiting: list[dict]
+    driver: dict | None
+    chain: dict | None
+    run: dict | None
+
+
+def live_selection(group: dict, now: int) -> LiveSelection:
+    """The selection `chained_row` and the web queue share. The driver is the item that has waited longest on the user,
+    else the newest live master run, else the newest live chain."""
+    live_chains = [c for c in group["chains"] if c.get("state") not in stage_chain.TERMINAL]
+    live_runs = [r for r in group["runs"] if cw.masters.is_unfinished(r)]
+    if not (live_chains or live_runs):
+        return LiveSelection([], None, None, None)
+    waiting = [x for x in live_chains + live_runs if cw.waits_on_user(x)]
+    driver = min(waiting, key=lambda x: (since_of(x, now), str(x.get("chain_id") or x.get("master_id")))) if waiting else (
+        cw._newest(live_runs, "master_id") if live_runs else cw._newest(live_chains, "chain_id"))
+    chain = cw._newest(live_chains, "chain_id") if live_chains else None
+    run = cw._newest(live_runs, "master_id") if live_runs else None
+    return LiveSelection(waiting, driver, chain, run)
+
+
 def chained_row(key: str, group: dict, open_facts: dict, completed: set, now: int, stopped: set,
                 gone: dict[str, bool | None] | None = None, hold: dict | None = None) -> tuple[str, dict | None]:
     repo, plan = group["repo"], group["plan"]
-    live_chains = [c for c in group["chains"] if c.get("state") not in stage_chain.TERMINAL]
-    live_runs = [r for r in group["runs"] if cw.masters.is_unfinished(r)]
+    live = live_selection(group, now)
     fact = open_facts.get((repo, plan))
     plan_done = (repo, plan) in completed or bool(fact and fact["finished"])
-    if live_chains or live_runs:
-        waiting = [x for x in live_chains + live_runs if cw.waits_on_user(x)]
-        driver = min(waiting, key=lambda x: (since_of(x, now), str(x.get("chain_id") or x.get("master_id")))) if waiting else (
-            cw._newest(live_runs, "master_id") if live_runs else cw._newest(live_chains, "chain_id"))
-        chain = cw._newest(live_chains, "chain_id") if live_chains else None
-        run = cw._newest(live_runs, "master_id") if live_runs else None
+    if live.driver is not None:
+        waiting, driver, chain, run = live.waiting, live.driver, live.chain, live.run
         if waiting and plan_done and now - since_of(driver, now) < DONE_WITHIN:
             name = "recently_done"  # past 24 h a still-waiting chain on a done plan goes back to needs_you
         else:
@@ -164,7 +205,7 @@ def build_row(key: str, repo: str, plan: str, driver: dict, run: dict | None, ch
         where = text.master_where(run) + (f" - {text.chain_where(chain)}" if chain is not None else "")
     else:
         where = text.chain_where(chain) if chain is not None else "-"
-    nxt = text.master_next_action(driver) if "master_id" in driver else \
+    nxt = text.master_next_action(driver, chain) if "master_id" in driver else \
         text.next_action(driver, (gone or {}).get(driver.get("chain_id")), None, hold)
     pr = (chain or {}).get("pr_url") or ""
     return {"title": text.plan_title(repo, plan), "plan": key, "where": where, "since": since_of(driver, now), "next": nxt,
@@ -283,13 +324,15 @@ def body_lines(data: dict, selected: str | None, width: int) -> tuple[list[str],
             continue
         top = len(lines)
         lines += wrap_line(f"{HEADINGS[name]} ({len(rows)})", width, rest="  ")
+        if name == "next" and (data.get("queue") or {}).get("held"):
+            lines += wrap_line(f"queue held: {data['queue']['held']}", width, indent="  ", rest="    ")
         for index, row in enumerate(rows):
             start = len(lines)
             mark = "> " if row["plan"] == selected else "  "
             age = text.age(now - row["since"])
             tail = f"finished {age} ago" if name == "recently_done" else f"{row['where']}, {age}"
             lines += wrap_line(f"{mark}{row['title']}  ({tail})", width)
-            label = "to continue: " if name == "not_moving" else "next: "
+            label = {"not_moving": "to continue: ", "next": "why: "}.get(name, "next: ")
             if row["next"] and name != "recently_done":
                 lines += wrap_line(f"{label}{row['next']}", width, indent="    ", rest="      ")
             for extra in (row["link"], row["remark"]):
@@ -298,6 +341,8 @@ def body_lines(data: dict, selected: str | None, width: int) -> tuple[list[str],
             spans[row["plan"]] = (top if index == 0 else start, len(lines) - 1)
     if not spans:
         lines += wrap_line(EMPTY_LINE, width)
+    if (data.get("queue") or {}).get("damaged"):
+        lines += wrap_line(DAMAGED_LINE, width)
     if data.get("not_started"):
         lines += wrap_line(f"{data['not_started']} plan{'s' if data['not_started'] != 1 else ''} not started: make plan-board", width)
     if data.get("unreadable"):
@@ -402,8 +447,19 @@ class RealSource:
             board = plan_lifecycle.board_data(stage_result.plans_dir(), datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date())
         except Exception as exc:  # noqa: BLE001 - the board only adds "what starts next"
             bad_plans.append(f"plan board ({type(exc).__name__})")
+        queue = self.queue_now(chains, runs, bad, now, bad_plans)
         return overview(chains, runs, board, plans, now, stopped_owners(cw.load_saved(), now), bad + bad_plans, gone,
-                        stage_usage.hold_view(chains, now))
+                        stage_usage.hold_view(chains, now), queue)
+
+    @staticmethod
+    def queue_now(chains: list[dict], runs: list[dict], bad: list[str], now: int, notes: list[str]) -> dict | None:
+        """The `chain-queue` view for the same saved state. A queue that cannot be read is named in `notes` and hides
+        nothing else; a damaged file is a normal answer (`damaged: True`), never an error."""
+        try:
+            return squeue.saved_queue_view(chains, runs, bad, now)
+        except Exception as exc:  # noqa: BLE001 - the queue only adds the NEXT part
+            notes.append(f"queue ({type(exc).__name__})")
+            return None
 
 
 # ----------------------------------------------------------------------------- the watch loop
@@ -545,6 +601,9 @@ class Watch:
         row = self.current()
         if row is None:
             return
+        if row["group"] == "next":
+            self.message = next_message(row)
+            return
         if row["group"] == "not_moving" or not row["owner"]:
             self.message = f"to continue: {row['next']}" if row["next"] else "nothing to open for this plan"
             return
@@ -606,6 +665,13 @@ class Watch:
 
 
 # ----------------------------------------------------------------------------- entry
+
+def next_message(row: dict) -> str:
+    """Enter on a NEXT row: the reason first, cut to WHY_CAP characters, then the position, the id and `make chain-queue`
+    last, because a small window keeps the last lines of a message."""
+    position = str(row["where"]).split(" ")[0]
+    return f"{str(row['next'])[:WHY_CAP]} | {position} {row['plan'][len(QUEUE_PREFIX):]} | make chain-queue"
+
 
 def pacific_clock(stamp: object) -> str:
     """`HH:MM PT (HH:MM UTC)` for an epoch time: the user reads Pacific time, whatever zone the server is in. Falls back

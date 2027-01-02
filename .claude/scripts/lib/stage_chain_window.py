@@ -270,13 +270,13 @@ def _body(owner: dict, chain: dict | None, run: dict | None, facts: ScreenFacts,
     if item is None:
         return lines + [f"{owner.get('title') or owner.get('key')}", "status not available", f"updated {_clock(now)}"]
     if cw.waits_on_user(chain) or cw.waits_on_user(run):
-        needed = text.master_next_action(run) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain, facts.session_gone, None, facts.hold)
+        needed = text.master_next_action(run, chain) if (run is not None and cw.waits_on_user(run)) else text.next_action(chain, facts.session_gone, None, facts.hold)
         lines.append(f"YOU: {needed}")
     lines.append(f"updated {_clock(now)}")
     lines.append(str(owner.get("title") or owner.get("key")))
     if run is not None:
         since = run.get("state_since") if stage_chain.is_int(run.get("state_since")) else now
-        lines += [text.master_where(run), f"{run['state']} for {text.age(now - since)}", text.master_next_action(run)]
+        lines += [text.master_where(run), f"{run['state']} for {text.age(now - since)}", text.master_next_action(run, chain)]
     if chain is not None:
         since = chain.get("state_since") if stage_chain.is_int(chain.get("state_since")) else now
         label = f"{chain['plan']}: " if run is not None else ""

@@ -54,7 +54,7 @@ STRONGHOLD_LIGHT = (
     "doctor githooks bot-verify settings facts wt-new wt-ls wt-rm wt-capacity disk-report queue-leaks queue-report host-health host-guard host-verify host-base merge-check "
     "host-cloudflared host-nginx host-nginx-site host-os-upgrade m2u-* cloudflared-drift "
     "nginx-drift cloudflared-probe tailscale tailscale-isolated clone-repos sync tunnel tunnel-stop tunnels mocks "
-    "mocks-stop plans-ui plans-ui-stop emu-* plan-* chain-* scripts-history"
+    "mocks-stop plans-now plans-ui plans-ui-stop emu-* plan-* chain-* scripts-history"
 ).split()
 
 SUITE_TARGET = re.compile(r"^(.*-)?(test|tests|e2e|integration|check|lint)(-.*)?$")

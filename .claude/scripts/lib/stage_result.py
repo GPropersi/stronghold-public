@@ -151,6 +151,8 @@ HEAD_BOUND = (("git-push", "pr-opened"), ("git-push", "split-handoff"), ("git-pu
               ("split-pr", "waiting-merge"), ("pr-review-fixer", "pr-opened"))
 # Results that rest on a PR having been UI-checked, which a rerun-only record may inherit.
 UI_BASIS_RESULTS = ("pr-opened", "waiting-merge")
+# A part PR that is waiting for its merge is still waiting when the merge already happened: the record stays valid.
+WAITING_ROW_STATUSES = ("pushed", "merged")
 
 
 class Usage(Exception):
@@ -1160,7 +1162,7 @@ def evaluate(args: argparse.Namespace, bind: Binding) -> tuple[dict, list[str], 
             over["branch"] = row.get("branch") or None
             if pr_number(row.get("pr#")) != args.pr:
                 problems.append("manifest row has a different PR number")
-            if row.get("status") != "pushed":
+            if row.get("status") not in WAITING_ROW_STATUSES:
                 problems.append(f"manifest row status is {row.get('status')!r}, not pushed")
             head = part_pr_head(args.pr, row, repo_path, over, problems)
             problems += ui_problems(args, evidence, bind, head, repo_path)
@@ -1616,11 +1618,11 @@ def stale_reasons(record: dict, bind: Binding, plan_path: Path) -> list[str]:
         part = row_for_part(rows, evidence.get("part"))
         if part is None and evidence.get("part") is not None and manifest_is_closed(plan_path) and all_merged(rows):
             return reasons  # the split closed with every part merged: the row's absence is not an error
-        return reasons + part_reasons(record, part, "pushed" if result == "waiting-merge" else None)
+        return reasons + part_reasons(record, part, WAITING_ROW_STATUSES if result == "waiting-merge" else None)
     if stage == "pr-review-fixer":
         part = row_for_pr(read_manifest(plan_path), evidence.get("pr"))
         if part is not None:
-            return reasons + part_reasons(record, part, "pushed" if result == "pr-opened" else None)
+            return reasons + part_reasons(record, part, WAITING_ROW_STATUSES if result == "pr-opened" else None)
     reasons += [f"cannot resolve the plan branch: {problem}" for problem in bind.problems]
     if record["branch"] != bind.branch:
         reasons.append("plan branch changed since the record")
@@ -1646,7 +1648,7 @@ def after_merge_stale(record: dict, bind: Binding, plan_path: Path) -> list[str]
     return []
 
 
-def part_reasons(record: dict, row: dict | None, status: str | None) -> list[str]:
+def part_reasons(record: dict, row: dict | None, statuses: tuple[str, ...] | None) -> list[str]:
     if row is None:
         return ["manifest row is gone"]
     reasons: list[str] = []
@@ -1654,8 +1656,8 @@ def part_reasons(record: dict, row: dict | None, status: str | None) -> list[str
         reasons.append("manifest row branch changed")
     if pr_number(row.get("pr#")) != record["evidence"].get("pr"):
         reasons.append("manifest row PR number changed")
-    if status is not None and row.get("status") != status:
-        reasons.append(f"manifest row status is {row.get('status')!r}, not {status}")
+    if statuses is not None and row.get("status") not in statuses:
+        reasons.append(f"manifest row status is {row.get('status')!r}, not {statuses[0]}")
     return reasons
 
 

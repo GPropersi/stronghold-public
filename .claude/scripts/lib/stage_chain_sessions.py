@@ -225,16 +225,18 @@ def idle_entry(entry: dict, quiet: bool = False) -> bool:
     return entry.get("state") in ("blocked", "done") or (quiet and entry.get("state") == "working" and entry.get("status") == "idle")
 
 
-def _quiet_working(adapter: Sessions, entry: dict) -> bool:
-    """Has a session labelled `working` with status `idle` been quiet (`progress_at`) for CLOSE_AFTER_WORKING? Unknown: no."""
+def quiet_working(adapter: Sessions, entry: dict, now: float | None = None, extra: tuple | list = ()) -> bool:
+    """Has a session labelled `working` with status `idle` been quiet (`progress_at`) for CLOSE_AFTER_WORKING? Unknown: no.
+    `now` (default the wall clock) is the time silence is measured against; `extra` are more paths whose writes count
+    as progress (hostq job output)."""
     if entry.get("state") != "working" or entry.get("status") != "idle":
         return False
     try:
-        progress = adapter.progress_at(entry["sessionId"])
+        progress = adapter.progress_at(entry["sessionId"], extra) if extra else adapter.progress_at(entry["sessionId"])
     except Exception:  # noqa: BLE001 - unknown progress is never quiet
         return False
     return isinstance(progress, (int, float)) and not isinstance(progress, bool) \
-        and time.time() - progress >= stage_chain.CLOSE_AFTER_WORKING
+        and (time.time() if now is None else now) - progress >= stage_chain.CLOSE_AFTER_WORKING
 
 
 def _listed_pid(entry: dict) -> int | None:
@@ -262,7 +264,7 @@ def _read_idle(adapter: Sessions, session_id: str) -> tuple[dict | None, int | N
         return None, pid  # nothing runs: a plain resume (which re-checks the state itself)
     if entry.get("kind") != "background":
         raise LaunchCalledOff("the session is open in a terminal, not a background session")
-    if not idle_entry(entry, _quiet_working(adapter, entry)):
+    if not idle_entry(entry, quiet_working(adapter, entry)):
         raise LaunchCalledOff("the session is working or waiting on a question")
     try:
         work = adapter.background_work(session_id)

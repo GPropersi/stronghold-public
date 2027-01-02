@@ -25,7 +25,7 @@ State changes by the minute: read it for every question, never answer from an ea
 | Is the watcher healthy? | `~/code/.claude/scripts/stage-chain.sh status` |
 | Which sessions are open? | `claude agents --json` |
 | Is a PR green or merged? | `~/code/.claude/scripts/pr-state.sh <repo-dir> <pr>` (read its `VERDICT:` line) |
-| What comes next? | `misc/chain-queue.md`, then `make plan-board` and `make plan-next REPO=<repo>` |
+| What comes next? | `make chain-queue`, then `make plan-board` and `make plan-next REPO=<repo>` |
 | Is the host the bottleneck? | `make host-health`; `make chain-memory` for the active-chain limit |
 
 `chain-ls` keeps finished and cancelled chains, so filter them out. A plan can have several chains; the newest live one
@@ -94,9 +94,12 @@ plan's `screenshots/` folder. The user does not read plans, so put everything ne
   not yet planned joins that request.
 - **An existing plan or master:** `make chain-start PLAN=<repo>/<plan>` (`FROM=<stage>` starts a plan
   further along; not for a master).
-- **Order:** `misc/chain-queue.md` holds the agreed order and what is on hold. Follow it without asking again. Update it
-  when the user changes the order, or something starts, finishes or gets held, and sync it with
-  `.claude/scripts/stronghold-sync.sh "<message>"`.
+- **Order:** the start queue holds the agreed order and what is on hold; the watcher starts from it by itself. Read it
+  with `make chain-queue`. When the user changes the order, queue with `make chain-queue-add PLAN=<repo>/<plan>`
+  (`AFTER=`, `HOLD=`, `AT=`, `REQUEST=`), reorder with `make chain-queue-move ID= TO=`, hold with `make chain-queue-hold
+  ID= REASON=`, lift with `make chain-queue-release ID=`, drop with `make chain-queue-rm ID=`. A session a chain started
+  is refused every change (exit 15): say so and give the user the command. A damaged queue: `make chain-queue-repair`
+  (starts empty, the entries must be added again). If `misc/chain-queue.md` still exists, load it into the queue first.
 - **Two chains that change the same files** run one after the other, chain code above all.
 - **Pause everything:** `make chain-off`, later `make chain-on`. Ask first unless the user said so.
 

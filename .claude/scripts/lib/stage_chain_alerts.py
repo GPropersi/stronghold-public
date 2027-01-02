@@ -66,6 +66,9 @@ PARKED_REMINDERS = 4  # a parked chain is reminded weekly, four times; the notic
 SEND_TIMEOUT = 25
 ALERT_SCRIPT = stage_result.SCRIPTS_DIR / "stage-chain-alert.sh"
 ALLOWED_CHARS = re.compile(r"[^A-Za-z0-9 .,:;_/=()\[\]+~-]")
+SLOT_MAX = 40  # a global notice's slot is cut to this: a whole `queue-q-<epoch>-<8 hex>` id fits
+SLOT_RE = re.compile(r"[a-z]+|queue-q-\d+-[0-9a-f]{8}")
+QUEUE_DAMAGED_PREFIX = "queue-damaged@"  # the episode of the one notice of a damaged start queue
 KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 URL_RE = re.compile(r"\S*://\S*")
 PR_LINK_RE = re.compile(r"^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+/pull/[0-9]+$")
@@ -461,10 +464,11 @@ def enqueue_locked(alert: dict, chain: dict | None, stamp: int) -> None:
     reminder state are kept); a new episode replaces it, so the next message tells the user again."""
     kind = alert.get("kind") if alert.get("kind") in KINDS else "needs-you"  # unknown kinds are shown, never dropped
     chain_id = chain["chain_id"] if chain is not None else None
-    slot = clean(alert.get("slot") or "", 20)
+    slot = clean(alert.get("slot") or "", SLOT_MAX)
     # a global notice may name its own slot, so two different global problems (circuit breaker, stopped watcher) never
-    # replace each other's item: `global.<slot>.needs-you`; with no slot it stays the shared `global.needs-you`
-    key = f"{chain_id or 'global'}.{kind}" if chain is not None or not re.fullmatch(r"[a-z]+", slot) \
+    # replace each other's item: `global.<slot>.needs-you`; with no slot it stays the shared `global.needs-you`.
+    # A refused start-queue entry names `queue-<entry id>` so two refused entries never share one item.
+    key = f"{chain_id or 'global'}.{kind}" if chain is not None or not SLOT_RE.fullmatch(slot) \
         else f"global.{slot}.{kind}"
     if chain is not None and kind == "needs-you":
         episode, since = episode_of(chain), chain["state_since"]
@@ -657,8 +661,9 @@ def resolve(items: list[dict], chains: list[dict], unreadable: bool, events: lis
             runs: list[dict] | None = None, runs_unreadable: bool = False) -> list[dict]:
     """Drop notices that no longer apply: the chain left the state, was cancelled or finished (information notices
     stay until sent). With an unreadable chain file a notice whose chain is not found is kept: it cannot be proven
-    resolved. A master run's notice is dropped when its run leaves `needs-user` (the same rule, read from the masters
-    store); the notices of a store that was not read (`runs` None) are kept."""
+    resolved. The exhausted-week notice is kept after it is sent and dropped when no chain names it any more. A master
+    run's notice is dropped when its run leaves `needs-user` (the same rule, read from the masters store); the notices
+    of a store that was not read (`runs` None) are kept."""
     by_id = {chain["chain_id"]: chain for chain in chains}
     by_master = {run["master_id"]: run for run in runs or []}
     kept = []
@@ -672,7 +677,11 @@ def resolve(items: list[dict], chains: list[dict], unreadable: bool, events: lis
             ok = runs is None or runs_unreadable or masters.heartbeat_stale(runs, store.read_heartbeat(masters.HEARTBEAT_FILE), stamp)
         elif item["chain_id"] is None and item["episode"].startswith(USAGE_EXHAUSTED_PREFIX):
             ok = unreadable or any(exhausted_episode(chain) == item["episode"] for chain in chains)  # until every chain is resumed
-        elif item["chain_id"] is None:  # a global notice: the unreadable-file one lasts while it is true, others until sent
+        elif item["chain_id"] is None and item["episode"].startswith(QUEUE_DAMAGED_PREFIX):
+            ok = store.read_queue()[1]  # until the queue is repaired
+        elif item["chain_id"] is None:
+            # a global notice: the unreadable-file one lasts while it is true, others until sent (the exhausted-week
+            # notice is handled above: kept once sent)
             ok = unreadable if item["episode"] == "unreadable-state" else (runs_unreadable if item["episode"] == "unreadable-masters" else True)
         elif chain is None:
             ok = unreadable
@@ -808,7 +817,10 @@ def mark_delivered(chosen: list[tuple[dict, bool]], stamp: int) -> None:
         item = read_item(sent["key"])
         if item is None or item["episode"] != sent["episode"]:
             continue  # resolved or replaced while the message was on its way: the newer state decides
-        if item["kind"] == "info" or (item["chain_id"] is None and item["episode"] not in ("unreadable-state", "unreadable-masters")):
+        if item["kind"] == "info" or (item["chain_id"] is None and item["episode"] not in ("unreadable-state", "unreadable-masters")
+                                      and not item["episode"].startswith((QUEUE_DAMAGED_PREFIX, USAGE_EXHAUSTED_PREFIX))):
+            # an exhausted-week notice stays after it is sent: it covers the chains it names (`reconcile`), so they are not
+            # sent again one by one; `resolve` drops it when no chain names it any more
             drop_item(item["key"])
             continue
         if item["delivered_at"] is None:

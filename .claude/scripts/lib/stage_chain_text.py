@@ -74,7 +74,8 @@ def usage_message(rec: dict, chains: int, plan: str, now: int) -> str:
     label = usage_label(rec.get("rate_type"))
     model = rec.get("rate_type") in MODEL_NAMES
     head = "Claude usage limit reached" + (f" ({label} limit)" if label else "") + ("; only its stages are paused" if model else "") + "."
-    when = reset_phrase(rec, now) + ("; one chain retries every 30 minutes." if rec["unknown_reset"] else ".")
+    when = reset_phrase(rec, now) + ("; one chain retries every 30 minutes, then every hour, for up to 7 days."
+                                    if rec["unknown_reset"] else ".")
     paused = "1 chain paused so far; it continues by itself." if chains == 1 else \
         f"{chains} chains paused so far; they continue by themselves."
     return f"{head} {when} {paused} To try sooner: make chain-resume PLAN={plan}."
@@ -88,8 +89,8 @@ def usage_change_message(rec: dict, widened: bool, plan: str, now: int) -> str:
 
 
 def usage_exhausted_text(plans: list[str]) -> str:
-    """The one notice of an exhausted probe run: each chain's resume command whole while they fit, then `+N more`."""
-    lead = f"{stage_chain.USAGE_EXHAUSTED_REASON}; resume each with"
+    """The one notice of chains whose week ended: each chain's resume command whole while they fit, then `+N more`."""
+    lead = f"Claude {stage_chain.USAGE_EXHAUSTED_REASON}; resume each with"
     chosen: list[str] = []
     for index, plan in enumerate(plans):
         left = len(plans) - index - 1
@@ -104,25 +105,74 @@ def usage_exhausted_text(plans: list[str]) -> str:
     return f"{lead}: " + "; ".join(chosen) + (f"; +{left} more: make chain-ls" if left else "")
 
 
+OFF_TEXT = "nothing is tried until chain-on"
+NO_ROOM_PREFIXES = ("usage-reset-passed:no capacity", "usage-probe:no capacity", "exit-wait:no capacity")
+
+
+def try_clause(next_try: object, now: int, off: bool) -> str:
+    """`next try <t>`; `next try at the next tick` for a time that has passed (status never names a past time); and while
+    chaining is off, that nothing is tried until `chain-on` (no text promises a try then)."""
+    if off:
+        return OFF_TEXT
+    if not stage_chain.is_int(next_try) or next_try <= now:
+        return "next try at the next tick"
+    return f"next try {usage_time(next_try, now)}"
+
+
+def usage_no_room(chain: dict) -> bool:
+    """Is this held chain's resume or probe deferred for lack of room (the marker its last deferral left)?"""
+    return chain.get("state") == "usage-limited" and str(chain.get("last_hold") or "").startswith(NO_ROOM_PREFIXES)
+
+
+def _limited_text(hold: dict, chain: dict) -> str:
+    """A `usage-limited` chain's own text, every time from that chain. Precedence: no room, refused, quick hits, then the
+    plain known / unknown wait."""
+    now, off = hold["now"], hold["off"]
+    command = f"make chain-resume PLAN={chain['repo']}/{chain['plan']}"
+    known = stage_chain.is_int(chain.get("usage_reset_at"))
+    ends = f"tries until {usage_time(stage_chain.usage_week_end(chain, now), now)}"
+    tried = stage_chain.usage_next_try(chain, hold["next_probe"], now)
+    tried = hold["next_try"] if tried is None else tried
+    if usage_no_room(chain):
+        lead = "the usage reset has passed; the resume" if known else "the next try"
+        return f"{lead} waits for room; {OFF_TEXT}; {ends}" if off else f"{lead} waits for room and starts by itself; {ends}"
+    refused = chain.get("usage_refused")
+    reset_passed = known and now >= chain["usage_reset_at"] + stage_chain.USAGE_HOLD
+    if isinstance(refused, dict) and (reset_passed or not known):
+        why = stage_chain.public_text(refused.get("why"), 120) or "no reason recorded"
+        if known:
+            return f"the usage reset has passed; the resume waits ({why}); {'retried every minute' if not off else OFF_TEXT}; {ends}"
+        return f"held (usage limit, reset time unknown); the last try was refused ({why}); {try_clause(tried, now, off)}; {ends}"
+    hits = chain.get("usage_quick_hits")
+    if stage_chain.is_int(hits) and hits > 0:
+        return f"hit the usage limit again right after resuming; {try_clause(tried, now, off)}; {ends}"
+    if known:
+        if off and tried <= now:
+            return f"held (usage limit); {OFF_TEXT}; {ends}; {command} ends it"
+        until = "the next tick" if tried <= now else usage_time(tried, now, hold["weekly"])
+        return f"held until {until}; {ends}; {command} ends it"
+    return f"held (usage limit, reset time unknown); {try_clause(tried, now, off)}; {ends}; {command} ends it"
+
+
 def usage_hold_text(hold: dict | None, chain: dict) -> str | None:
-    """What a chain that a usage hold covers says it is waiting for (`hold` from `stage_chain_usage.hold_view`): until
-    when it waits, or when the next probe runs, and the one command that ends it. None when no hold covers this chain."""
+    """What a chain that a usage hold covers says it is waiting for (`hold` from `stage_chain_usage.hold_view`): what it
+    waits for, the next try, when trying ends and the one command that ends it. A limited chain takes its values from
+    itself; a chain the hold only keeps from launching takes the episode's. None when no hold covers this chain."""
     if not isinstance(hold, dict):
         return None
-    now = hold["now"]
-    command = f"make chain-resume PLAN={hold['plan']}" if hold.get("plan") else "make chain-ls"
     if chain["state"] == "usage-limited":
-        command = f"make chain-resume PLAN={chain['repo']}/{chain['plan']}"
-        slot = chain.get("usage_release_at")
-        if stage_chain.is_int(chain.get("usage_reset_at")):
-            until = max(chain["usage_reset_at"] + stage_chain.USAGE_HOLD, slot if stage_chain.is_int(slot) else 0)
-            return f"held until {usage_time(until, now, hold['weekly'])}; {command} ends it"
-        return f"held (usage limit, reset time unknown); next probe {usage_time(hold['next_probe'], now)}; {command} ends it"
+        return _limited_text(hold, chain)
     if not str(chain.get("last_hold") or "").endswith("a usage limit is in force"):
         return None  # only a chain whose wanted launch the hold actually refused
+    now = hold["now"]
+    command = f"make chain-resume PLAN={hold['plan']}" if hold.get("plan") else "make chain-ls"
+    ends = f"tries until {usage_time(hold['ends_at'], now)}"
     if hold["unknown"]:
-        return f"held (usage limit, reset time unknown); next probe {usage_time(hold['next_probe'], now)}; {command} ends it"
-    return f"held until {usage_time(hold['until'], now, hold['weekly'])} (usage limit); {command} ends it"
+        return f"held (usage limit, reset time unknown); {try_clause(hold['next_try'], now, hold['off'])}; {ends}; {command} ends it"
+    if hold["until"] <= now:  # the hold ends this tick: never a past time
+        over = OFF_TEXT if hold["off"] else "it is tried at the next tick"
+        return f"held (usage limit); {over}; {ends}; {command} ends it"
+    return f"held until {usage_time(hold['until'], now, hold['weekly'])} (usage limit); {ends}; {command} ends it"
 
 
 def unconfirmed_launch(chain: dict) -> bool:
@@ -164,8 +214,12 @@ def next_action(chain: dict, session_gone: bool | None = None, facts: dict | Non
         "parked": f"{stage_chain.resume_command(chain)} when ready",
     }
     text = table.get(state, "-")
-    if state == "usage-limited" and str(chain.get("last_hold") or "").startswith("usage-reset-passed:no capacity"):
-        text = "the usage reset has passed; the resume waits for room and starts by itself"
+    split_hold = stage_chain.split_hold_of(chain)
+    if split_hold is not None:  # a merged part's next part waits: never "merge PR <N>" for a PR that is already merged
+        text = f"PR {split_hold['pr']} is merged; next part waits: {split_hold['why']}"
+    if state == "usage-limited" and not isinstance(hold, dict) \
+            and str(chain.get("last_hold") or "").startswith("usage-reset-passed:no capacity"):
+        text = "the usage reset has passed; the resume waits for room and starts by itself"  # no hold view: no times
     elif state in ("usage-limited", "starting", "running", "waiting-capacity", "waiting-retry", "waiting-merge",
                    "waiting-ui-push", "main-watch"):
         held = usage_hold_text(hold, chain)  # the usage hold's own end, in Pacific time, and the one command that ends it
@@ -201,7 +255,10 @@ def step_total(run: dict) -> str:
     return str(len(doc.steps)) if doc.steps else "?"
 
 
-def master_next_action(run: dict) -> str:
+def master_next_action(run: dict, chain: dict | None = None) -> str:
+    """The run's next action; when its live `chain` has a split hold, that chain's own `next:` text."""
+    if isinstance(chain, dict) and run.get("state") != "needs-user" and stage_chain.split_hold_of(chain) is not None:
+        return next_action(chain)
     resume = f"make chain-resume PLAN={run['repo']}/{run['plan']}"
     table = {
         "reviewing": "the master's review runs by itself",

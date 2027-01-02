@@ -78,6 +78,9 @@ def waits_on_user(item: dict) -> bool:
         return state == "needs-user"
     if state in STATES_WAITING_ON_USER:
         return True
+    held = stage_chain.split_hold_of(item)
+    if held is not None:  # the next part of a merged split waits: the user is needed only when the hold says so
+        return held["needs_user"]
     head = item.get("pr_head")
     return state == "waiting-merge" and isinstance(head, str) and bool(head) and item.get("ready_told_head") == head
 

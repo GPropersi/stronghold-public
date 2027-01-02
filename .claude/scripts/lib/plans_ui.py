@@ -45,6 +45,8 @@ import plan_lifecycle
 import plan_naming
 import plan_parse
 import plan_pr_link
+import plans_queue
+import stage_result
 
 STATES = plan_parse.STATES
 NON_BRANCHES = plan_lifecycle.NON_BRANCHES
@@ -470,7 +472,38 @@ def _detail_response(plans_dir: Path, rest: str) -> Response:
     return _json_response(detail)
 
 
-def _board_response(plans_dir: Path, query: str) -> Response:
+def _mark_json(mark: dict | None) -> dict | None:
+    if mark is None:
+        return None
+    return {"stage": mark["stage"], "waits_on_you": mark["waits_on_you"], "pill": mark["pill"]}
+
+
+def _mark_of(marks: dict, bucket: object, stem: object, step: object, whole_plan_ok: bool) -> dict | None:
+    """The chain mark for one node or lane entry: its step first, else (when allowed) its whole plan."""
+    if step is not None:
+        found = marks["steps"].get((bucket, stem, str(step)))
+        if found is not None:
+            return _mark_json(found)
+    if whole_plan_ok:
+        return _mark_json(marks["plans"].get((bucket, stem)))
+    return None
+
+
+def add_chain_marks(board: dict, marks: dict) -> dict:
+    """Give every graph node and lane entry a `chain` key (null or a mark) and the board a `chains` status.
+    The whole-plan fallback never applies to a done node or to a record or manual entry."""
+    for graph in board.get("graphs", []):
+        for node in graph.get("nodes", []):
+            node["chain"] = _mark_of(marks, node.get("bucket"), node.get("stem"), node.get("step"), node.get("state") != "done")
+    for entries in board.get("lanes", {}).values():
+        for entry in entries:
+            whole_plan_ok = entry.get("kind") not in ("record", "manual")
+            entry["chain"] = _mark_of(marks, entry.get("bucket"), entry.get("stem"), entry.get("step"), whole_plan_ok)
+    board["chains"] = marks["status"]
+    return board
+
+
+def _board_response(plans_dir: Path, query: str, chain_state: plans_queue.ChainState) -> Response:
     """`/api/board[?repo=<bucket>]`: the lanes and graphs of `plan_lifecycle.board_data`; an unknown bucket is a 400."""
     params = parse_qs(query, keep_blank_values=True)
     if set(params) - {"repo"} or len(params.get("repo", [])) > 1:
@@ -482,7 +515,14 @@ def _board_response(plans_dir: Path, query: str) -> Response:
         if not known:
             return error_response(400, "bad repo")
     today = datetime.datetime.now(datetime.timezone.utc).date()
-    return _json_response(plan_lifecycle.board_data(plans_dir, today, bucket))
+    board = plan_lifecycle.board_data(plans_dir, today, bucket)
+    marks = plans_queue.board_marks(chain_state, stage_result.now())  # catches every exception itself
+    try:
+        add_chain_marks(board, marks)
+    except Exception:  # noqa: BLE001 - the Board never fails over its marks
+        print(f"plans_ui: chain marks failed:\n{traceback.format_exc()}", file=sys.stderr)
+        add_chain_marks(board, {"status": "unavailable", "steps": {}, "plans": {}})
+    return _json_response(board)
 
 
 _WARNED_BAD_LINES: set = set()
@@ -496,9 +536,12 @@ def _warn_bad_lines(log_path: Path, bad: int) -> None:
         print(f"plan_activity: skipped {bad} bad log line(s)", file=sys.stderr)
 
 
-def handle_get(plans_dir: Path, page_path: Path, target: str, log_path: Path | None = None) -> Response:
+def handle_get(plans_dir: Path, page_path: Path, target: str, log_path: Path | None = None,
+               chain_state: plans_queue.ChainState | None = None) -> Response:
     """Route a GET/HEAD request target (Host and method checks already passed)."""
     path, _, query = target.partition("?")
+    if chain_state is None:
+        chain_state = plans_queue.FileChainState()
     try:
         if path == "/":
             page = load_page(page_path)
@@ -520,7 +563,11 @@ def handle_get(plans_dir: Path, page_path: Path, target: str, log_path: Path | N
             _warn_bad_lines(log_path, stats.get("bad", 0))
             return _json_response(feed)
         if path == "/api/board":
-            return _board_response(plans_dir, query)
+            return _board_response(plans_dir, query, chain_state)
+        if path == "/api/queue":
+            if query:
+                return error_response(400, "bad query")
+            return _json_response(plans_queue.queue_payload(chain_state, plans_dir, stage_result.now()))
         if path.startswith(DETAIL_PREFIX):
             return _detail_response(plans_dir, path[len(DETAIL_PREFIX) :])
     except Exception:  # noqa: BLE001 - never leak a traceback to the client
@@ -569,7 +616,8 @@ class PlansHandler(BaseHTTPRequestHandler):
         elif self.command not in ALLOWED_METHODS:
             self._send(error_response(405, "method not allowed", {"Allow": ", ".join(ALLOWED_METHODS)}))
         else:
-            self._send(handle_get(self.server.plans_dir, self.server.page_path, self.path, self.server.log_path))
+            self._send(handle_get(self.server.plans_dir, self.server.page_path, self.path, self.server.log_path,
+                                        self.server.chain_state))
 
     do_GET = _serve
     do_HEAD = _serve
@@ -608,6 +656,7 @@ def make_server(
     verbose: bool = False,
     page_path: Path = PAGE_PATH,
     log_path: Path | None = None,
+    chain_state: plans_queue.ChainState | None = None,
 ) -> ThreadingHTTPServer:
     if not allow_nonloopback and not is_loopback(host):
         raise ValueError(f"refusing to bind non-loopback address {host!r} (pass --allow-nonloopback)")
@@ -617,6 +666,7 @@ def make_server(
     server.page_path = Path(page_path)
     server.log_path = Path(log_path) if log_path is not None else plan_activity_log.default_log_path(plans_dir)
     server.verbose = verbose
+    server.chain_state = chain_state if chain_state is not None else plans_queue.FileChainState()
     server.allowed_hosts = frozenset(
         [f"127.0.0.1:{actual}", f"localhost:{actual}"] + [h.strip().lower() for h in allow_hosts if h.strip()]
     )
@@ -638,6 +688,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     plans_dir = args.plans_dir or default_plans_dir()
+    os.environ["PLANS_DIR"] = str(plans_dir.resolve())  # stage code (stage_result.plans_dir) reads the same plans as the server
     try:
         server = make_server(
             plans_dir,

@@ -1,7 +1,7 @@
 ---
 name: after-merge
-description: Do a merged plan's leftover after-merge checks (the unticked `(manual, post-merge)` boxes) itself where it safely can, tick each with a dated result, comment once on the merged PR, and hand what only the user can do back as ONE needs-user record. Launched by the stage chain after a plan's PR (or its last split part) merges, or by hand. Argument is `<repo>/<plan> --pr <N> [--answered]`.
-argument-hint: <repo>/<plan> --pr <N> [--answered]
+description: Do a merged plan's leftover after-merge checks (the unticked `(manual, post-merge)` boxes) itself where it safely can, tick each with a dated result, comment once on the merged PR, and hand what only the user can do back as ONE needs-user record. Launched by the stage chain after a plan's PR (or its last split part) merges, or by hand. Argument is `<repo>/<plan> --pr <N> [--answered] [--master <repo>/<master> --step <N>]`.
+argument-hint: <repo>/<plan> --pr <N> [--answered] [--master <repo>/<master> --step <N>]
 ---
 
 # After-Merge Checks
@@ -10,11 +10,12 @@ Runs after a plan's pull request has merged. The plan still has unticked after-m
 
 ## Input
 
-`<repo>/<plan> --pr <N> [--answered]`:
+`<repo>/<plan> --pr <N> [--answered] [--master <repo>/<master> --step <N>]`:
 
 - `<repo>/<plan>` is the plan (the `Plans bucket` value and the plan basename); it may already sit in `completed/`.
 - `--pr <N>` is the merged PR (the plan's PR, or the split's last part). The PR comment goes on it and the record's `evidence.pr` must equal it.
 - `--answered` is added only by the chain after the user ran `make chain-resume`. Without it you never take anyone's word (see "Resumed run").
+- `--master <repo>/<master> --step <N>` is added by the chain when the plan is a step of a master: the master's bucket and topic, and the master step whose `**Sub-plan:**` link names this plan. Without it, take the master from the plan's `**Master plan:**` backref and the step from the master's `**Sub-plan:**` link.
 
 **Refuse when `--pr` is missing or not a number:** run no checks, touch nothing, and write the `blocked` record below with the reason `no PR number given`.
 
@@ -99,6 +100,15 @@ With `--answered`:
 2. Re-check every remaining item that you can check yourself and tick it with your own dated result. An item that still fails stays open and is asked again in the new `needs-user` question (or `blocked` when a check fails).
 3. For an item only the user can observe (a test on the user's phone, a real device, a secret, a deploy, a sign-in), take the user's word, and ONLY for an item the newest `needs-user` after-merge record of this plan listed (that record's `left_items` equals the boxes it left, and its question names each). Tick it without re-verifying: `plan-mark.sh <repo>/<plan-name> after-merge-done <box_id> --expect "<text prefix>" --result "confirmed by you"`; the verb stamps the date (` — checked <date>: confirmed by you`).
 4. If there is no such `needs-user` record, or the newest record is `blocked`, no word is taken for any item: check what you can and ask for the rest.
+
+## Recording a deploy you proved (master steps only)
+
+After the boxes are checked, if the plan is a step of a master (the `--master`/`--step` arguments, or the plan's `**Master plan:**` backref) and a check this run passed proves the deploy (a deploy or rollout box ticked with a dated passing result from the real deploy job or the live version), record the step as deployed so the user is not asked for it. Each call is its own Bash call:
+
+1. `~/code/.claude/scripts/plan-lifecycle.sh reconcile <repo-dir> <master-topic> --merged`. `<repo-dir>` is the master's repo directory (`stronghold` for the stronghold bucket), as the masters pass passes it. The mark is refused (exit 7) while the step does not read merged, so reconcile first.
+2. `make plan-step-status PLAN=<bucket>/<master> STEP=<N> TO=deployed`, once. `<N>` is the master step whose `**Sub-plan:**` link names this plan.
+
+Say so in the PR comment and in the record. A failed reconcile or a refused mark (already deployed, step not merged) is noted in one line and never fails the stage. Mark `deployed` only with a passing deploy proof from this run, and never mark `live-checked`. When these calls changed a plan file, sync with `.claude/scripts/stronghold-sync.sh "<message>"` on every outcome path (all done, needs-user and blocked), not only "All done".
 
 ## All done
 

@@ -24,6 +24,7 @@ import uuid
 from pathlib import Path
 
 import stage_chain
+import stage_chain_queue_doc
 import stage_result
 
 LOCK_WAIT = 10.0
@@ -553,7 +554,8 @@ USAGE_EPISODE_FILE = "usage-episode.json"
 EPISODE_KEYS = ("schema", "started_at", "reset_at", "hold_until", "rate_type", "models", "unknown_reset", "chains")
 
 
-EPISODE_OPTIONAL = {"probes": 0, "last_probe_at": None, "messaged": False, "further_sent": False}  # added by Step 6; a record without them reads these
+EPISODE_OPTIONAL = {"probes": 0, "last_probe_at": None, "messaged": False, "further_sent": False,
+                    "first_stop_at": None}  # a record without them reads these (no `first_stop_at` reads as `started_at`)
 
 
 def episode_ok(rec: object) -> bool:
@@ -562,6 +564,7 @@ def episode_ok(rec: object) -> bool:
         and all(stage_chain.is_int(rec[k]) for k in ("started_at", "hold_until")) \
         and (stage_chain.is_int(rec.get("probes", 0)) and rec.get("probes", 0) >= 0) \
         and (rec.get("last_probe_at") is None or stage_chain.is_int(rec["last_probe_at"])) \
+        and (rec.get("first_stop_at") is None or stage_chain.is_int(rec["first_stop_at"])) \
         and all(isinstance(rec.get(k, False), bool) for k in ("messaged", "further_sent")) \
         and (rec["reset_at"] is None or stage_chain.is_int(rec["reset_at"])) \
         and (rec["rate_type"] is None or isinstance(rec["rate_type"], str)) \
@@ -598,6 +601,42 @@ def write_episode(rec: dict) -> None:
 
 def clear_episode() -> None:
     (state_dir() / USAGE_EPISODE_FILE).unlink(missing_ok=True)
+
+
+QUEUE_FILE = "queue.json"
+
+
+def queue_path() -> Path:
+    return state_dir() / QUEUE_FILE
+
+
+def read_queue() -> tuple[dict | None, bool]:
+    """(document, damaged) of the start queue. No file is the empty queue, `(empty, False)`. Bad JSON, a failed validation
+    or any read error other than file-not-found (permission, encoding) is `(None, True)`: a damaged queue is never taken
+    for an empty one, so nothing starts from it until `chain-queue-repair`."""
+    try:
+        text = queue_path().read_text()
+    except FileNotFoundError:
+        return stage_chain_queue_doc.empty_doc(), False
+    except (OSError, UnicodeDecodeError):
+        return None, True
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return None, True
+    if stage_chain_queue_doc.queue_problems(doc):
+        return None, True
+    return doc, False
+
+
+def write_queue(doc: dict) -> None:
+    """Validate, then write `queue.json` atomically (0600). Every writer holds `store.locked()` (the state lock): a
+    read-change-write outside it can lose another writer's entry."""
+    problems = stage_chain_queue_doc.queue_problems(doc)
+    if problems:
+        raise StoreError("refusing to save an unusable queue: " + "; ".join(problems[:5]))
+    ensure_state()
+    write_atomic(queue_path(), json.dumps(doc, indent=2, sort_keys=True) + "\n")
 
 
 def read_heartbeat(name: str = "heartbeat") -> int | None:

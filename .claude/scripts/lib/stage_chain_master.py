@@ -108,7 +108,9 @@ def run_problems(run: object) -> list[str]:
     for key in ("practice", "reviewed", "sync_pending"):
         if not isinstance(run.get(key), bool):
             problems.append(f"{key} missing or not a boolean")
-    for key in ("notice_owed", "info_owed"):
+    if "queue_entry" in run and not (isinstance(run["queue_entry"], str) and stage_chain.QUEUE_ID.match(run["queue_entry"])):
+        problems.append("queue_entry is not a queue entry id")
+    for key in ("notice_owed", "info_owed", "waiting_seen"):
         if key in run and not isinstance(run[key], bool):
             problems.append(f"{key} is not a boolean")
     if not isinstance(run.get("reason"), str):
@@ -661,6 +663,7 @@ class _Pass:
             self.needs_user("wait-unexplained", f"Step {lone.label} is not ready and nothing says what it waits for. Check its"
                             " Depends on and Blocked by lines.", True, lone.label)
             return
+        run["waiting_seen"] = True  # a queue-started master that a pass found waiting no longer holds the start queue
         self.state("idle")
 
     # ---- the run's current chain, and chains found by parent or by name
